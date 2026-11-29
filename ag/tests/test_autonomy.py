@@ -1110,7 +1110,7 @@ def test_new_unknown_observation_invalidates_previous_absence(cfg, prepared, mon
     fake = Fake(cfg)
     assert status.check(cfg, path, fake)['unknown_reconciliation']['start_absent']
     if later == 'failed-query':
-        fake.fail = 'jobs'
+        fake.fail = 'pbs_inventory'
         with pytest.raises(TransportError):
             status.check(cfg, path, fake)
     else:
@@ -2119,9 +2119,9 @@ def test_unknown_recovery_late_reply_cannot_bind_submission(env, cfg, prepared, 
     context, plan, _, publication = _publication_context(env, cfg, path)
     class LateFake(Fake):
         def run(self, command):
-            if command.operation == 'jobs':
+            if command.operation == 'pbs_inventory':
                 _late_observation(context, plan, change_owner)
-                return transport.Result(stdout=(f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n"
+                self.qstat = transport.Result(stdout=(f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n"
                     '    Job_Owner = fixture\n    job_state = Q\n    Resource_List.nodes = 1:ppn=8\n'))
             return super().run(command)
     before = image_tree(path)
@@ -2141,8 +2141,8 @@ def test_unknown_recovery_passes_guard_state_to_binding_and_defers_writes(env, c
         def run(self, command):
             assert (path / 'status.json').read_bytes() == before_status
             a.status(cfg, path.parent.parent.name)
-            if command.operation == 'jobs':
-                return transport.Result(stdout=(f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n"
+            if command.operation == 'pbs_inventory':
+                self.qstat = transport.Result(stdout=(f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n"
                     '    Job_Owner = fixture\n    job_state = Q\n    Resource_List.nodes = 1:ppn=8\n'))
             return super().run(command)
     original = submission.record

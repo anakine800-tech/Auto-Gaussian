@@ -349,7 +349,7 @@ def test_exact_new_commands_and_write_transport_policy(cfg, parent, tmp_path, mo
         f'{remote.path_checks(source)} && test -f {shlex.quote(source)} && '
         f'{remote.path_checks(target)} && set -C && '
         f'python3 -c {shlex.quote(SCRIPT)} copy {shlex.quote(source)} {shlex.quote(target)}')
-    assert READ_OPERATIONS == frozenset({'identity', 'queues', 'nodes', 'jobs', 'root_check', 'executable',
+    assert READ_OPERATIONS == frozenset({'pbs_inventory', 'doctor_probes', 'identity', 'queues', 'nodes', 'jobs', 'root_check', 'executable',
         'metadata', 'parent_chk_metadata', 'output_exists', 'listing', 'receipt', 'output_observation',
         'completion_marker', 'session_processes', 'slurm_jobs', 'slurm_accounting', 'slurm_find',
         'slurm_history', 'slurm_partitions', 'slurm_tools', 'storage_usage', 'parent_chk_environment'})
@@ -414,7 +414,7 @@ def test_no_attachment_regression(cfg, prepared, monkeypatch):
     fake = Fake(cfg)
     monkeypatch.setattr(confirm, 'confirm', lambda text: True)
     submit.submit(cfg, [p.name], fake)
-    assert fake.operations() == ['identity', 'jobs', 'jobs', 'create_attempt',
+    assert fake.operations() == ['pbs_inventory', 'jobs', 'create_attempt',
                                  'upload', 'metadata', 'upload', 'metadata', 'submit']
 
 
@@ -488,7 +488,7 @@ def test_cancellation_does_not_copy_or_consume(cfg, parent, tmp_path, monkeypatc
     monkeypatch.setattr(confirm, 'confirm', lambda text: False)
     with pytest.raises(submit.UserCancelled):
         submit.submit(cfg, [p.name], fake)
-    assert fake.operations() == ['identity', 'jobs', 'parent_chk_metadata']
+    assert fake.operations() == ['pbs_inventory', 'parent_chk_metadata']
     assert state.read(p)['state'] == 'prepared' and not (p / '.submit-claim').exists()
 
 
@@ -515,13 +515,7 @@ def test_doctor_reports_checkpoint_environment(multi, cluster, version, proc, ex
     from test_slurm import SlurmFake
     selected = config.select_cluster(multi, cluster)
     fake = SlurmFake(selected)
-    original = fake.run
-    def run(command):
-        if command.operation == 'parent_chk_environment':
-            fake.calls.append(command)
-            return Result(stdout=f'Python {version}\nproc_fd={proc}\n')
-        return original(command)
-    fake.run = run
+    fake.probes['parent_chk'] = Result(stdout=f'Python {version}\nproc_fd={proc}\n')
     result = doctor.doctor(selected, fake)
     assert result['ok'] is True
     assert result['parent_chk']['ok'] == expected
@@ -538,9 +532,7 @@ def test_doctor_without_python_warns_and_cli_succeeds(multi, cluster, monkeypatc
     from test_core import write_config
     selected = config.select_cluster(multi, cluster)
     fake = SlurmFake(selected)
-    original = fake.run
-    fake.run = lambda command: (Result(127) if command.operation == 'parent_chk_environment'
-                                else original(command))
+    fake.probes['parent_chk'] = Result(127)
     monkeypatch.setattr('ag.transport.SSHTransport', lambda *a, **kw: fake)
     loaded = config.load_config(write_config(multi))
     monkeypatch.setattr(cli, 'load_config', lambda: loaded)
@@ -573,8 +565,7 @@ def test_parent_chk_unavailable_refuses_before_confirmation(cfg, parent, tmp_pat
                                       Result(stdout='unexpected'), Result(stdout='Python 3.6.8\n')])
 def test_doctor_environment_failures(cfg, response):
     fake = Fake(cfg)
-    original = fake.run
-    fake.run = lambda command: response if command.operation == 'parent_chk_environment' else original(command)
+    fake.probes['parent_chk'] = response
     with pytest.raises((ValueError, TransportError)):
         doctor.doctor(cfg, fake)
 

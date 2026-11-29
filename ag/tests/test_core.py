@@ -44,11 +44,24 @@ def prepared(cfg, tmp_path):
     return attempt.find(cfg, m['attempt_id']), m
 
 
+def batch_reply(command, replies):
+    tag = 'AG_' + command.nonce
+    lines = [f'{tag} BEGIN']
+    for step in command.steps:
+        result = replies[step]
+        lines.extend((f'{tag} {step} OUT', result.stdout, f'{tag} {step} RC {result.returncode}'))
+    lines.append(f'{tag} END\n')
+    return Result(stdout='\n'.join(lines), stderr=''.join(r.stderr for r in replies.values()))
+
+
 class Fake:
     def __init__(self, cfg):
         self.cfg, self.calls, self.files = cfg, [], {}
         self.qsub = Result(0, '123.fixture\n')
         self.qstat = Result()
+        self.identity = Result(stdout='fixture\n')
+        self.probes = {'queues': Result(), 'root_check': Result(), 'gaussian': Result(),
+                       'xtb': Result(), 'crest': Result(), 'parent_chk': Result(stdout='Python 3.6.8\nproc_fd=yes\n')}
         self.job = Result(153, '', 'qstat: Unknown Job Id')
         self.fail = None
         self.upload_corrupt = False
@@ -59,10 +72,14 @@ class Fake:
         self.calls.append(command)
         if command.operation == self.fail:
             raise TransportError('Synthetic interrupted connection')
+        if command.operation == 'pbs_inventory':
+            return batch_reply(command, {'identity': self.identity, 'jobs': self.qstat})
+        if command.operation == 'doctor_probes':
+            return batch_reply(command, self.probes)
         if command.operation == 'parent_chk_environment':
             return Result(stdout='Python 3.6.8\nproc_fd=yes\n')
         if command.operation == 'identity':
-            return Result(stdout='fixture\n')
+            return self.identity
         if command.operation == 'jobs':
             return self.qstat if command.text == 'qstat -f' else self.job
         if command.operation == 'receipt':
@@ -174,7 +191,7 @@ def test_cancel_submission(cfg, prepared, monkeypatch):
     monkeypatch.setattr(confirm, 'confirm', lambda *args: False)
     with pytest.raises(submit.UserCancelled):
         submit.submit(cfg, [p.name], fake)
-    assert fake.operations() == ['identity', 'jobs']
+    assert fake.operations() == ['pbs_inventory']
     assert not (p / '.submit-claim').exists()
     assert state.read(p)['state'] == 'prepared'
 
@@ -270,7 +287,7 @@ def test_unknown_reconcile_read_only(cfg, prepared):
     state.write(p, 'submitting'); state.write(p, 'unknown')
     fake = Fake(cfg)
     assert status.check(cfg, p, fake)['state'] == 'unknown'
-    assert set(fake.operations()) <= {'identity', 'jobs', 'listing', 'receipt'}
+    assert set(fake.operations()) <= {'pbs_inventory', 'listing', 'receipt'}
     fake.qstat = Result(stdout=job_text(m))
     assert status.check(cfg, p, fake)['state'] == 'submitted'
     assert state.read(p)['job_id'] == 'default:123.fixture'
@@ -389,7 +406,7 @@ def test_other_templates(cfg, prepared, tmp_path, template, params):
 def test_doctor_is_read_only(cfg):
     fake = Fake(cfg)
     assert doctor.doctor(cfg, fake)['ok']
-    assert set(fake.operations()) == {'identity', 'jobs', 'queues', 'root_check', 'executable', 'parent_chk_environment'}
+    assert set(fake.operations()) == {'pbs_inventory', 'doctor_probes'}
 
 
 def test_remote_allowlist_and_paths(cfg, prepared):
@@ -495,7 +512,7 @@ def test_crash_in_submitting_reconciles_only_read_only(cfg, prepared):
     claim(p / '.submit-claim'); state.write(p, 'submitting')
     fake = Fake(cfg)
     assert status.check(cfg, p, fake)['state'] == 'unknown'
-    assert set(fake.operations()) <= {'identity', 'jobs', 'listing', 'receipt'}
+    assert set(fake.operations()) <= {'pbs_inventory', 'listing', 'receipt'}
 
 
 def test_scheduler_completion_alone_is_not_program_receipt(cfg, prepared):

@@ -342,7 +342,7 @@ def test_post_confirmation_mutation_has_no_remote_writes(cfg, tmp_path, monkeypa
     monkeypatch.setattr(confirm, 'confirm', accept_then_change)
     with pytest.raises(ValueError):
         submit.submit(cfg, [path.name], fake)
-    assert fake.operations() == ['identity', 'jobs']
+    assert fake.operations() == ['pbs_inventory']
     assert not (path / '.submit-claim').exists()
     assert not (path / 'submission-summary.json').exists()
 

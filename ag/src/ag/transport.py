@@ -27,6 +27,23 @@ _OPENSSH_KEX_NOTICE = ('** WARNING: connection is not using a post-quantum key e
                        '** The server may need to be upgraded. See https://openssh.com/pq.html')
 
 
+def failure_category(value):
+    """Classify in memory, before redaction can remove authentication tokens."""
+    value = str(value)
+    if re.search(r'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED', value, re.I):
+        return 'host_key'
+    methods = r'(?:publickey|password|keyboard-interactive|hostbased|gssapi(?:-with-mic|-keyex)?)'
+    if re.search(r'Permission denied \(' + methods + r'(?:,\s*' + methods + r')*\)', value, re.I):
+        return 'auth'
+    return None
+
+
+_UNDECODABLE = re.compile(r'[\udc80-\udcff]')
+_MUX_FAILURE = re.compile(
+    r'\b(?:Control socket connect\b|mux_client_(?:request_session|hello_exchange)\b|'
+    r'ControlPath\b[^\n]*(?:already exists|not a socket)|Broken pipe\b|Connection reset by peer\b)', re.I)
+
+
 @dataclass
 class Result:
     returncode: int = 0
@@ -34,6 +51,12 @@ class Result:
     stderr: str = ''
 
     def __post_init__(self):
+        # Retain only the category: redaction can remove both auth and mux tokens.
+        self.ssh_failure = None
+        if self.returncode == 255:
+            self.ssh_failure = failure_category(self.stderr)
+            if self.ssh_failure is None and _MUX_FAILURE.search(self.stderr):
+                self.ssh_failure = 'mux'
         exact = self.returncode == 0 and self.stderr in (_OPENSSH_KEX_NOTICE, _OPENSSH_KEX_NOTICE + '\n')
         self._kex_notice_stderr = self.stderr if exact else None
 
@@ -64,11 +87,17 @@ def require_ok(result, operation):
     return result.stdout
 
 
+def run_probes(transport, command):
+    response = transport.run(command)
+    sections = command.parse(require_ok(response, command.operation))
+    return {name: Result(code, output, response.stderr) for name, (code, output) in sections.items()}
+
+
 def redact_stderr(value, cfg):
     """Remove SSH endpoint/user identifiers before errors reach disk or CLI."""
     if isinstance(value, bytes):
         value = value.decode('utf-8', errors='replace')
-    value = str(value)
+    value = _UNDECODABLE.sub('\ufffd', str(value))
     secrets = {cfg['ssh']['host'], str(Path.home()), Path.home().name}
     for section in ('remote', 'local', 'ssh'):
         secrets.update(v for v in cfg.get(section, {}).values() if isinstance(v, str) and v.startswith('/'))
@@ -119,7 +148,7 @@ READ_OPERATIONS = frozenset({'identity', 'queues', 'nodes', 'jobs', 'root_check'
                             'metadata', 'parent_chk_metadata', 'parent_chk_environment', 'output_exists', 'listing', 'receipt',
                             'output_observation', 'completion_marker', 'session_processes',
                             'slurm_jobs', 'slurm_accounting', 'slurm_find', 'slurm_history',
-                            'slurm_partitions', 'slurm_tools', 'storage_usage'})
+                            'slurm_partitions', 'slurm_tools', 'storage_usage', 'pbs_inventory', 'doctor_probes'})
 
 
 class SSHTransport:
@@ -194,7 +223,7 @@ class SSHTransport:
         # Monitor classification needs raw stderr before redaction. Keep that
         # in-memory observation here so subprocess/error handling cannot drift.
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(argv, capture_output=True, encoding='utf-8', errors='surrogateescape', timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             if observe_stderr is not None:
                 observe_stderr(exc.stderr or '')
@@ -202,11 +231,18 @@ class SSHTransport:
             raise SSHConnectionError('Remote operation timed out; 密钥可能已过期，请到网页重新下载' + (': ' + detail if detail else '')) from exc
         except OSError as exc:
             raise TransportError('Could not start SSH/scp locally') from exc
+        # Keep scheduler data fail-closed. Diagnostic bytes can be displayed
+        # with replacement during redaction, independently of stdout.
+        stdout = p.stdout
+        if _UNDECODABLE.search(stdout):
+            if p.returncode != 255:
+                raise ValueError('Invalid UTF-8 in remote stdout')
+            stdout = _UNDECODABLE.sub('\ufffd', stdout)
         if observe_stderr is not None:
             observe_stderr(p.stderr if p.returncode else '')
         # Classify before URL/path redaction and truncation destroy the distinction
         # between the fixed OpenSSH notice and unexpected scheduler diagnostics.
-        result = Result(p.returncode, p.stdout, p.stderr)
+        result = Result(p.returncode, stdout, p.stderr)
         exact_notice = result.openssh_kex_notice
         result.stderr = redact_stderr(p.stderr, self.cfg)
         if exact_notice:
@@ -251,6 +287,29 @@ class SSHTransport:
                         note=current.get('note'), ssh_error=error)
             journal.append(path.parent.parent, 'ssh_error', path.name, 'error', error)
 
+    def _cleanup_mux_socket(self):
+        ssh = self.cfg['ssh']
+        try:
+            subprocess.run(['ssh', '-F', ssh['config_file'], '-O', 'exit', ssh['host']],
+                           timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Preserve the original operation's failure.
+
+    def _perform_with_cleanup(self, operation):
+        # Monitor and incomplete fetch supply their own single-shot _perform.
+        cleaned = False
+
+        def run_once():
+            nonlocal cleaned
+            result = operation()
+            if not cleaned and result.returncode == 255 and result.ssh_failure == 'mux':
+                self._cleanup_mux_socket()
+                cleaned = True
+            return result
+
+        return self._perform(run_once)
+
     def _perform(self, operation):
         for index in range(2 if self.read_only else 1):
             try:
@@ -263,7 +322,8 @@ class SSHTransport:
                 if result.returncode == 255:
                     result.stderr = redact_stderr(result.stderr, self.cfg) + '; 密钥可能已过期，请到网页重新下载'
                     self._record_failure(result.stderr or 'SSH failed (exit 255; no stderr)')
-                if result.returncode != 255 or not self.read_only or index == 1:
+                if (result.returncode != 255 or result.ssh_failure in ('auth', 'host_key')
+                        or not self.read_only or index == 1):
                     return result
             print('Read-only SSH connection failed; retrying once in 15 seconds.', file=sys.stderr)
             time.sleep(15)
@@ -283,14 +343,14 @@ class SSHTransport:
                 ['ssh', *self.options, self.cfg['ssh']['host'], '--', command.text],
                 command.timeout + self.extra_connect_seconds, command.operation, index)
 
-        return self._perform(run_once)
+        return self._perform_with_cleanup(run_once)
 
     def upload(self, local, manifest, name):
         if self.read_only:
             raise ValueError('Read-only transport refuses uploads')
         require_ok(self.run(remote.upload_check(self.cfg, manifest, name)), 'upload precheck')
         dest = remote.attempt_dir(self.cfg, manifest) + '/' + remote.filename(name)
-        require_ok(self._perform(lambda: self._logged_execute(
+        require_ok(self._perform_with_cleanup(lambda: self._logged_execute(
             ['scp', *self.options, str(local), self.cfg['ssh']['host'] + ':' + dest],
             60 + self.extra_connect_seconds, 'upload', 1)), 'upload')
 
@@ -331,7 +391,9 @@ class SSHTransport:
                             returncode = process.returncode
                             outcome = 'ok' if returncode == 0 else 'exit'
                             detail = redact_stderr(stderr, self.cfg)
-                            return Result(returncode, stdout, detail)
+                            result = Result(returncode, stdout, stderr)
+                            result.stderr = detail
+                            return result
                         except subprocess.TimeoutExpired:
                             now = time.monotonic()
                             size = candidate.stat().st_size if candidate.exists() else 0
@@ -367,7 +429,7 @@ class SSHTransport:
                                timeout_reason=timeout_reason, transferred_bytes=transferred)
 
         try:
-            result = self._perform(download_once)
+            result = self._perform_with_cleanup(download_once)
         except subprocess.TimeoutExpired as exc:
             # Preserve the connection-error category, but a stalled download
             # needs human inspection, not the ordinary read-only SSH retry.

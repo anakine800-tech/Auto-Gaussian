@@ -123,7 +123,7 @@ def test_unclaimed_member_can_submit_after_batch_stops(cfg, prepared, tmp_path, 
     original_run = fake.run
 
     def run(command):
-        if command.operation == 'jobs' and fake.operations().count('jobs') == 2:
+        if command.operation == 'jobs' and fake.operations().count('jobs') == 1:
             fake.qstat = Result(stdout=job_text(cores=44))
         return original_run(command)
 
@@ -300,7 +300,7 @@ def test_batch_rechecked_after_inventory(cfg, prepared, tmp_path, change):
     original_run = fake.run
 
     def run(command):
-        if command.operation == 'identity':
+        if command.operation == 'pbs_inventory':
             if change == 'inputs':
                 (other / 'inputs/water.gjf').write_text('changed')
             else:
@@ -354,14 +354,14 @@ def test_second_core_check_without_dialog(cfg, prepared, mode):
     original_run = fake.run
 
     def run(command):
-        if command.operation == 'jobs' and fake.operations().count('jobs') == 1:
+        if command.operation == 'jobs' and fake.operations().count('jobs') == 0:
             fake.qstat = Result(stdout=job_text(cores=44))
         return original_run(command)
 
     fake.run = run
     with pytest.raises(ValueError, match='Core limit changed'):
         submit.submit(cfg, [p.name], fake, **kwargs)
-    assert fake.operations().count('jobs') == 2 and 'create_attempt' not in fake.operations()
+    assert fake.operations().count('jobs') == 1 and 'create_attempt' not in fake.operations()
     assert state.read(p)['state'] == 'failed_presubmit' and (p / '.submit-claim').exists()
 
 
@@ -907,7 +907,7 @@ def test_first_preconsume_transport_error_stays_local_and_duplicate_is_deferred(
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize('stage', ['identity', 'create_attempt', 'upload', 'submit'])
+@pytest.mark.parametrize('stage', ['pbs_inventory', 'create_attempt', 'upload', 'submit'])
 def test_actual_transport_failure_respects_the_dispatch_boundary(late_reply_driver, stage):
     from ag import autonomy
     from ag.transport import TransportError
@@ -925,7 +925,7 @@ def test_actual_transport_failure_respects_the_dispatch_boundary(late_reply_driv
         submit.submit(cfg, [path.name], fake, autonomous=context)
     current = autonomy.status(cfg, 'smoke')['state']
     assert current['paused'] == (stage == 'submit')
-    if stage == 'identity':
+    if stage == 'pbs_inventory':
         assert state.read(path)['state'] == 'prepared'
         assert not (path / '.submit-claim').exists()
         assert len(current['presubmit_failures']) == 1 and not current.get('submissions')

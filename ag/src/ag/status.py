@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from ag import attempt, journal, remote, state, slurm, submission, budget, study
 from ag.config import for_manifest, scheduler_kind
 from ag.transport import bound_transport
-from ag.transport import require_ok, TransportError
+from ag.transport import require_ok, run_probes, TransportError
 
 
 def parse_jobs(text):
@@ -82,13 +82,17 @@ def inventory(transport, cfg=None):
         # Validate local identities before using scheduler occupancy for submit.
         list(attempt.local_records(cfg['local']['studies_root'],
                                    cfg.get('_cluster', 'default'), scheduler_kind(cfg)))
-    username = require_ok(transport.run(remote.identity()), 'identity').strip()
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+', username):
-        raise ValueError('Cannot identify remote user')
     if cfg is not None and scheduler_kind(cfg) == 'slurm':
+        username = require_ok(transport.run(remote.identity()), 'identity').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', username):
+            raise ValueError('Cannot identify remote user')
         jobs = slurm.parse_queue(require_ok(transport.run(remote.slurm_jobs(user=username)), 'squeue'))
         return username, jobs, sum(slurm.core_breakdown(jobs, username))
-    jobs = parse_jobs(require_ok(transport.run(remote.jobs()), 'qstat'))
+    sections = run_probes(transport, remote.pbs_inventory())
+    username = require_ok(sections['identity'], 'identity').removesuffix('\n')
+    if not re.fullmatch(r'[A-Za-z0-9_.][A-Za-z0-9_.-]*', username):
+        raise ValueError('Cannot identify remote user')
+    jobs = parse_jobs(require_ok(sections['jobs'], 'qstat'))
     return username, jobs, occupied(jobs, username)
 
 

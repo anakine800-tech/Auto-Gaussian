@@ -1245,9 +1245,8 @@ def test_resolved_unknown_monitor_during_status_receipt_check(actual_unknown_res
     clock[0] = 1010.0
     class Interleaved(Fake):
         def run(self, command):
-            if command.operation == 'identity':
-                return Result(stdout='synthetic-user\n')
-            if command.operation == 'jobs':
+            if command.operation == 'pbs_inventory':
+                self.identity = Result(stdout='synthetic-user\n')
                 assert clock[0] == 1010.0
             if command.operation == 'receipt':
                 clock[0] = 1011.30
@@ -1656,7 +1655,7 @@ def test_driver_consumed_link_failures_obey_object_and_wake_limits(t186_driver_f
             result = super().run(command)
             if (path / '.submit-claim').exists() and (
                     boundary == 'post-consume' and command.operation == 'jobs'
-                    or boundary == 'pre-dispatch' and command.operation == 'identity'):
+                    or boundary == 'pre-dispatch' and command.operation == 'pbs_inventory'):
                 link(False)
             return result
 
@@ -1837,7 +1836,7 @@ def test_driver_cross_root_competitors_reserve_only_fourth_global_job(t186_drive
     barrier = Barrier(2, timeout=15)
     class SimultaneousInventory(Fake):
         def run(self, command):
-            if command.operation == 'identity' and not getattr(self, 'initial_inventory_seen', False):
+            if command.operation == 'pbs_inventory' and not getattr(self, 'initial_inventory_seen', False):
                 self.initial_inventory_seen = True
                 # Reaching inventory means the actual submit preflight and
                 # first guarded T186 policy/routing check already passed.
