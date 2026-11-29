@@ -175,8 +175,9 @@ def test_doctor_and_template_use_independent_crest(multi, tmp_path, scheduler):
     fake = QueueFake(selected, occupied=0) if scheduler == 'pbs' else SlurmFake(selected)
     result = doctor.doctor(selected, fake)
     exact = config.crest_executable(selected['programs'])
-    assert remote.executable(exact) in fake.calls
-    assert remote.executable(selected['programs']['xtb']['root'] + '/bin/crest') not in fake.calls
+    batch = fake.calls[-1]
+    assert batch.operation == 'doctor_probes' and remote.executable(exact).text in batch.text
+    assert selected['programs']['xtb']['root'] + '/bin/crest' not in batch.text
     assert result['max_queued_cores'] == 216 and result['scheduler_max_running_cores'] == 72
     assert '由调度器执行，ag 未核实' in result['scheduler_running_note']
     manifest = dict(study_id='water', attempt_id='water-001-crest', remote_dir='water/water-001-crest',
@@ -235,16 +236,13 @@ def test_pbs_48_core_job_is_single_node_and_enforced(cfg, tmp_path, monkeypatch,
 
 def test_missing_independent_crest_does_not_fall_back(cfg):
     cfg['programs']['crest'] = {'executable': '/fixture/independent/crest'}
-    class Missing(QueueFake):
-        def run(self, command):
-            if command == remote.executable('/fixture/independent/crest'):
-                self.calls.append(command)
-                return Result(1)
-            return super().run(command)
-    fake = Missing(cfg, occupied=0)
+    fake = QueueFake(cfg, occupied=0)
+    fake.probes['crest'] = Result(1)
     with pytest.raises(TransportError, match='crest executable failed'):
         doctor.doctor(cfg, fake)
-    assert remote.executable(cfg['programs']['xtb']['root'] + '/bin/crest') not in fake.calls
+    batch = fake.calls[-1]
+    assert '/fixture/independent/crest' in batch.text
+    assert cfg['programs']['xtb']['root'] + '/bin/crest' not in batch.text
 
 
 @pytest.mark.parametrize('scheduler,params,expected', [

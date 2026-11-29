@@ -25,7 +25,7 @@ class QueueFake(Fake):
             if isinstance(reply, Exception):
                 raise reply
             return reply
-        if command.operation == 'jobs' and self.job_snapshots:
+        if command.operation in ('pbs_inventory', 'jobs') and self.job_snapshots:
             self.qstat = Result(stdout=self.job_snapshots.pop(0))
         if command.operation == 'submit':
             self.submitted_count += 1
@@ -78,7 +78,7 @@ def test_queue_admits_40_plus_32_and_shows_summary(cfg, tmp_path, monkeypatch, c
     assert line in output.err and output.out == ''
     assert fake.operations().count('nodes') == 0
     assert {c.operation for c in fake.calls} == {
-        'identity', 'jobs', 'create_attempt', 'upload', 'metadata', 'submit'}
+        'pbs_inventory', 'jobs', 'create_attempt', 'upload', 'metadata', 'submit'}
 
 
 @pytest.mark.parametrize('cores,count', [(28, 2), (8, 7)])
@@ -194,8 +194,8 @@ def test_batch_never_queries_hardware(cfg, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(confirm, 'confirm', lambda text: True)
     assert len(submit.submit(cfg, ids, fake)) == 3
     assert fake.operations().count('nodes') == 0
-    assert fake.operations().count('identity') == 1
-    assert fake.operations().count('jobs') == 4
+    assert fake.operations().count('pbs_inventory') == 1
+    assert fake.operations().count('jobs') == 3
     assert '严格模式' not in capsys.readouterr().err
 
 

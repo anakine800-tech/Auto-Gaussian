@@ -974,7 +974,7 @@ def test_partial_failed_or_conflicting_owner_proof_blocks_hidden_queue(targeted,
         attempt.prepare(cfg, **args)
 
 
-def test_fixed_pbs_selector_uses_only_actual_login(tmp_path):
+def test_fixed_pbs_selector_uses_only_actual_login():
     from ag import remote
     from ag.transport import READ_OPERATIONS
     cmd = remote.pbs_own_jobs()
@@ -983,11 +983,10 @@ def test_fixed_pbs_selector_uses_only_actual_login(tmp_path):
                         'printf "AG_OWNER %s\\n" "$ag_user" && qselect -u "$ag_user" && printf "AG_END\\n"')
     with pytest.raises(TypeError):
         remote.pbs_own_jobs('another')
-    script = tmp_path / 'qselect'
-    script.write_text('#!/bin/sh\ntest "$#" -eq 2 && test "$1" = -u && test "$2" = "$(id -un)"\n')
-    script.chmod(0o700)
-    result = subprocess.run(['/bin/sh', '-c', cmd.text], capture_output=True, text=True,
-                            env={'PATH': f'{tmp_path}:/usr/bin:/bin'})
+    # Exercise the actual local login, with a shell function standing in for PBS.
+    selector = 'qselect() { test "$#" -eq 2 && test "$1" = -u && test "$2" = "$(id -un)"; }\n'
+    result = subprocess.run(['/bin/sh', '-c', selector + cmd.text], capture_output=True, text=True,
+                            env={'PATH': '/usr/bin:/bin'})
     assert result.returncode == 0 and result.stdout.splitlines()[-1] == 'AG_END'
 
 

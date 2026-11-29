@@ -75,7 +75,7 @@ def test_ssh_argv_and_total_timeout(cfg, monkeypatch, seconds, kind, base_timeou
     assert client.run(command) == Result(stdout='synthetic result')
     assert command.timeout == base_timeout
     assert calls == [(['ssh', *options(cfg, seconds or 15), cfg['ssh']['host'], '--', command.text],
-                     dict(capture_output=True, text=True, timeout=base_timeout + (seconds or 15) - 15))]
+                     dict(capture_output=True, encoding='utf-8', errors='surrogateescape', timeout=base_timeout + (seconds or 15) - 15))]
     with pytest.raises(AttributeError):
         client.extra_connect_seconds = 0
 
@@ -90,7 +90,7 @@ def test_upload_argv_and_allowance(cfg, prepared, monkeypatch, seconds):
     monkeypatch.setattr(transport.subprocess, 'run',
                         lambda argv, **kw: calls.append((argv, kw)) or Result())
     SSHTransport(cfg).upload(source, manifest, source.name)
-    expected = dict(capture_output=True, text=True, timeout=60 + (seconds or 15) - 15)
+    expected = dict(capture_output=True, encoding='utf-8', errors='surrogateescape', timeout=60 + (seconds or 15) - 15)
     assert calls == [
         (['ssh', *options(cfg, seconds or 15), cfg['ssh']['host'], '--',
           remote.upload_check(cfg, manifest, source.name).text], expected),

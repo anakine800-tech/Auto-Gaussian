@@ -310,7 +310,7 @@ def test_confirmed_requests_recheck_cap_before_authorization_consumption(cfg, pr
     fake = Fake(cfg)
     with pytest.raises(config.ConfigError, match='max_walltime'):
         submit.submit(cfg, [path.name], fake, **options)
-    assert set(fake.operations()) <= {'identity', 'jobs'}
+    assert set(fake.operations()) <= {'pbs_inventory'}
     assert not (path / '.submit-claim').exists()
     assert immutable(path) == before and state.read(path)['state'] == 'prepared'
     if approval_file:
@@ -334,7 +334,7 @@ def test_submit_rechecks_immediately_before_claim_without_rewriting_bundle(cfg, 
     fake = Fake(cfg)
     with pytest.raises(config.ConfigError, match='max_walltime'):
         submit.submit(cfg, [path.name], fake, **options)
-    assert set(fake.operations()) <= {'identity', 'jobs'}
+    assert set(fake.operations()) <= {'pbs_inventory'}
     assert approval_file.with_suffix('.used').exists()
     assert not (path / '.submit-claim').exists()
     assert immutable(path) == before and state.read(path)['state'] == 'prepared'

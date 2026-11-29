@@ -2,7 +2,9 @@
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 import re
+import secrets
 from shlex import quote
+from ag.config import crest_executable, scheduler_kind
 from ag.study import identifier
 
 
@@ -11,6 +13,39 @@ class Command:
     operation: str
     text: str
     timeout: int = 60
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProbeBatch(Command):
+    nonce: str
+    steps: tuple[str, ...]
+
+    def parse(self, output):
+        """Accept exactly the requested sections, preserving each payload's newlines."""
+        frames = ('\n' + output).split('\nAG_' + self.nonce + ' ')
+        if (len(frames) != 2 * len(self.steps) + 3 or frames[:2] != ['', 'BEGIN']
+                or frames[-1] != 'END\n'):
+            raise ValueError(f'Invalid {self.operation} envelope')
+        results = {}
+        for index, step in enumerate(self.steps):
+            section, rc = frames[2 + 2 * index:4 + 2 * index]
+            header, newline, data = section.partition('\n')
+            match = re.fullmatch(re.escape(step) + r' RC (0|[1-9][0-9]{0,2})', rc)
+            if header != step + ' OUT' or not newline or not match or int(match[1]) > 255:
+                raise ValueError(f'Invalid {self.operation} section: {step}')
+            results[step] = (int(match[1]), data)
+        return results
+
+
+def _probe_batch(operation, steps, setup=()):
+    nonce = secrets.token_hex(8)
+    tag = 'AG_' + nonce
+    lines = [f"printf '{tag} BEGIN\\n'", *setup]
+    for name, command in steps.items():
+        lines += [f"printf '{tag} {name} OUT\\n'", command,
+                  f"printf '\\n{tag} {name} RC %d\\n' \"$?\""]
+    lines.append(f"printf '{tag} END\\n'")
+    return ProbeBatch(operation, 'sh -c ' + quote('\n'.join(lines)), nonce=nonce, steps=tuple(steps))
 
 
 def path_checks(path):
@@ -58,6 +93,16 @@ def nodes():
 
 def jobs(job=None):
     return Command('jobs', 'qstat -f' + (' ' + quote(job_id(job)) if job else ''))
+
+
+def pbs_inventory():
+    # Keep id's exit code independent of the username check. Only query PBS
+    # after a successful id with an owner accepted by the node selector.
+    return _probe_batch('pbs_inventory', {
+        'identity': 'ag_user=$(id -un); ag_id_rc=$?; printf "%s\\n" "$ag_user"; (exit "$ag_id_rc")',
+        'jobs': 'test "$ag_id_rc" -eq 0 && case "$ag_user" in '
+                '""|-*|*[!A-Za-z0-9_.-]*) false;; *) qstat -f;; esac',
+    })
 
 
 def pbs_own_jobs():
@@ -109,6 +154,33 @@ def parent_chk_environment():
                    "python3 --version && if test -d /proc/self/fd && "
                    "test -r /proc/self/fd/0; then printf 'proc_fd=yes\\n'; "
                    "else printf 'proc_fd=no\\n'; fi")
+
+
+def doctor_probes(cfg):
+    steps = {}
+    if scheduler_kind(cfg) == 'pbs':
+        # Only the exit code is used. Keep arbitrary queue listing bytes off the wire.
+        steps['queues'] = 'ag_queues=$(' + queues().text + ')'
+    steps['root_check'] = root_check(cfg).text
+    programs = cfg['programs']
+    steps['gaussian'] = executable(programs['gaussian']['g16root'] + '/g16').text
+    if 'xtb' in programs:
+        steps['xtb'] = executable(programs['xtb']['root'] + '/bin/xtb').text
+        steps['crest'] = executable(crest_executable(programs)).text
+    steps['parent_chk'] = parent_chk_environment().text
+    # Keep each command's stdout on the original stream. Only the first
+    # failing step's stderr belongs to the error the CLI will report.
+    setup = ('exec 3>&1', 'ag_failed=0', '''ag_run() {
+    ag_error=$(ag_step 2>&1 >&3)
+    ag_rc=$?
+    if test "$ag_rc" -ne 0 && test "$ag_failed" -eq 0; then
+        printf '%s' "$ag_error" >&2
+        ag_failed=1
+    fi
+    return "$ag_rc"
+}''')
+    commands = {name: f'ag_step() {{ {text}; }}\nag_run' for name, text in steps.items()}
+    return _probe_batch('doctor_probes', commands, setup)
 
 
 def parent_chk_metadata(cfg, manifest, name):

@@ -4,8 +4,8 @@ import time
 import sys
 from dataclasses import replace
 from ag import remote, status, slurm, budget
-from ag.config import scheduler_kind, unmerged_clusters, crest_executable, optional_resource_caps
-from ag.transport import require_ok
+from ag.config import scheduler_kind, unmerged_clusters, optional_resource_caps
+from ag.transport import require_ok, run_probes
 
 
 def doctor(cfg, transport):
@@ -36,22 +36,20 @@ def doctor(cfg, transport):
         history = require_ok(transport.run(remote.slurm_history(username)), 'Slurm accounting history')
         history_available = bool(slurm.parse_accounting(history, username=username, allow_arrays=True))
         storage_kib = storage(cfg, transport)
-    else:
-        require_ok(transport.run(remote.queues()), 'scheduler queues')
-    require_ok(transport.run(remote.root_check(cfg)), 'allowed root')
-    paths = {'gaussian': cfg['programs']['gaussian']['g16root'] + '/g16'}
-    if 'xtb' in cfg['programs']:
-        paths.update(xtb=cfg['programs']['xtb']['root'] + '/bin/xtb',
-                     crest=crest_executable(cfg['programs']))
-    for name, path in paths.items():
-        require_ok(transport.run(remote.executable(path)), f'{name} executable')
-    checkpoint = parent_chk_environment(transport)
+    probes = run_probes(transport, remote.doctor_probes(cfg))
+    if 'queues' in probes:
+        require_ok(probes['queues'], 'scheduler queues')
+    require_ok(probes['root_check'], 'allowed root')
+    programs = [name for name in ('gaussian', 'xtb', 'crest') if name in probes]
+    for name in programs:
+        require_ok(probes[name], f'{name} executable')
+    checkpoint = _parent_chk_result(probes['parent_chk'])
     if not checkpoint['ok']:
         print(checkpoint['note'], file=sys.stderr, flush=True)
     return dict(ok=history_available is not False, parent_chk=checkpoint, storage_kib=storage_kib, expiry_warning=budget.expiry_warning(cfg), accounting_history=history_available,
                 accounting_note=('No historical jobs visible; accounting availability remains unverified' if history_available is False else None),
                 cluster=cfg.get('_cluster', 'default'), ssh=True, identity=True, scheduler=True, allowed_root=True,
-                programs=list(paths), occupied_cores=used,
+                programs=programs, occupied_cores=used,
                 max_cores=cfg['resources']['max_cores'],
                 max_committed_cores=cfg['resources'].get('max_committed_cores', cfg['resources']['max_cores']),
                 inventory_seconds=round(latency, 3), **limits)
@@ -69,7 +67,10 @@ def storage(cfg, transport, *, timeout=None):
 
 
 def parent_chk_environment(transport):
-    result = transport.run(remote.parent_chk_environment())
+    return _parent_chk_result(transport.run(remote.parent_chk_environment()))
+
+
+def _parent_chk_result(result):
     if result.returncode == 127:
         return dict(ok=False, python_version=None, proc_fd=None, note='父 chk 功能不可用：远端没有 python3')
     value = require_ok(result, 'parent chk Python/proc environment')

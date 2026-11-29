@@ -20,7 +20,7 @@ from ag.config import (load_config, select_cluster, scheduler_kind, committed_ca
                        shared_clusters, optional_resource_caps, RESOURCE_TIERS, cluster_name,
                        ssh_identity)
 from ag.pbs import parse_nodes
-from ag.transport import SSHTransport, SSHConnectionError, TransportError, Result, redact_stderr, require_ok
+from ag.transport import SSHTransport, SSHConnectionError, TransportError, Result, failure_category, redact_stderr, require_ok
 
 
 HISTORY_BYTES = 5 * 1024 * 1024
@@ -489,17 +489,6 @@ def utc_now():
 
 def iso_at(value):
     return value.isoformat(timespec='seconds').replace('+00:00', 'Z')
-
-
-def failure_category(value):
-    """Classify in memory, before redaction can remove authentication tokens."""
-    value = str(value)
-    if re.search(r'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED', value, re.I):
-        return 'host_key'
-    methods = r'(?:publickey|password|keyboard-interactive|hostbased|gssapi(?:-with-mic|-keyex)?)'
-    if re.search(r'Permission denied \(' + methods + r'(?:,\s*' + methods + r')*\)', value, re.I):
-        return 'auth'
-    return None
 
 
 @dataclass

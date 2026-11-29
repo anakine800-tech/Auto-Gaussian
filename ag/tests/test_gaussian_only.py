@@ -52,8 +52,9 @@ def test_config_discovery_and_doctor(cfg, mode, allowed):
     fake = SlurmFake(selected) if mode == 'slurm' else Fake(selected)
     result = doctor.doctor(selected, fake)
     assert result['ok'] and result['programs'] == ['gaussian']
-    executables = [c.text for c in fake.calls if c.operation == 'executable']
-    assert len(executables) == 1 and '/g16' in executables[0]
+    batch, = [c for c in fake.calls if c.operation == 'doctor_probes']
+    assert '/g16' in batch.text and 'xtb' not in batch.steps and 'crest' not in batch.steps
+    assert len(fake.calls) == (7 if mode == 'slurm' else 2)
     assert not {'submit', 'upload', 'create_attempt', 'cancel'} & set(fake.operations())
 
 
@@ -99,17 +100,12 @@ def test_no_placeholder_or_standalone_crest_escape(cfg, field):
 def test_missing_remote_gaussian_fails_without_writes(cfg):
     raw, name = gaussian_only(cfg)
     selected = config.select_cluster(load(raw), name)
-    class MissingGaussian(Fake):
-        def run(self, command):
-            if command.operation == 'executable':
-                self.calls.append(command)
-                return Result(1)
-            return super().run(command)
-    fake = MissingGaussian(selected)
+    fake = Fake(selected)
+    fake.probes['gaussian'] = Result(1)
     with pytest.raises(TransportError, match='gaussian executable') as exc:
         doctor.doctor(selected, fake)
     assert selected['programs']['gaussian']['g16root'] not in str(exc.value)
-    assert sum(c.operation == 'executable' for c in fake.calls) == 1
+    assert fake.operations() == ['pbs_inventory', 'doctor_probes']
     assert not {'submit', 'upload', 'create_attempt'} & set(fake.operations())
 
 
@@ -171,7 +167,8 @@ def test_full_config_keeps_all_doctor_checks(cfg, mode, independent, explicit_ga
     fake = SlurmFake(selected) if mode == 'slurm' else Fake(selected)
     result = doctor.doctor(selected, fake)
     assert result['programs'] == ['gaussian', 'xtb', 'crest']
-    assert sum(c.operation == 'executable' for c in fake.calls) == 3
+    assert len(fake.calls) == (7 if mode == 'slurm' else 2)
+    assert fake.calls[-1].steps[-4:] == ('gaussian', 'xtb', 'crest', 'parent_chk')
     if independent:
         assert any('/synthetic/crest' in c.text for c in fake.calls)
 

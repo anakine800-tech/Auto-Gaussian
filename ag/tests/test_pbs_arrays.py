@@ -142,7 +142,7 @@ def test_own_array_blocks_fake_submit_without_remote_writes(cfg, prepared, monke
         monkeypatch.setattr(confirm, 'confirm', lambda text: pytest.fail('must reject before confirmation'))
     with pytest.raises(ValueError, match=ARRAY_ERROR):
         submit.submit(cfg, [path.name], fake)
-    assert set(fake.operations()) == {'identity', 'jobs'}
+    assert fake.operations() == (['pbs_inventory', 'jobs'] if after_confirmation else ['pbs_inventory'])
     assert fake.submitted_count == 0
     assert (path / '.submit-claim').exists() == after_confirmation
     assert state.read(path)['state'] == ('failed_presubmit' if after_confirmation else 'prepared')
@@ -153,7 +153,7 @@ def test_own_array_blocks_doctor(cfg):
     fake.qstat = Result(stdout=array_job(owner='fixture'))
     with pytest.raises(ValueError, match=ARRAY_ERROR):
         doctor.doctor(cfg, fake)
-    assert fake.operations() == ['identity', 'jobs']
+    assert fake.operations() == ['pbs_inventory']
 
 
 @pytest.mark.parametrize('owner', ['other', 'fixture'])
@@ -190,7 +190,7 @@ def test_unknown_reconciliation_never_binds_array(cfg, prepared, owner, state_):
         assert status.check(cfg, path, fake)['state'] == 'unknown'
     assert state.read(path)['state'] == 'unknown'
     assert not (path / 'submission.json').exists()
-    assert set(fake.operations()) <= {'identity', 'jobs', 'listing', 'receipt'}
+    assert set(fake.operations()) <= {'pbs_inventory', 'listing', 'receipt'}
 
 
 def test_unknown_reconciliation_still_finds_ordinary_job_among_other_arrays(cfg, prepared):
