@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ag import attempt, confirm, gaussian_input, remote, state, study, submit
+from ag import approval, attempt, confirm, gaussian_input, remote, state, study, submit
 from ag.locks import claim
 from test_core import cfg, prepared, Fake, INPUT
 from test_parent_chk import parent, CheckpointFake
@@ -275,20 +275,26 @@ def test_verify_and_submit_refuse_tampering_before_remote(cfg, tmp_path, monkeyp
     assert state.read(path)['state'] == 'prepared'
 
 
-@pytest.mark.parametrize('allow_relaxed', [False, True])
-def test_legacy_policy_cannot_authorize_relaxed_input(cfg, tmp_path, monkeypatch, allow_relaxed):
+@pytest.mark.parametrize('allow_relaxed', [None, False, True], ids=['legacy', 'disabled', 'explicit'])
+def test_manual_policy_requires_explicit_relaxed_permission(cfg, tmp_path, monkeypatch, allow_relaxed):
     path, manifest = prepare(cfg, tmp_path)
     policy = dict(studies=['smoke'], templates=['gaussian'], clusters=['default'],
                   max_cores_per_job=8, max_walltime='00:30:00',
                   quote='Synthetic local test only', set_at='2026-10-23T00:00:00+00:00')
-    if allow_relaxed:
-        policy['allow_relaxed'] = True
+    if allow_relaxed is not None:
+        policy['allow_relaxed'] = allow_relaxed
     cfg['approval'] = {'policies': {'validation': policy}}
     fake = Fake(cfg)
     monkeypatch.setattr(confirm, 'confirm', lambda *args: pytest.fail('policy must not fall back'))
-    with pytest.raises(ValueError):
-        submit.submit(cfg, [path.name], fake, policy_name='validation')
-    assert not fake.calls and not (path / '.submit-claim').exists()
+    if allow_relaxed:
+        assert submit.submit(cfg, [path.name], fake, policy_name='validation')[0]['state'] == 'submitted'
+        saved = json.loads((path / 'submission.json').read_text())['authorization']
+        assert (saved['method'], saved['policy_name'], saved['rule_sha256']) == (
+            'policy', 'validation', approval.digest(policy))
+    else:
+        with pytest.raises(ValueError, match='allow_relaxed'):
+            submit.submit(cfg, [path.name], fake, policy_name='validation')
+        assert not fake.calls and not (path / '.submit-claim').exists()
 
 
 def test_submit_dialog_archives_full_relaxed_summary(cfg, tmp_path, monkeypatch):

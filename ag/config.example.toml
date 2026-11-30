@@ -1,8 +1,25 @@
 # Replace placeholders locally; never commit the populated configuration.
-# Staged plan-bound rule fields are documented in config.clusters.example.toml.
-# They do not enable autonomy; --policy continues to use manual policies only.
 # PBS stable observation window in seconds (minimum 30).
 # incomplete_observe_interval_sec = 60
+
+# Optional manual rule for an entry with PBS node targeting already configured.
+# Select explicitly with: ag submit ATTEMPT_ID --policy water-node
+# [approval.policies.water-node]
+# studies = ["water-validation"]
+# templates = ["gaussian"]
+# clusters = ["default"]
+# max_cores_per_job = 8
+# max_walltime = "00:30:00"
+# quote = "<verbatim human instruction authorizing these nodes and relaxed input>"
+# set_at = "<timezone-aware ISO timestamp>"
+# allowed_nodes = { default = ["compute-a"] }
+# allow_relaxed = true
+#
+# For --autonomous-policy water-round, use the full plan-bound example in
+# config.clusters.example.toml. In approval.autonomous_policies.water-round,
+# set allow_relaxed = true and clusters.default.nodes = ["compute-a"].
+# These bounds must also be allowed by the confirmed plan. Its receipt uses
+# authorization.method=autonomy-policy; the manual rule above uses policy.
 [ssh]
 config_file = "<absolute SSH configuration file>"
 host = "<SSH host alias>"

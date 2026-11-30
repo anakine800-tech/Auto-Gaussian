@@ -371,13 +371,45 @@ DCSHG/Gamma（隐含频率读入）及 WorkerPerturbations（Linda 工作进程�
 准备和提交摘要逐段列出完整 route、几何来源及资源，明确标注“方法未核验”和跳过的检查，
 并展示冻结主输入、附件全文及全部输入哈希。`scan-peak` 拒绝放宽来源，即使 route 恰好可由旧解析器识别。
 thermo/profile/facts 的科学接受条件没有扩大，解析成功也不会消除放宽标记。
-旧 `--policy` 长期规则拒绝放宽 Attempt；显式绑定输入包的一次性批准和 Mac 对话框仍按原流程核验，
-失败不回退其他授权方式，具体真实验证仍须负责人逐次亲手点击。
+手动 `--policy` 需要规则显式允许放宽输入。一次性批准按冻结输入包核验，要求人工点击的真实验证仍须负责人逐次确认。
 T186 放宽接口已接入开发代码：计划与有效规则均须允许放宽，逐段保留收敛下限、字节核验及未核验标记。
 Stable 的 relaxed 语法保持现状；自主 policy 原有的 Stable 拒绝不因本次扩展而解除。
 接口接入不启用自主运行；最终组合验证、敏感审阅、非研究试点和负责人显式启用仍须完成，
 不能只凭 `allow_relaxed` 字段获得权限。
 合并前非研究验证矩阵见 [T188](../docs/redesign-tasks/T188-relaxed-gaussian-input.md)。
+
+### 具名 PBS 节点与放宽输入的提交授权
+
+以下手动规则适用于已配置节点定向的 PBS 入口。示例假设 `compute-a` 有 16 个槽位，
+半节点对应的档位为 8 核、16 GB。请用负责人批准的实际节点、study 和额度填写。
+
+```toml
+[approval.policies.water-node]
+studies = ["water-validation"]
+templates = ["gaussian"]
+clusters = ["default"]
+max_cores_per_job = 8
+max_walltime = "00:30:00"
+quote = "<负责人对该范围的授权原话>"
+set_at = "<含时区的 ISO 时间>"
+allowed_nodes = { default = ["compute-a"] }
+allow_relaxed = true
+```
+
+用 `ag submit ATTEMPT_ID --policy water-node` 提交已准备的 Attempt。每个入口单独核对节点名。
+非空名单要求 Attempt 绑定其中一个节点，省略名单或留空只允许无定向提交。
+放宽输入另须 `allow_relaxed = true`。省略此字段或设为 `false` 均拒绝放宽输入。
+节点准入、档位、账号额度与输入哈希仍逐项核验。成功回执写入 `authorization.method=policy`、
+`policy_name` 和 `rule_sha256`。脚本应显式指定规则名，可加 `--json` 读取拒绝原因
+`error` 和退出码 `exit_code`（策略不匹配为 1）。
+普通手动提交省略批准参数时显示 Mac 确认对话框。
+
+自主规则在 `approval.autonomous_policies.water-round` 中设 `allow_relaxed = true`，
+在其 `clusters.default` 表中设 `nodes = ["compute-a"]`，并在本轮已确认计划中放行相应范围。
+调用方使用 `--autonomous-policy water-round` 并传入本轮的 `--run`、`--token`、
+`--plan-sha256`、`--object-id` 和 `--job-class`。回执保留 `authorization.method=autonomy-policy`、
+`plan_sha256` 与 `ownership_sha256`，供归属核验和 UNKNOWN 恢复使用。完整规则见
+[自主策略配置示例](config.clusters.example.toml)。
 
 ## 弛豫扫描与 TS 初猜
 

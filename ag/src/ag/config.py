@@ -264,6 +264,7 @@ def validate_approval(cfg):
     if 'approval' not in cfg:
         return
     from ag.approval import timestamp, walltime_seconds
+    from ag.node_targeting import node_name
     from ag.render import declaration
     from ag.study import identifier
     try:
@@ -276,7 +277,7 @@ def validate_approval(cfg):
             raise ValueError('Expected approval.policies table')
         for name, policy in policies.items():
             cluster_name(name)
-            if not isinstance(policy, dict) or set(policy) != {
+            if not isinstance(policy, dict) or set(policy) - {'allowed_nodes', 'allow_relaxed'} != {
                     'studies', 'templates', 'clusters', 'max_cores_per_job',
                     'max_walltime', 'quote', 'set_at'}:
                 raise ValueError('Invalid approval policy fields')
@@ -287,6 +288,16 @@ def validate_approval(cfg):
                     raise ValueError('Policy lists must be nonempty unique names')
                 for value in values:
                     validate(value)  # Exact names only; no glob/regex patterns.
+            if type(policy.get('allow_relaxed', False)) is not bool:
+                raise ValueError('Policy allow_relaxed must be boolean')
+            allowed_nodes = policy.get('allowed_nodes', {})
+            if not isinstance(allowed_nodes, dict) or not allowed_nodes.keys() <= set(policy['clusters']):
+                raise ValueError('Policy allowed_nodes must map listed clusters to node lists')
+            for names in allowed_nodes.values():
+                if not isinstance(names, list):
+                    raise ValueError('Policy allowed_nodes requires a list for each cluster')
+                if len({node_name(name) for name in names}) != len(names):
+                    raise ValueError('Policy allowed_nodes requires unique node names per cluster')
             if type(policy['max_cores_per_job']) is not int or policy['max_cores_per_job'] < 1:
                 raise ValueError('Policy max_cores_per_job must be a positive integer')
             walltime_seconds(policy['max_walltime'])

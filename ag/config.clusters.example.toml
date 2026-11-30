@@ -29,9 +29,9 @@
 # quote = "<verbatim human instruction>"
 # set_at = "<timezone-aware ISO timestamp>"
 # expires_at = "<timezone-aware ISO timestamp after set_at>"
-# allow_relaxed = false  # true requires T188 frozen markers and plan permission; convergence floors remain
+# allow_relaxed = true  # requires matching plan permission and frozen validation evidence
 # [approval.autonomous_policies.water-round.clusters.default]
-# nodes = []  # only untargeted; targeted PBS needs exact nonempty node names
+# nodes = ["compute-a"]  # exact target on this entry; [] permits only untargeted submissions
 # max_committed_cores = 16
 # max_queued_cores = 16
 # max_jobs = 2

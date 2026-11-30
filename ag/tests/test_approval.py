@@ -386,7 +386,7 @@ def test_cancel_still_needs_dialog(cfg, prepared, monkeypatch, mode):
 
 
 @pytest.mark.parametrize('changes', [dict(studies=['other']), dict(templates=['crest']), dict(clusters=['other']),
-    dict(max_cores_per_job=4), dict(max_walltime='00:29:59')])
+    dict(max_cores_per_job=4), dict(max_walltime='00:29:59'), dict(allowed_nodes={'default': ['compute-a']})])
 def test_policy_mismatch_has_no_remote_calls(cfg, prepared, changes):
     p, _ = prepared
     policy(cfg, **changes)
@@ -399,7 +399,10 @@ def test_policy_mismatch_has_no_remote_calls(cfg, prepared, changes):
 @pytest.mark.parametrize('changes', [dict(studies=['sm*']), dict(studies=[]), dict(studies=['smoke', 'smoke']),
     dict(templates=['*']), dict(clusters=['def?ult']), dict(max_cores_per_job=True),
     dict(max_cores_per_job=0), dict(max_walltime='00:00:00'), dict(max_walltime='00:61:00'),
-    dict(quote=' '), dict(set_at='2026-10-23'), dict(unrecognized=True)])
+    dict(quote=' '), dict(set_at='2026-10-23'), dict(unrecognized=True),
+    dict(allow_relaxed=1), dict(allow_relaxed='true'), dict(allowed_nodes=['node-a']),
+    dict(allowed_nodes={'other': ['node-a']}), dict(allowed_nodes={'default': 'node-a'}),
+    dict(allowed_nodes={'default': ['node-a', 'node-a']}), dict(allowed_nodes={'default': ['node*']})])
 def test_invalid_policy_config(cfg, changes):
     policy(cfg, **changes)
     with pytest.raises(config.ConfigError):

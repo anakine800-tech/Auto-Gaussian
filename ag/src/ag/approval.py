@@ -166,21 +166,27 @@ def authorize(cfg, prepared, *, approval_id=None, policy_name=None):
         authorization.update(method='approval', approval_id=approval_id, quote=value['quote'],
                              record_sha256=digest(value))
     elif policy_name is not None:
-        # Legacy policies do not bind an immutable plan or its method exception.
-        # A matching template/core allowance must never grant relaxed autonomy.
-        if any('input_validation' in m for _, m, _ in prepared):
-            raise ValueError('Relaxed inputs cannot use legacy standing policies; plan-bound integration is required')
         from ag.config import validate_approval
         validate_approval(cfg)
         policy = cfg.get('approval', {}).get('policies', {}).get(policy_name)
         if policy is None:
             raise ValueError('Approval policy does not exist')
         for _, m, _ in prepared:
-            if (m['study_id'] not in policy['studies'] or m['template'] not in policy['templates']
-                    or m.get('cluster', 'default') not in policy['clusters']
-                    or m['cores'] > policy['max_cores_per_job']
-                    or walltime_seconds(m['walltime']) > walltime_seconds(policy['max_walltime'])):
-                raise ValueError('Approval policy study, template, cluster, cores or walltime mismatch')
+            cluster = m.get('cluster', 'default')
+            for field, value in (('studies', m['study_id']), ('templates', m['template']), ('clusters', cluster)):
+                if value not in policy[field]:
+                    raise ValueError(f'Approval policy does not include {value!r} in {field}')
+            if m['cores'] > policy['max_cores_per_job']:
+                raise ValueError('Approval policy max_cores_per_job exceeded')
+            if walltime_seconds(m['walltime']) > walltime_seconds(policy['max_walltime']):
+                raise ValueError('Approval policy max_walltime exceeded')
+            nodes = policy.get('allowed_nodes', {}).get(cluster, [])
+            if 'node_target' in m or nodes:
+                target = m.get('node_target', {}).get('name')
+                if target not in nodes:
+                    raise ValueError(f'Approval policy requires an explicit target in allowed_nodes for {cluster!r}')
+            if 'input_validation' in m and not policy.get('allow_relaxed', False):
+                raise ValueError('Approval policy requires allow_relaxed = true for relaxed inputs')
         authorization.update(method='policy', policy_name=policy_name,
                              quote=policy['quote'], rule_sha256=digest(policy))
     return authorization
