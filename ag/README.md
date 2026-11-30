@@ -185,16 +185,13 @@ studies_root = "<ABS_LOCAL_STUDIES_ROOT_OUTSIDE_GIT>"
 - `programs.xtb.root` 下应有 `bin/xtb`、`bin/crest` 和运行时所需的 `share/xtb`。
 - `local.studies_root` 必须在任何 Git checkout 之外；`local.python` 记录所选化学环境的
   解释器。该字段不会自动切换当前 shell 的 Python，运行 `ag` 前仍需激活正确环境。
-- `resources.max_cores` 限制单个作业和各资源档位；PBS 为 1–44，Slurm 为正整数。
-  保留 `mini`、`simple`、`general`、`complex` 四档定义；`queue` 填管理员确认可用的队列。
-- `resources.max_committed_cores` 是运行加排队的总额度，必须为整数，介于
-  `max_cores` 和 `4 × max_cores` 之间；省略时等于 `max_cores`，保持原有额度。
-  上面两个整数占位符替换后不要保留尖括号。单个作业仍受 `max_cores` 限制。
-- PBS 和 Slurm 都按该用户在该集群上的全部运行及排队作业（含挂起、其他电脑和非 ag
-  作业）检查总额度；Slurm 另计本地台账中尚未被调度器显示的预留。提交不读取 `pbsnodes`，
-  `qstat` / `squeue` 无法统计时仍拒绝。确认期间每个作业提交前重新检查占用。
-  确认对话框及终端摘要显示运行、排队、提交后合计和上限。ag 不限制运行中的核数：
-  集群空闲时，排队作业可能同时运行，运行中的核数可能达到总额度。
+- `resources.max_cores` 是单作业和各资源档位的核数上限。PBS、Slurm 各入口都显式填写正整数，Gaussian 的每个档位须能放在一个节点上。
+  保留 `mini`、`simple`、`general`、`complex` 四档定义。PBS 的 `queue` 填管理员确认可用的队列。
+- `resources.max_committed_cores` 限制本人运行加排队的总核数。省略时取本入口的 `max_cores`，显式设置时可填任何不小于 `max_cores` 的整数。例如单作业 48 核的入口可以设总额度 2000 核。
+- `resources.max_queued_cores` 可选，单独限制排队核数。配置时须为正整数，规划时宜取总额度以内的值。提交把本次申请同时加入总核数和排队核数核算。
+- 核算覆盖该账号的全部作业，包括其他电脑和非 ag 提交的作业。运行核数计入总额度，排队、挂起及适用的本地未观测预留同时计入排队和总额度。确认前检查整批申请，确认后在每个作业提交前复查。`qstat` / `squeue` 无法统计时拒绝提交。
+- 多个队列入口使用同一调度器、同一规范化 SSH 配置文件路径及同一登录别名时，共享一次远程作业统计，并合计各入口适用的本地预留。总上限取组内各入口有效总额度的最小值。排队上限取组内显式配置值的最小值，整组均省略时，排队核数仍计入总额度。
+- `resources.scheduler_max_running_cores` 可选，记录由调度器管理员实施的同时运行核数上限。`ag route` 用它评估候选，`ag submit` 仅在摘要中展示，运行限额的设置与执行由调度器负责。集群空闲时，排队作业可能同时启动。
 - 每次 SSH/scp 调用（含只读重试）追加到配置目录内 `ssh-log/<集群名>-<YYYY-MM>.jsonl`。
   日志只含 UTC 时间、集群名、工具、操作类型、尝试序号、结果、返回码、耗时和错误类别，
   不含连接信息、命令、路径或 stderr 原文。文件权限为 0600，拒绝符号链接；

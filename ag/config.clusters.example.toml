@@ -161,11 +161,9 @@ root = "<absolute xtb and crest installation root>"
 # Optional hard per-job walltime; omitted means no extra ag limit.
 # A scheduler may still impose its own limit.
 # max_walltime = "36:00:00"
-# default MUST explicitly retain max_cores = 44 in local configuration.
-# Per-job/tier cap: positive integer, no larger than one eligible node.
-# Gaussian runs on one node; size for the smallest eligible node.
-# Running + queued cap: integer >= max_cores; no four-times ceiling.
-# ag does not limit concurrently running cores.
+# For an existing 44-core default entry, keep its per-job limit explicit.
+# Size each entry for its smallest eligible Gaussian node.
+# The running plus queued cap defaults to max_cores when omitted.
 max_cores = 44
 max_committed_cores = 88
 # Optional examples only; replace with owner-approved limits.
@@ -219,13 +217,10 @@ root = "<absolute xtb and crest installation root>"
 # default_tier = "mini"
 # The same optional hard walltime is supported for Slurm.
 # max_walltime = "24:00:00"
-# Example limits only; replace with the intended local allowance.
-# Per-job/tier cap: positive integer, no larger than one eligible node.
-# Gaussian runs on one node; size for the smallest eligible node.
-# Running + queued cap: integer >= max_cores; no four-times ceiling.
-# ag does not limit concurrently running cores.
-max_cores = 44
-max_committed_cores = 44
+# Synthetic account with a 48-core per-job cap and a larger queue allowance.
+max_cores = 48
+max_committed_cores = 2400
+max_queued_cores = 1000
 # Legacy budget_core_hours is accepted but ignored by submission checks.
 # Only the requested maximum core-hours is shown; ledgers still record usage.
 [clusters.batch.resources.tiers.mini]
@@ -244,7 +239,8 @@ mem_gb = 120
 
 # A second queue entry for the SAME login: copy the exact SSH config_file and
 # host from batch. Different partition/account/qos do not create another cap.
-# The shared cap is the minimum max_committed_cores across matching entries.
+# Both entries use the smaller total (2000 cores). The 1000-core queue cap
+# set on batch applies to both, including batch-test where it is omitted.
 [clusters.batch-test]
 scheduler = "slurm"
 partition = "<test partition>"
@@ -264,7 +260,7 @@ g16root = "<absolute Gaussian executable directory>"
 root = "<absolute xtb and crest installation root>"
 [clusters.batch-test.resources]
 max_cores = 44
-max_committed_cores = 44
+max_committed_cores = 2000
 [clusters.batch-test.resources.tiers.mini]
 cores = 4
 mem_gb = 10
