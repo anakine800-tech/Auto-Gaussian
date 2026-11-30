@@ -113,6 +113,25 @@ def template_method(template, value):
         require(set(params) == {'--analysis', '--grid'}, 'Multiwfn requires explicit analysis and grid')
 
 
+def reroute_limits(value):
+    """Omitting the table disables rerouting for historical plans and rules."""
+    if 'reroute' not in value:
+        return None
+    options = value['reroute']
+    require(isinstance(options, dict) and 'entries' in options and
+            not set(options) - {'entries', 'min_queue_minutes', 'max_per_object', 'max_per_wake'},
+            'Invalid reroute settings')
+    entries = options['entries']
+    names(entries, cluster_name, 'reroute entries')
+    require(len(entries) == len(set(entries)) and set(entries) <= set(value['clusters']),
+            'Reroute entries must be unique authorized entries')
+    minutes = integer(options.get('min_queue_minutes', 360), 'min_queue_minutes')
+    per_object = integer(options.get('max_per_object', 1), 'max_per_object')
+    per_wake = integer(options.get('max_per_wake', 2), 'max_per_wake')
+    require(per_object <= 2 and per_wake <= 2, 'Reroute limits exceed the round/wake ceiling')
+    return dict(entries=entries, min_queue_minutes=minutes, max_per_object=per_object, max_per_wake=per_wake)
+
+
 def validate_plan_bounds(value):
     """Validate only the machine-readable submission limits in a plan.
 
@@ -121,7 +140,7 @@ def validate_plan_bounds(value):
     are checked by the store/adapter; attempt_limit and valid_until remain in
     the existing plan spec rather than creating contradictory duplicate limits.
     """
-    fields(value, PLAN_BOUND_KEYS, 'plan submission policy')
+    fields(value, PLAN_BOUND_KEYS | ({'reroute'} if isinstance(value, dict) and 'reroute' in value else set()), 'plan submission policy')
     digest(value['routing_sha256'], 'routing_sha256')
     names(value['templates'], render.declaration, 'templates')
     require(set(value['templates']) <= SUPPORTED, 'Template has no autonomous method verifier')
@@ -139,6 +158,7 @@ def validate_plan_bounds(value):
             integer(limit[key], key)
         require(limit['max_queued_cores'] <= limit['max_committed_cores'],
                 'Contradictory queued/committed core limits')
+    reroute_limits(value)
     fields(value['methods'], set(value['templates']), 'template methods')
     for template, methods in value['methods'].items():
         require(isinstance(methods, list) and bool(methods), 'Explicit method list required')
@@ -149,7 +169,7 @@ def validate_plan_bounds(value):
 
 def validate_policy(value):
     """Validate config only. Expiry is checked separately for every action."""
-    fields(value, POLICY_KEYS, 'autonomous policy')
+    fields(value, POLICY_KEYS | ({'reroute'} if isinstance(value, dict) and 'reroute' in value else set()), 'autonomous policy')
     require(value['schema'] == SCHEMA, 'Unsupported autonomous policy schema')
     study.identifier(value['study_id'])
     digest(value['study_key'], 'study_key')
@@ -159,7 +179,7 @@ def validate_policy(value):
     text(value['quote'], 'quote')
     require(approval.timestamp(value['set_at']) < approval.timestamp(value['expires_at']),
             'Policy expiry must follow set_at')
-    validate_plan_bounds({key: value[key] for key in PLAN_BOUND_KEYS})
+    validate_plan_bounds({key: value[key] for key in PLAN_BOUND_KEYS | ({'reroute'} & value.keys())})
     return deepcopy(value)
 
 
@@ -175,6 +195,12 @@ def check_plan_bounds(policy, spec):
     require(isinstance(spec, dict) and 'submission_policy' in spec,
             'Plan has no machine-readable submission policy')
     planned = validate_plan_bounds(spec['submission_policy'])
+    limits, ceiling = reroute_limits(policy), reroute_limits(planned)
+    if limits:
+        require(ceiling is not None and set(limits['entries']) <= set(ceiling['entries'])
+                and limits['min_queue_minutes'] >= ceiling['min_queue_minutes']
+                and all(limits[k] <= ceiling[k] for k in ('max_per_object', 'max_per_wake')),
+                'Reroute rule exceeds confirmed plan')
     integer(spec.get('attempt_limit'), 'plan attempt_limit')
     valid_until = spec.get('valid_until')
     require(type(valid_until) in (int, float) and math.isfinite(valid_until) and valid_until > 0,
@@ -443,7 +469,7 @@ def check_attempt(cfg, path, policy):
                 inputs=input_records, method=actual, method_verified=True)
 
 
-def check_budget(policy, *, plan_spec, round_attempts, requested_attempts, occupancy):
+def check_budget(policy, *, plan_spec, round_attempts, requested_attempts, occupancy, queue_handoff=False):
     """Pure rejection check. Caller MUST supply replayed counts and live totals.
 
     occupancy is grouped by real scheduler/account and already deduplicated:
@@ -487,7 +513,9 @@ def check_budget(policy, *, plan_spec, round_attempts, requested_attempts, occup
         for used, delta, cap in (('committed_cores', 'requested_cores', 'max_committed_cores'),
                                 ('queued_cores', 'requested_cores', 'max_queued_cores'),
                                 ('jobs', 'requested_jobs', 'max_jobs')):
-            require(group[used] + group[delta] <= min(limit[cap] for limit in limits),
-                    'Shared-account autonomous limit exceeded: ' + cap)
+            if group[used] + group[delta] > min(limit[cap] for limit in limits):
+                from ag.autonomy import ObjectRefused
+                error = ObjectRefused if queue_handoff else ValueError
+                raise error('Shared-account autonomous limit exceeded: ' + cap)
     require(requested_jobs == requested_attempts, 'Requested job/Attempt count mismatch')
     return {'pause_after_consumption': (round_attempts + requested_attempts) * 10 >= maximum * 9}

@@ -148,6 +148,7 @@ READ_OPERATIONS = frozenset({'identity', 'queues', 'nodes', 'jobs', 'root_check'
                             'metadata', 'parent_chk_metadata', 'parent_chk_environment', 'output_exists', 'listing', 'receipt',
                             'output_observation', 'completion_marker', 'session_processes',
                             'slurm_jobs', 'slurm_accounting', 'slurm_find', 'slurm_history',
+                            'pbs_evidence_version', 'pbs_evidence_server', 'pbs_evidence_job',
                             'slurm_partitions', 'slurm_tools', 'storage_usage', 'pbs_inventory', 'doctor_probes'})
 
 
@@ -245,6 +246,21 @@ class SSHTransport:
         result = Result(p.returncode, stdout, p.stderr)
         exact_notice = result.openssh_kex_notice
         result.stderr = redact_stderr(p.stderr, self.cfg)
+        if argv[-2:] == ['--', remote.pbs_evidence_version().text]:
+            # Some Torque clients return a successful version record on stderr.
+            # Preserve only the recognized public format before redaction.
+            from ag.pbs import parse_evidence_version
+            try:
+                parse_evidence_version(stdout, p.stderr, p.returncode)
+            except ValueError:
+                pass
+            else:
+                result.stderr = p.stderr
+        if argv[-2:-1] == ['--'] and argv[-1].startswith('env LC_ALL=C TZ=UTC qstat -f -1 '):
+            from ag import pbs
+            job = argv[-1].split()[-1]
+            if pbs.evidence_job_absent(stdout, p.stderr, p.returncode, job_id=job):
+                result.absent_pbs_job = job
         if exact_notice:
             result._kex_notice_stderr = result.stderr
         return result

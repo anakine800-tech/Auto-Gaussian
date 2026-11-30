@@ -1,0 +1,7 @@
+{
+  "source_kind": "sanitized_readonly_capture",
+  "operation": "pbs_evidence_server",
+  "returncode": 0,
+  "stdout": "Server: fixture-server2.invalid\n    server_state = Active\n    scheduling = True\n    total_jobs = 00\n    state_count = Transit:0 Queued:0 Held:0 Waiting:0 Running:00 Exiting:0 Com\n\tplete:0 \n    acl_hosts = fixture7\n    managers = fixture8@fixture7\n    operators = fixture8@fixture7\n    default_queue = fixture12\n    log_events = 000\n    mail_from = fixture6\n    resources_assigned.mem = 000000000000b\n    resources_assigned.nodect = 00\n    scheduler_iteration = 000\n    node_check_rate = 000\n    tcp_timeout = 000\n    job_stat_rate = 00\n    poll_jobs = True\n    mom_job_sync = True\n    pbs_version = 4.2.10\n    keep_completed = 000\n    next_job_number = 00000\n    net_counter = 0 0 0\n    moab_array_compatible = True\n    nppcu = 0\n\n",
+  "stderr": "** WARNING: connection is not using a post-quantum key exchange algorithm.\n** This session may be vulnerable to \"store now, decrypt later\" attacks.\n** The server may need to be upgraded. See https://openssh.com/pq.html\n"
+}

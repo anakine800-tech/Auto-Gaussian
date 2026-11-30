@@ -447,3 +447,49 @@ def storage_usage(cfg):
     root = contained(cfg, cfg['remote']['ag_root'])
     # du's default does not follow encountered symlinks; reject root symlinks.
     return Command('storage_usage', f'{path_checks(root)} && test -d {quote(root)} && du -s -k -- {quote(root)}')
+
+
+def pbs_evidence_version():
+    """Read the qstat client dialect without assuming qdel has --version."""
+    return Command('pbs_evidence_version', 'env LC_ALL=C TZ=UTC qstat --version')
+
+
+def pbs_evidence_server():
+    """Read the configured default server; this does not select any job."""
+    return Command('pbs_evidence_server', 'env LC_ALL=C TZ=UTC qstat -Bf')
+
+
+def pbs_evidence_job(job):
+    from ag.pbs import full_job_id
+    return Command('pbs_evidence_job', 'env LC_ALL=C TZ=UTC qstat -f -1 ' + quote(full_job_id(job)))
+
+
+def reroute_slurm_queue(owner, cluster):
+    # Clear inherited viewer filters before inferring absence. --all includes
+    # hidden partitions, --local excludes federation and the account stays exact.
+    from ag.slurm import reroute_cluster
+    target = ' --clusters=' + quote(reroute_cluster(cluster)) if cluster is not None else ''
+    filters = ('SLURM_CLUSTERS', 'SQUEUE_ALL', 'SQUEUE_ARRAY', 'SQUEUE_SORT', 'SQUEUE_FEDERATION',
+               'SQUEUE_LOCAL', 'SQUEUE_PRIORITY', 'SQUEUE_SIB', 'SQUEUE_SIBLING', 'SQUEUE_FORMAT',
+               'SQUEUE_FORMAT2', 'SQUEUE_ACCOUNT', 'SQUEUE_NAMES', 'SQUEUE_LICENSES', 'SQUEUE_PARTITION',
+               'SQUEUE_QOS', 'SQUEUE_STATES', 'SQUEUE_USERS')
+    env = 'env ' + ''.join('-u ' + key + ' ' for key in filters)
+    return Command('slurm_jobs', env + 'LC_ALL=C squeue --all --states=all --local' + target +
+                   ' -h -u ' + quote(slurm_token(owner)) + " -r -o '%i|%.200j|%.64u|%T|%C|%M|%P'")
+
+
+def reroute_slurm_history(job):
+    """Include duplicate accounting instances so a recycled number cannot be selected."""
+    return Command('slurm_accounting', 'env -u SLURM_CLUSTERS -u SACCT_FEDERATION '
+                   'LC_ALL=C TZ=UTC SLURM_TIME_FORMAT=standard sacct --local -X --duplicates '
+                   '-n -P --jobs=' + slurm_job_id(job) +
+                   ' --format=Cluster%256,JobIDRaw%64,JobName%200,User%64,DBIndex%32,'
+                   'Submit%32,Start%32,End%32,State%64,ElapsedRaw%32,Restarts%20')
+
+
+def reroute_slurm_cancel(job, instance):
+    cluster, owner, name = (slurm_token(instance[k]) for k in ('cluster', 'owner', 'name'))
+    if cluster.lower() == 'all':
+        raise ValueError('An exact Slurm cluster is required')
+    return Command('cancel', f'env -u SLURM_CLUSTERS scancel --clusters={quote(cluster)} '
+                   f'--user={quote(owner)} --name={quote(name)} {slurm_job_id(job)}')

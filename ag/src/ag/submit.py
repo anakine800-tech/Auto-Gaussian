@@ -87,7 +87,8 @@ def _autonomous_unobserved_cores(root_cfg, selected, jobs, *, exclude=None):
 
 def autonomy_context(value, study_id):
     from ag import study
-    if isinstance(value, dict) and value.get('reroute_source') is not None:
+    from ag.cancel import QueueSource
+    if isinstance(value, dict) and value.get('reroute_source') is not None and not isinstance(value['reroute_source'], QueueSource):
         raise ValueError('需要你看，请在 Mac 上人工确认取消；自主改投及取消后继未启用')
     required = {'run_id', 'token', 'plan_sha256', 'policy_name', 'object_id', 'job_class'}
     if (not isinstance(value, dict) or not required <= set(value)
@@ -102,7 +103,7 @@ def autonomy_context(value, study_id):
     failure = value.get('failure_class')
     if failure is not None:
         study.identifier(failure)
-    return dict({key: item for key, item in value.items() if key != 'reroute_source'},
+    return dict(value,
                 study_id=study_id, failure_class=failure)
 
 
@@ -183,6 +184,7 @@ class AutonomousSubmission:
     def __init__(self, cfg, path, context):
         self.cfg, self.path = cfg, path
         self.context = autonomy_context(context, path.parent.parent.name)
+        self.queue_source = self.context.get('reroute_source')
         self.requested_failure_class = self.context['failure_class']
         self.remedy_source = None
         self.rule_sha256 = None
@@ -214,8 +216,14 @@ class AutonomousSubmission:
         excluded = self.path.name if consumed else None
         if 'reroute_source' in manifest:
             raise ValueError('需要你看，请在 Mac 上人工确认取消；自主改投及取消后继未启用')
-        self.remedy_source = autonomy_submission.verify_remedy_evidence(cfg, snapshot, self.context['object_id'],
-            self.prepared_remedy, exclude_attempt=excluded)
+        if self.queue_source is None:
+            self.remedy_source = autonomy_submission.verify_remedy_evidence(cfg, snapshot, self.context['object_id'],
+                self.prepared_remedy, exclude_attempt=excluded)
+        else:
+            guard.check_link(cfg, cluster=self.queue_source.selected['_cluster'])
+            self.queue_source.verify(cfg, snapshot, self.context, digest, path=self.path, exclude=excluded)
+            if autonomy_policy.reroute_limits(policy) != self.queue_source.limits:
+                raise ValueError('Reroute rule changed before dispatch')
         actual_failure = self.remedy_source['failure_class'] if self.remedy_source else None
         if consumed and (self.remedy_source != self.reservation['record']['remedy_source']
                          or actual_failure != self.reservation['record']['failure_class']):
@@ -277,7 +285,8 @@ class AutonomousSubmission:
             requested_cores=manifest['cores'], requested_jobs=1)]
         account_job_cap = route.autonomous_account_job_cap(cfg, manifest['cluster'])
         if account_job_cap is not None and occupancy[0]['jobs'] + 1 > account_job_cap:
-            raise ValueError('Bound routing shared-account autonomous job limit exceeded')
+            error = autonomy.ObjectRefused if self.queue_source else ValueError
+            raise error('Bound routing shared-account autonomous job limit exceeded')
         if self.live is not None:
             running, queued = (slurm.core_breakdown(jobs, username) if is_slurm
                                else status.core_breakdown(jobs, username))
@@ -299,8 +308,14 @@ class AutonomousSubmission:
                 if (running + queued + held + manifest['cores'] > committed_cap(selected)
                         or queue_cap is not None and queued + held + manifest['cores'] > queue_cap):
                     raise ValueError('Live account core limit exceeded with an unbound UNKNOWN reservation')
+        if self.queue_source and self.live is not None:
+            entry_cap = optional_resource_caps(selected).get('max_queued_cores')
+            load = occupancy[0]
+            if (load['committed_cores'] + manifest['cores'] > committed_cap(selected)
+                    or entry_cap is not None and load['queued_cores'] + manifest['cores'] > entry_cap):
+                raise autonomy.ObjectRefused('Queue handoff no longer fits the account')
         autonomy_policy.check_budget(policy, plan_spec=snapshot['plans'][snapshot['current_plan']]['body']['spec'],
-            round_attempts=len(records), requested_attempts=1, occupancy=occupancy)
+            round_attempts=len(records), requested_attempts=1, occupancy=occupancy, queue_handoff=self.queue_source is not None)
         bound_policy(cfg, guard.snapshot, self.context)
         guard.check_current('submit')
         if not approval.timestamp(policy['set_at']).timestamp() <= autonomy.now() < approval.timestamp(policy['expires_at']).timestamp():
@@ -316,6 +331,8 @@ class AutonomousSubmission:
     def refresh_remedy(self):
         """Read/hash scientific sources before taking any submission mutex."""
         from ag import autonomy, autonomy_submission
+        if self.queue_source is not None:
+            return
         current = autonomy.status(self.cfg, self.context['study_id'])['state']
         options = {'exclude_attempt': self.path.name if self.reservation is not None else None}
         if self.prepared_remedy is None:
@@ -348,7 +365,7 @@ class AutonomousSubmission:
                 states={str(self.path.parent.parent): guard.snapshot})
             saved = autonomy_submission.write_reservation(cfg, self.path, record,
                 batch_inputs=evidence['batch_inputs'], verified_state=guard.snapshot,
-                validate_consume=guard.validate_consume, prepared_remedy=self.prepared_remedy)
+                validate_consume=guard.validate_consume, prepared_remedy=self.prepared_remedy, queue_source=self.queue_source)
             self.reservation = saved
             claim(self.path / '.submit-claim')
             approval.archive(self.path, saved['authorization'], summary)
@@ -361,6 +378,8 @@ class AutonomousSubmission:
             return saved['authorization']
 
     def boundary(self, stage):
+        if self.queue_source is not None and stage == 'dispatch':
+            self.queue_source.refresh()
         self.refresh_remedy()
         with autonomous_transaction(self.cfg), self.guard() as guard:
             self.checked(guard, consumed=True)
@@ -455,12 +474,19 @@ def prepare_autonomous(cfg, *, study_name, context, options):
         current = autonomous_configuration(cfg)
         autonomy.check_presubmit_retry(guard.snapshot, c['object_id'])
         policy, digest = bound_policy(current, guard.snapshot, c)
+        if c.get('reroute_source') is not None:
+            c['reroute_source'].verify(current, guard.snapshot, c, digest)
         guard.check_link(current)
         selection = route.autonomous_selection(current, guard.snapshot, c,
             template=options['template'], walltime=options['walltime'],
             requested_tier=options.get('tier'), parent_cluster=parent_cluster)
         choice = selection['result']['recommendation']
         if choice is None:
+            if c.get('reroute_source') is not None:
+                guard.check_current('reroute')
+                journal.append(Path(current['local']['studies_root']) / study_name, 'reroute',
+                               c['reroute_source'].path.name, 'deferred', selection['result']['reason'])
+                raise WaitingForRoute('Queue reroute skipped: ' + selection['result']['reason'])
             evidence = autonomy_submission.read_reservations(current,
                 states={str(Path(current['local']['studies_root']) / study_name): guard.snapshot})
             saved = autonomy_submission.write_waiting(current, study_name, selection,
@@ -487,12 +513,18 @@ def prepare_autonomous(cfg, *, study_name, context, options):
             fresh_policy, fresh_digest = bound_policy(fresh, guard.snapshot, c)
             if fresh_digest != digest or fresh != current:
                 raise ValueError('Configuration or rule changed during preparation')
+            if c.get('reroute_source') is not None:
+                c['reroute_source'].verify(fresh, guard.snapshot, c, fresh_digest)
             guard.check_link(fresh, cluster=choice['cluster'])
             selected = route.autonomous_selection(fresh, guard.snapshot, c,
                 template=values['template'], walltime=values['walltime'],
                 requested_tier=values['tier'], parent_cluster=parent_cluster)['result']['recommendation']
             keys = ('cell_id', 'cluster', 'tier', 'cores', 'mem_gb', 'capacity_node', 'target_node', 'node_fraction')
             if selected is None or any(selected.get(k) != choice.get(k) for k in keys):
+                if c.get('reroute_source') is not None:
+                    journal.append(Path(fresh['local']['studies_root']) / study_name, 'reroute',
+                                   c['reroute_source'].path.name, 'deferred', 'Target changed before preparation')
+                    raise WaitingForRoute('Reroute target changed before Attempt publication')
                 raise autonomy.ObjectRefused('Routing selection changed before Attempt publication')
             consumed = [row for row in guard.snapshot.get('submissions', {}).values()
                         if row['round_id'] == guard.snapshot['current_round']]
@@ -566,11 +598,15 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
     return text
 
 
-def _fresh_target_check(cfg, manifest, transport, username, *, claimed):
+def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False):
     phase = 'after upload, before qsub' if claimed else 'after confirmation'
     try:
         node_targeting.fresh_check(cfg, manifest, transport, username, claimed)
     except ValueError as exc:
+        if queue_handoff and str(exc).startswith(('Target capacity changed', 'Target node unavailable:', 'PBS shared-account core limit',
+                                                  'PBS shared-account queued core limit')):
+            from ag.autonomy import ObjectRefused
+            raise ObjectRefused(f'PBS target check {phase}: {exc}') from exc
         raise ValueError(f'PBS target check {phase}: {exc}') from exc
 
 
@@ -606,8 +642,16 @@ def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomou
         except autonomy.ObjectRefused as exc:
             for id_ in ids:
                 name = attempt.find(cfg, id_).parent.parent.name
-                autonomy.object_refused(cfg, name, autonomous.get('run_id'), autonomous.get('token'),
-                                        autonomous.get('object_id'), str(exc))
+                from ag.cancel import QueueSource
+                source = autonomous.get('reroute_source')
+                if isinstance(source, QueueSource):
+                    with autonomy.submission_guard(cfg, name, autonomous['run_id'], autonomous['token'],
+                                                   plan_sha256=autonomous['plan_sha256']) as guard:
+                        guard.check_current('reroute')
+                        journal.append(source.path.parent.parent, 'reroute', source.path.name, 'deferred', str(exc))
+                else:
+                    autonomy.object_refused(cfg, name, autonomous.get('run_id'), autonomous.get('token'),
+                                            autonomous.get('object_id'), str(exc))
             raise
         except TransportError as exc:
             for id_ in ids:
@@ -694,10 +738,13 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         limits = optional_resource_caps(cfg)
         queue_cap = limits.get('max_queued_cores')
         requested = sum(m['cores'] for _, m, _ in prepared)
+        from ag.autonomy import ObjectRefused
+        queue_handoff = bool(autonomous_run and autonomous_run.queue_source)
+        capacity_error = ObjectRefused if queue_handoff else ValueError
         if used + requested > cap:
-            raise ValueError(f'Core limit exceeded: {used} occupied + {requested} requested / {cap} cap')
+            raise capacity_error(f'Core limit exceeded: {used} occupied + {requested} requested / {cap} cap')
         if queue_cap is not None and queued + requested > queue_cap:
-            raise ValueError(f'Queued core limit exceeded: {queued} queued + {requested} requested / {queue_cap} cap')
+            raise capacity_error(f'Queued core limit exceeded: {queued} queued + {requested} requested / {queue_cap} cap')
         if is_slurm:
             budget.check(cfg, sum(budget.requested(m) for _, m, _ in prepared), ledger=budget_ledger)
         budget_text = budget.summary(cfg, sum(budget.requested(m) for _, m, _ in prepared)) if is_slurm else None
@@ -747,7 +794,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 raise ValueError('Inputs changed during confirmation')
         # Re-query after human confirmation, before authorization/Claim consumption.
         for _, m, _ in prepared:
-            _fresh_target_check(cfg, m, transport, username, claimed=False)
+            _fresh_target_check(cfg, m, transport, username, claimed=False, queue_handoff=queue_handoff)
         if autonomous_run is None:
             approval.consume(cfg, prepared, authorization)
         results = []
@@ -800,9 +847,9 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     fresh_used += fresh_held
                     fresh_queued += fresh_held
                 if fresh_used + m['cores'] > cap:
-                    raise ValueError('Core limit changed during confirmation; stop')
+                    raise capacity_error('Core limit changed during confirmation; stop')
                 if queue_cap is not None and fresh_queued + m['cores'] > queue_cap:
-                    raise ValueError('Queued core limit changed during confirmation; stop')
+                    raise capacity_error('Queued core limit changed during confirmation; stop')
                 if path.name in attachments:
                     parent, observed = attachments[path.name]
                     if parent_chk.resolve(cfg, m, jobs) != parent:
@@ -843,7 +890,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                         if (size, digest) != (len(data), sha256(data).hexdigest()):
                             raise ValueError('Uploaded file hash mismatch; stop')
                 # Upload can take time: do not admit using the earlier observation.
-                _fresh_target_check(cfg, m, transport, username, claimed=True)
+                _fresh_target_check(cfg, m, transport, username, claimed=True, queue_handoff=queue_handoff)
                 dispatch_command = remote.slurm_submit(cfg, m) if is_slurm else remote.submit(cfg, m)
                 if autonomous_run is not None:
                     live_user, live_jobs, _ = status.inventory(transport, cfg)

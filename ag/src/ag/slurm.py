@@ -176,3 +176,35 @@ def parse_nodes(text, partition):
         else:
             rows[name] = row
     return list(rows.values())
+
+
+def reroute_cluster(value):
+    cluster = remote.slurm_token(value)
+    if cluster.lower() == 'all':
+        raise ValueError('Reroute requires one Slurm cluster')
+    return cluster
+
+
+def reroute_history(text, job, name, owner, scheduler_cluster):
+    """One local ordinary batch instance with untruncated accounting history."""
+    from datetime import datetime, timezone
+    rows = text.splitlines()
+    if len(rows) != 1:
+        raise ValueError('Missing or ambiguous Slurm accounting instance')
+    fields = rows[0].split('|')
+    widths = (256, 64, 200, 64, 32, 32, 32, 32, 64, 32, 20)
+    if len(fields) != len(widths) or any(not v or len(v) >= w for v, w in zip(fields, widths)):
+        raise ValueError('Incomplete Slurm reroute accounting record')
+    cluster, number, job_name, user, index, submitted, start, end, state, elapsed, restarts = fields
+    if ((number, job_name, user) != (job, name, owner) or remote.slurm_token(cluster).lower() == 'all'
+            or scheduler_cluster not in (None, cluster) or not re.fullmatch(r'[1-9][0-9]*', index)
+            or not re.fullmatch(r'0|[1-9][0-9]*', elapsed) or not re.fullmatch(r'0|[1-9][0-9]*', restarts)):
+        raise ValueError('Slurm reroute job/owner/cluster identity differs')
+    if re.fullmatch(r'CANCELLED by [0-9]+', state):
+        state = 'CANCELLED'
+    if state not in ACTIVE | TERMINAL:
+        raise ValueError('Unknown Slurm reroute accounting state')
+    queued_at = datetime.strptime(submitted, '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc).timestamp()
+    instance = dict(cluster=cluster, job_id=number, name=job_name, owner=user, db_index=index, submit=queued_at)
+    never_started = (state == 'PENDING' and start == end == 'Unknown' and elapsed == restarts == '0')
+    return instance, state, never_started

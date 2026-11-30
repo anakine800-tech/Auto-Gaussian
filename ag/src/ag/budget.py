@@ -161,7 +161,8 @@ def unobserved_cores(cfg, jobs, ledger, *, exclude=None):
     Reserve still-unsettled local jobs absent from the queue. An UNKNOWN job
     without a bound ID is conservatively counted until read-only reconciliation.
     """
-    from ag import attempt
+    from ag import attempt, autonomy_submission, submission
+    study_states = {}
     visible = {job['job_id']: job for job in jobs}
     cores = 0
     for aid, row in ledger['attempts'].items():
@@ -171,13 +172,22 @@ def unobserved_cores(cfg, jobs, ledger, *, exclude=None):
         record = attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
         if record is None:
             raise ValueError(f'Attempt {aid}: budget/core reservation cluster mismatch')
-        m, _, job = record
+        m, local, job = record
         if m['bundle_sha256'] != row['bundle_sha256']:
             raise ValueError(f'Attempt {path.name} (study {m["study_id"]}): budget/core reservation identity mismatch')
         observed = visible.get(job)
         if observed is not None and observed.get('name') != m['attempt_id']:
             raise ValueError(f'Attempt {aid}: scheduler/core reservation identity mismatch')
         if observed is None:
+            if job is not None and local.get('queue_handoff') == 'departed':
+                root = path.parent.parent
+                with autonomy_submission._capture_reads():
+                    if root not in study_states:
+                        study_states[root] = autonomy_submission._load_state(root, {}, readonly=True)
+                    handoff = (study_states[root] or {}).get('queue_handoffs', {}).get(aid)
+                    if handoff and autonomy_submission.verified_departure(path, submission.qualified(m, job),
+                            study_states[root], account_sha256=autonomy_submission.account_identity(cfg)):
+                        continue
             cores += m['cores']
     return cores
 

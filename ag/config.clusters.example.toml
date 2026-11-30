@@ -46,6 +46,14 @@
 # opt_convergence = "tight"
 # scf_convergence = 8
 
+# Optional queue handoff. Also list these exact entries in the confirmed plan
+# and policy cluster limits. Omit the table to keep queue rerouting disabled.
+# [approval.autonomous_policies.water-round.reroute]
+# entries = ["default"]
+# min_queue_minutes = 360
+# max_per_object = 1
+# max_per_wake = 2
+
 [local]
 python = "<absolute local Python executable>"
 studies_root = "<absolute local studies directory outside Git>"
