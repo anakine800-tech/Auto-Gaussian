@@ -679,9 +679,11 @@ def _context(record):
         _require(isinstance(source['outputs'], list) and isinstance(source['completion'], dict),
                  'Invalid remedy evidence')
         if record['failure_class'] is None:
-            _require(source['completion'].get('source') == 'human-resolution'
-                     and source['completion'].get('manual_resolution', {}).get('kind') == 'unknown',
-                     'Unknown continuation requires explicit human resolution')
+            mode = source['completion'].get('source')
+            field = 'auto_resolution' if mode == 'verified-absence' else 'manual_resolution'
+            _require(mode in ('verified-absence', 'human-resolution')
+                     and source['completion'].get(field, {}).get('kind') == 'unknown',
+                     'Unknown continuation requires a verified resolution')
         for output in source['outputs']:
             _fields(output, {'name', 'size', 'sha256'}, 'remedy output')
             _require(isinstance(output['name'], str) and Path(output['name']).name == output['name']
@@ -1004,7 +1006,7 @@ def _completion(path, manifest, report):
     _require(type(current.get('exit_status')) is int, 'Missing terminal return code')
     source = current.get('completion_source')
     if manifest.get('scheduler') == 'slurm':
-        _require(source == 'sacct' and current.get('scheduler_state') in slurm.TERMINAL
+        _object_require(source == 'sacct' and current.get('scheduler_state') in slurm.TERMINAL
                  and all(type(current.get(key)) is int and current[key] >= 0
                          for key in ('exit_code', 'exit_signal', 'allocated_cpus'))
                  and current.get('exit_status') == current['exit_code']
@@ -1014,7 +1016,7 @@ def _completion(path, manifest, report):
                       ('scheduler_state', 'exit_code', 'exit_signal', 'allocated_cpus', 'elapsed')}
     else:
         receipt = current.get('receipts', {}).get('exit')
-        _require(source == 'ag-exit.json' and isinstance(receipt, dict)
+        _object_require(source == 'ag-exit.json' and isinstance(receipt, dict)
                  and receipt.get('PBS_JOBID') == job
                  and type(receipt.get('returncode')) is int and 0 <= receipt['returncode'] <= 255
                  and current.get('exit_status') == receipt['returncode']
@@ -1023,7 +1025,7 @@ def _completion(path, manifest, report):
         approval.timestamp(receipt.get('finished_at'))
         completion = dict(receipt=deepcopy(receipt))
     observed = current.get('scheduler_observed_at')
-    _require(type(observed) in (int, float) and observed >= 0,
+    _object_require(type(observed) in (int, float) and observed >= 0,
              'Missing terminal observation time')
     return dict(source=source, job_id=report['job_id'], observed_at=observed, **completion), sha256(raw).hexdigest()
 
@@ -1365,7 +1367,7 @@ def _negative_unknown(cfg, record, manifest, report, consumed, current):
 
 
 def _unknown_accounting(cfg, path, record, manifest, report, consumed, resolution, raw, aliases):
-    """Only accounting may extend a replayable human decision past the status TTL."""
+    """Only accounting may extend a verified resolution past the status TTL."""
     from ag import autonomy
     if Path(cfg['local']['studies_root']).absolute() != Path(record['studies_root']):
         # A different cache root cannot replay the owner's current inventory.
@@ -1389,11 +1391,16 @@ def _unknown_accounting(cfg, path, record, manifest, report, consumed, resolutio
     observations = []
     for alias in sorted(aliases):
         folder = _monitor_folder(cfg, alias, unbound=True)
-        if not any(os.path.lexists(folder / f) for f in ('previous.json', 'latest.json')):
-            _remember_absence(folder / 'latest.json')
-            continue
-        pair = _monitor_absence(cfg, manifest, None, account, alias, resolution['at'],
-                                status_deadline=observed + 600 if fresh else None)
+        if 'observations' in resolution:
+            # Every peer must still provide both complete post-dispatch
+            # inventories. A missing cache cannot release an autonomous hold.
+            pair = _monitor_absence(cfg, manifest, None, account, alias, consumed['boundary_failure']['at'])
+        else:
+            if not any(os.path.lexists(folder / f) for f in ('previous.json', 'latest.json')):
+                _remember_absence(folder / 'latest.json')
+                continue
+            pair = _monitor_absence(cfg, manifest, None, account, alias, resolution['at'],
+                                    status_deadline=observed + 600 if fresh else None)
         if pair is None:
             return None
         observations.append(pair)
@@ -1406,15 +1413,59 @@ def _unknown_accounting(cfg, path, record, manifest, report, consumed, resolutio
                 fresh_until=min(deadlines), observations=observations)
 
 
-def prepare_resolution_evidence(cfg, verified_state, attempt_id):
+def check_unknown_identity(cfg, path, manifest):
+    """Reject account changes and same-name ownership collisions before binding or clearing."""
+    account = account_identity(cfg)
+    name = manifest['attempt_id'] if manifest.get('scheduler') == 'slurm' else manifest['pbs_job_name']
+    with machine_lock(create=False):
+        placements = read_reservations(cfg)['placements']
+    entries = _entries(cfg)
+    matches = [p for p in placements if p['scheduler_job_name'] == name and
+               (p.get('unmapped_manual_account') or account_identity(entries[p['cluster']]) == account)]
+    _object_require(len(matches) == 1 and matches[0]['study_key'] == study_identity(path.parent.parent)['study_key']
+                    and matches[0]['attempt_id'] == path.name and not matches[0].get('unmapped_manual_account'),
+                    'UNKNOWN scheduler/account ownership is ambiguous')
+
+
+def _auto_unknown_observation(cfg, record, manifest, report, consumed, raw):
+    from ag import autonomy
+    current = _json(raw)
+    evidence, deadline = _resolution_observation(cfg, record, manifest, report, consumed, raw, 'unknown')
+    _object_require(consumed.get('boundary_failure', {}).get('failure_kind') == 'unknown_pending_reconcile'
+                    and current.get('unknown_directory_idle') == approval.digest(evidence)
+                    and not _has_cancellation(_record_path(record))
+                    and not os.path.lexists(_record_path(record) / 'submission.json'),
+                    'UNKNOWN has no conclusive read-only directory observation')
+    # Require two distinct, complete, post-dispatch account inventories. All
+    # configured aliases of that account must agree before creating a successor.
+    account = record['account_sha256']
+    pairs = []
+    for name, entry in _entries(cfg).items():
+        if account_identity(entry) == account:
+            pair = _monitor_absence(cfg, manifest, None, account, name, consumed['boundary_failure']['at'])
+            _object_require(pair is not None, 'UNKNOWN needs two fresh consistent account inventories')
+            pairs.append(pair)
+    _object_require(bool(pairs) and autonomy.now() <= deadline, 'UNKNOWN observation expired')
+    return dict(status=evidence, monitor=pairs), min(deadline, *(p['fresh_until'] for p in pairs))
+
+
+def prepare_resolution_evidence(cfg, verified_state, attempt_id, *, automatic=False):
     with _capture_reads() as reads:
         saved, path, manifest, report, consumed = _resolution_source(cfg, verified_state, attempt_id)
         raw = _read_file(path / 'status.json')
         kind = _resolution_kind(path, report, _json(raw), verified_state)
-        evidence, fresh_until = _resolution_observation(cfg, saved['record'], manifest, report, consumed, raw, kind)
+        if automatic:
+            _object_require(kind == 'unknown' and consumed['round_id'] == verified_state['current_round']
+                            and consumed['run_id'] != verified_state['lease']['run_id'],
+                            'Automatic resolution requires a later wake of the same round')
+            evidence, fresh_until = _auto_unknown_observation(cfg, saved['record'], manifest, report, consumed, raw)
+        else:
+            evidence, fresh_until = _resolution_observation(cfg, saved['record'], manifest, report, consumed, raw, kind)
         data = dict(attempt_id=attempt_id, object_id=consumed['object_id'],
             ownership_sha256=saved['sha256'], status_sha256=sha256(raw).hexdigest(),
-            evidence_sha256=approval.digest(evidence), kind=kind)
+            evidence_sha256=approval.digest(evidence['status'] if automatic else evidence), kind=kind)
+        if automatic:
+            data['observations'] = evidence
     return PreparedResolution(str(Path(cfg['local']['studies_root']).absolute()),
         _remedy_signature(consumed), data, reads, fresh_until)
 
@@ -1430,7 +1481,12 @@ def verify_resolution_evidence(cfg, verified_state, prepared):
     return deepcopy(prepared.data)
 
 
-def _manual_resolution(current, path, digest):
+def _source_resolution(current, path, digest):
+    automatic = current.get('auto_resolutions', {}).get(path.name)
+    if automatic is not None:
+        _require(automatic['ownership_sha256'] == digest and automatic['attempt_id'] == path.name
+                 and automatic['kind'] == 'unknown', 'Automatic resolution ownership differs')
+        return deepcopy(automatic)
     value = current.get('manual_resolutions', {}).get(path.name)
     if value is None:
         return None
@@ -1452,7 +1508,7 @@ def _fetched_outputs(path, manifest):
     from ag.remote import output_names
     names = output_names(manifest)
     events = [_json(line) for line in _read_file(path.parent.parent / 'journal.jsonl').splitlines()]
-    _require(any(event['attempt_id'] == path.name and event['action'] == 'fetch'
+    _object_require(any(event['attempt_id'] == path.name and event['action'] == 'fetch'
                  and event['result'] == 'ok' and event['detail'] == {'files': names} for event in events),
              'Remedy requires a successful fetch journal record')
     _object_require(not any(event['attempt_id'] == path.name and event['action'] == 'facts'
@@ -1479,6 +1535,9 @@ def _fetched_outputs(path, manifest):
                 if captured is not None:
                     captured.remember(path / 'outputs' / name, _fingerprint(info), _fingerprint(after))
                 files[name] = data
+    except OSError as exc:
+        from ag.autonomy import ObjectRefused
+        raise ObjectRefused('Cannot read the fetched outputs of this remedy source') from exc
     finally:
         os.close(fd)
     return files
@@ -1504,12 +1563,12 @@ def _published_bytes(path):
         os.close(fd)
 
 
-def _incomplete_remedy_outputs(path, manifest, completion):
+def _incomplete_remedy_outputs(cfg, path, manifest, completion):
     """Verify a formal incomplete receipt outside submission locks."""
     from ag import fetch
     from ag.remote import output_names
     paths = list(path.glob('fetch-incomplete-*.json'))
-    _require(len(paths) == 1, 'Remedy requires one complete incomplete-fetch receipt')
+    _object_require(len(paths) == 1, 'Remedy requires one complete incomplete-fetch receipt')
     raw = _published_bytes(paths[0])
     record = _json(raw)
     _fields(record, {'complete', 'attempt_id', 'created_at', 'ag_version', 'manifest_sha256',
@@ -1545,11 +1604,30 @@ def _incomplete_remedy_outputs(path, manifest, completion):
                      and row['at'] >= completion['submitted_at'] and row.get('job_id') == job
                      and row.get('scheduler_state') in (None, 'C') and row.get('exit_receipt') is None
                      for row in observations)
-                 and observations[1]['at'] - observations[0]['at'] >= 300
                  and observations[0]['outputs'] == observations[1]['outputs']
                  and type(end.get('verified_at')) in (int, float) and math.isfinite(end['verified_at'])
                  and end['verified_at'] >= completion['observed_at'] >= observations[1]['at'],
                  'Incomplete PBS receipt lacks exact stable inactive observations')
+        from ag.config import incomplete_observe_interval, PBS_SHORT_OBSERVATION_SECONDS
+        # Check both the recorded and current policy. Older receipts used
+        # the historical five-minute window.
+        from ag.config import for_manifest
+        recorded = end.get('observe_interval_sec', 300)
+        interval = max(incomplete_observe_interval(for_manifest(cfg, manifest)),
+                       incomplete_observe_interval({'incomplete_observe_interval_sec': recorded}))
+        short = end.get('terminal_tail', False)
+        gap = observations[1]['at'] - observations[0]['at']
+        _require(type(short) is bool and gap >= (PBS_SHORT_OBSERVATION_SECONDS if short else interval),
+                 'Incomplete PBS receipt lacks the required stable interval')
+        if short:
+            log_name = output_names(manifest)[0]
+            _require(manifest['template'] in ('gaussian', 'gaussian-cp') and log_name in record['outputs']
+                     and observations[-1]['outputs'].get(log_name) ==
+                     {k: record['outputs'][log_name][k] for k in ('size', 'mtime')},
+                     'Terminal marker lacks a stable Gaussian log')
+            data = _published_bytes(path / 'outputs' / log_name)
+            _require(fetch.gaussian_terminal_tail(data[-8192:], truncated=len(data) > 8192),
+                     'Incomplete PBS receipt lacks a terminal Gaussian log tail')
         start = completion['start']
         completion['walltime_reached'] = False
         if start is not None and manifest['template'] in ('gaussian', 'gaussian-cp'):
@@ -1674,7 +1752,7 @@ def _scientific_reservation(path):
 def _latest_object_consumption(history):
     latest = max(item['at'] for item in history)
     candidates = [item for item in history if item['at'] == latest]
-    _require(len(candidates) == 1, 'Ambiguous latest object consumption')
+    _object_require(len(candidates) == 1, 'Ambiguous latest object consumption')
     return candidates[0]
 
 
@@ -1844,10 +1922,12 @@ def _prepared_remedy_binding(cfg, current, object_id, prepared, exclude_attempt)
              and prepared.round_id == current.get('current_round') and prepared.object_id == object_id
              and prepared.previous == _remedy_signature(previous),
              'Latest actual remedy consumption changed after evidence preparation')
-    resolution = (prepared.evidence or {}).get('completion', {}).get('manual_resolution')
+    completion = (prepared.evidence or {}).get('completion', {})
+    resolution = completion.get('auto_resolution') or completion.get('manual_resolution')
     if resolution is not None:
-        _require(current.get('manual_resolutions', {}).get(prepared.source_path.name) == resolution,
-                 'Human source resolution changed during evidence review')
+        table = 'auto_resolutions' if 'auto_resolution' in completion else 'manual_resolutions'
+        _require(current.get(table, {}).get(prepared.source_path.name) == resolution,
+                 'Source resolution changed during evidence review')
         from ag import autonomy
         _object_require(autonomy.now() <= prepared.evidence['completion']['fresh_until'],
                         'Resolved source observation expired')
@@ -1925,7 +2005,7 @@ def remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=None):
         return None
     matches = [saved for saved in _read_global_records()
                if saved['sha256'] == previous['ownership_sha256']]
-    _require(len(matches) == 1, 'Previous remedy source is missing its global reservation')
+    _object_require(len(matches) == 1, 'Previous remedy source is missing its global reservation')
     saved = matches[0]
     record, digest = saved['record'], saved['sha256']
     path = _record_path(record)
@@ -1939,16 +2019,20 @@ def remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=None):
     _object_require(not any(event['attempt_id'] == path.name and event['action'] == 'facts'
                      and isinstance(event.get('detail'), dict) and event['detail'].get('status') == 'conflict'
                      for event in events), 'Conflicting facts require human review before a remedy')
-    resolution = _manual_resolution(verified_state, path, digest)
+    resolution = _source_resolution(verified_state, path, digest)
     status_raw = _read_file(path / 'status.json')
-    if resolution is not None:
+    if resolution is not None and not ('observations' in resolution and report['job_id'] is not None):
         kind = _resolution_kind(path, report, _json(status_raw), verified_state)
         _object_require(kind == resolution['kind'], 'Resolved source now has different scheduler evidence')
-        evidence, fresh_until = _resolution_observation(cfg, record, manifest, report, consumed, status_raw, kind)
+        if 'observations' in resolution:
+            evidence, fresh_until = _auto_unknown_observation(cfg, record, manifest, report, consumed, status_raw)
+            completion = dict(source='verified-absence', auto_resolution=resolution)
+        else:
+            evidence, fresh_until = _resolution_observation(cfg, record, manifest, report, consumed, status_raw, kind)
+            completion = dict(source='human-resolution', manual_resolution=resolution)
         return dict(failure_class=None if kind == 'unknown' else 'interrupted',
             source_attempt=path.name, source_ownership_sha256=digest, status_sha256=sha256(status_raw).hexdigest(),
-            outputs=[], completion=dict(source='human-resolution', manual_resolution=resolution,
-                                        current_observation=evidence, fresh_until=fresh_until))
+            outputs=[], completion=dict(completion, current_observation=evidence, fresh_until=fresh_until))
     _object_require(not _has_cancellation(path, verified_state),
                     'Cancelled jobs cannot be remedy sources; human review is required')
     outputs = []
@@ -1969,12 +2053,17 @@ def remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=None):
         _object_require(completion.get('scheduler_state') != 'CANCELLED',
                         'Cancelled jobs cannot be remedy sources; human review is required')
         if incomplete:
-            files, outputs, reference = _incomplete_remedy_outputs(path, manifest, completion)
+            files, outputs, reference = _incomplete_remedy_outputs(cfg, path, manifest, completion)
             completion['incomplete_fetch'] = reference
         else:
             files = _fetched_outputs(path, manifest)
             outputs = [dict(name=name, size=len(data), sha256=sha256(data).hexdigest())
                        for name, data in sorted(files.items())]
+        if interrupted and manifest['template'] in ('gaussian', 'gaussian-cp'):
+            from ag import fetch, remote
+            log = files.get(remote.output_names(manifest)[0], b'')
+            _object_require(fetch.gaussian_terminal_tail(log[-8192:], truncated=len(log) > 8192) != 'normal',
+                            'Normally terminated Gaussian log requires scientific review')
         if _walltime_failure(completion):
             classification = 'walltime'
         elif interrupted:
@@ -1990,7 +2079,11 @@ def remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=None):
                 return dict(failure_class=classification, source_attempt=path.name, source_ownership_sha256=digest,
                     status_sha256=status_hash, outputs=outputs, completion=completion)
             text = files[log_name].decode('utf-8', errors='replace')
-            sections, warnings = gaussian_job_sections(text)
+            try:
+                sections, warnings = gaussian_job_sections(text)
+            except ValueError as exc:
+                from ag.autonomy import ObjectRefused
+                raise ObjectRefused('Cannot parse the Gaussian sections in this remedy source') from exc
             _object_require(not warnings, 'Latest Gaussian job has ambiguous sections')
             if all(section['termination'] == 'normal' for section in sections):
                 _object_require(not incomplete, 'Incomplete normally terminated Gaussian result is not a remedy source')
@@ -2125,7 +2218,7 @@ def _owned_accounting(cfg, saved, current, identities, *, pbs_path=None):
     bound_job = submission.raw_job(manifest, report['job_id']) if report['job_id'] else None
     absence = _terminal_absence(cfg, manifest, report, account_sha256=record['account_sha256'],
                                 cluster=name, since=consumed['at'])
-    resolution = _manual_resolution(current, path, digest)
+    resolution = _source_resolution(current, path, digest)
     resolved = False
     unknown_release = None
     raw_status = _read_file(path / 'status.json') if resolution is not None else None
@@ -2135,6 +2228,10 @@ def _owned_accounting(cfg, saved, current, identities, *, pbs_path=None):
             with _capture_reads() if _CAPTURE_READS.get() is None else nullcontext():
                 status_now = _read_file(path / 'status.json')
                 if status_now == raw_status:
+                    if 'observations' in resolution:
+                        status = _json(status_now)
+                        _object_require(status.get('unknown_directory_idle') == approval.digest(status.get('unknown_reconciliation')),
+                                        'UNKNOWN directory no longer confirmed inactive')
                     unknown_release = _unknown_accounting(
                         cfg, path, record, manifest, report, consumed, resolution, status_now, aliases)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

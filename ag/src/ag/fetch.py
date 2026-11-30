@@ -281,6 +281,22 @@ def _presence(cfg, manifest, transport):
     return observations
 
 
+def gaussian_terminal_tail(data, *, truncated=False):
+    # Exclude an initial partial line and require the last Gaussian event to be
+    # termination. Gaussian can print timing/file lengths after an error exit.
+    lines = data.partition(b'\n')[2].splitlines() if truncated else data.splitlines()
+    for line in reversed(lines):
+        line = line.strip()
+        if not line or line.startswith((b'Job cpu time:', b'Elapsed time:', b'File lengths (MBytes):')):
+            continue
+        if re.fullmatch(rb'Normal termination of Gaussian(?: [^\r\n]+)?', line):
+            return 'normal'
+        if re.fullmatch(rb'Error termination(?:[ .].*)?', line):
+            return 'error'
+        break
+    return None
+
+
 def _end_evidence(cfg, path, manifest, current, transport):
     job = submission.verified_job(path, manifest, current)
     if current['state'] == 'cancelled':
@@ -306,15 +322,30 @@ def _end_evidence(cfg, path, manifest, current, transport):
         evidence = dict(scheduler='slurm', at=time.time(), queue_absent=True, accounting=rows[0])
         return evidence
     observations = current.get('incomplete_observations', [])
+    from ag.config import incomplete_observe_interval, PBS_SHORT_OBSERVATION_SECONDS
+    interval = incomplete_observe_interval(cfg)
     if len(observations) != 2:
-        raise ValueError('PBS requires two inactive status observations at least 300 seconds apart')
+        raise ValueError('PBS requires two inactive status observations')
     first, last = observations
     now = time.time()
     if (not all(type(o.get('at')) in (int, float) and 0 <= o['at'] <= now
                 and o.get('job_id') == job and o.get('scheduler_state') in (None, 'C')
                 and 'exit_receipt' in o and o['exit_receipt'] is None for o in observations)
-            or last['at'] - first['at'] < 300 or first.get('outputs') != last.get('outputs')):
-        raise ValueError('PBS requires unchanged outputs and no exit receipt across 300 seconds')
+            or last['at'] - first['at'] < PBS_SHORT_OBSERVATION_SECONDS
+            or first.get('outputs') != last.get('outputs')):
+        raise ValueError('PBS requires two stable inactive observations at least 30 seconds apart')
+    short = last['at'] - first['at'] < interval
+    if short:
+        from ag.snapshot import _decode
+        log = remote.output_names(manifest)[0]
+        observed = last['outputs'].get(log)
+        if manifest['template'] not in ('gaussian', 'gaussian-cp') or not observed:
+            raise ValueError(f'PBS requires stable observations across {interval} seconds')
+        limit = 8192
+        raw = require_ok(transport.run(remote.log_snapshot(cfg, manifest, limit)), 'Gaussian log tail')
+        size, _, tail = _decode(raw, limit)
+        if size != observed['size'] or not gaussian_terminal_tail(tail, truncated=size > limit):
+            raise ValueError(f'PBS requires a terminal Gaussian log tail or {interval} seconds of stability')
     result = transport.run(remote.jobs(job))
     if result.returncode == 0:
         jobs = status.parse_jobs(result.stdout)
@@ -326,7 +357,8 @@ def _end_evidence(cfg, path, manifest, current, transport):
         require_ok(result, 'qstat exact job')
     if status.read_receipt(cfg, manifest, transport, 'ag-exit.json', job) is not None:
         raise ValueError('PBS exit receipt exists; use ordinary status/fetch')
-    return dict(scheduler='pbs', observations=observations, verified_at=now)
+    return dict(scheduler='pbs', observations=observations, verified_at=now,
+                observe_interval_sec=interval, terminal_tail=short)
 
 
 def incomplete_record(path):
@@ -439,6 +471,12 @@ def _incomplete(cfg, path, transport, *, publication=None):
             if _remote_metadata(transport, cfg, manifest, name) != (info['size'], info['sha256']):
                 raise ValueError('Remote output changed during download')
         final_evidence = _end_evidence(cfg, path, manifest, current, transport)
+        if final_evidence.get('terminal_tail'):
+            with (stage / names[0]).open('rb') as handle:
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, size - 8192))
+                if not gaussian_terminal_tail(handle.read(), truncated=size > 8192):
+                    raise ValueError('Fetched Gaussian log lost the terminal marker')
         if final_evidence['scheduler'] == 'slurm' and final_evidence['accounting'] != evidence['accounting']:
             raise ValueError('Slurm accounting changed during download')
         if (state.read(path) != current or attempt.read_manifest(path) != manifest):

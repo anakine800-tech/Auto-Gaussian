@@ -1311,13 +1311,13 @@ def test_formal_pbs_interrupted_fetch_supports_bounded_failure(
     fake = IncompleteFake(manifest, files={} if log_at is None else None)
     outputs = status.outputs(cfg, manifest, fake)
     observations = [dict(at=at, job_id='123.fixture', scheduler_state=None, outputs=outputs, exit_receipt=None)
-                    for at in (first_at, first_at + 300)]
+                    for at in (first_at, first_at + 65)]
     start = (None if start_at is None else dict(PBS_JOBID='123.fixture',
              started_at=datetime.fromtimestamp(start_at, timezone.utc).isoformat()))
     state.write(path, 'interrupted', observation={'job_id': '123.fixture'},
         receipts={'start': start, 'exit': None}, incomplete_observations=observations,
-        scheduler_observed_at=first_at + 300)
-    monkeypatch.setattr(status.time, 'time', lambda: first_at + 301)
+        scheduler_observed_at=first_at + 65)
+    monkeypatch.setattr(status.time, 'time', lambda: first_at + 66)
     fetched = fetch.fetch(cfg, path, fake, incomplete=True)
     source = autonomy_submission.prepare_remedy_evidence(cfg, current, 'water')
     evidence = autonomy_submission.verify_remedy_evidence(cfg, current, 'water', source)
@@ -1326,6 +1326,31 @@ def test_formal_pbs_interrupted_fetch_supports_bounded_failure(
     assert evidence['completion']['incomplete_fetch']['record'] == fetched['record']
     assert not any(command.operation in ('submit', 'cancel') for command in fake.calls)
     assert state.read(path)['state'] == 'interrupted'
+
+
+@pytest.mark.parametrize('marker,remediable', [(b'Error termination', True), (b'Normal termination of Gaussian 16', False)])
+def test_pbs_short_window_remedy_uses_verified_log(cfg, prepared, selector, monkeypatch, marker, remediable):
+    from ag import autonomy, fetch, status
+    from test_incomplete_fetch import IncompleteFake
+    cfg['incomplete_observe_interval_sec'] = 120
+    path, _ = prepared
+    _, current, manifest = bound_owned(cfg, path, selector[0], monkeypatch)
+    fake = IncompleteFake(manifest, files={'water.log': marker + b'\n'})
+    outputs = status.outputs(cfg, manifest, fake)
+    observations = [dict(at=at, job_id='123.fixture', scheduler_state=None, outputs=outputs, exit_receipt=None)
+                    for at in (4000, 4030)]
+    state.write(path, 'interrupted', observation={'job_id': '123.fixture'}, receipts={'start': None, 'exit': None},
+                incomplete_observations=observations, scheduler_observed_at=4030)
+    monkeypatch.setattr(status.time, 'time', lambda: 4031)
+    fetch.fetch(cfg, path, fake, incomplete=True)
+    end = fetch.incomplete_record(path)[1]['end_evidence']
+    assert end['terminal_tail'] and end['observe_interval_sec'] == 120
+    if remediable:
+        proof = autonomy_submission.prepare_remedy_evidence(cfg, current, 'water')
+        assert autonomy_submission.verify_remedy_evidence(cfg, current, 'water', proof)['failure_class'] == 'interrupted'
+    else:
+        with pytest.raises(autonomy.ObjectRefused, match='Normally terminated'):
+            autonomy_submission.prepare_remedy_evidence(cfg, current, 'water')
 
 
 @pytest.mark.parametrize('legacy_bridge', [False, True])
@@ -1515,7 +1540,7 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
     def load(path=None, **kwargs):
         return deepcopy(configurations[str(Path(path).absolute())])
     monkeypatch.setattr(config, 'load_config', load)
-    def create(name, *, relay_group=None, studies_root=None, study_id='smoke'):
+    def create(name, *, relay_group=None, studies_root=None, study_id='smoke', placements=1, targeted=False):
         local = deepcopy(cfg)
         if relay_group is not None:
             local['relay_group'] = relay_group
@@ -1528,7 +1553,20 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
         local['resources'].update(max_committed_cores=128, max_walltime='12:00:00')
         local['routing'] = dict(gaussian=['default'], crest=['default'], ladder=[
             dict(id='small-default', cluster='default', tier='simple', classes=['main', 'small'],
-                 condition='free', min_free_cores=8, max_placements=1)])
+                 condition='free', min_free_cores=8, max_placements=placements)])
+        node_opts = {}
+        if targeted:
+            from test_node_targeting import policy as node_policy, nodes
+            from ag import node_targeting
+            local['node_targeting'] = node_policy()
+            local['resources']['tiers']['simple']['mem_gb'] = 16
+            local['routing']['ladder'][0].update(nodes=['compute-a'], node_fraction='1/2')
+            node_opts = dict(target_node='compute-a', node_fraction='1/2')
+            candidates = node_targeting.candidates
+            def fixed_time(*args, **kwargs):
+                kwargs.setdefault('now', datetime.fromtimestamp(at[0], timezone.utc))
+                return candidates(*args, **kwargs)
+            monkeypatch.setattr(node_targeting, 'candidates', fixed_time)
         config_path = directory / 'config.toml'
         config_path.write_text('Synthetic config parsed by a fixed local test loader\n')
         local['_config_path'] = str(config_path)
@@ -1536,10 +1574,30 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
         study.init(local, study_id)
         source = root / 'water.gjf'
         source.write_text(INPUT.replace('# B3LYP/6-31G(d) SP', ROUTE))
+        snapshot = dict(schema='ag-monitor/1', ok=True, error=None, warnings=[],
+            sampled_at=datetime.fromtimestamp(at[0], timezone.utc).isoformat(), interval_seconds=60,
+            last_ok_at=datetime.fromtimestamp(at[0], timezone.utc).isoformat(),
+            own=dict(cores_in_use=0, core_cap=local['resources']['max_cores'],
+                     cores_running=0, cores_queued=0, jobs=[]),
+            cluster=dict(name='default', scheduler='pbs', job_summary=dict(others_queued_jobs=0),
+                cores_total=44, cores_used=0, queues=[],
+                nodes=[dict(name='fixture-node', cores_total=44, cores_used=0, cores_idle=44, cores_other=0,
+                    mem_total_bytes=120 * 1024**3, mem_assigned_bytes=0, jobs=0, state='free',
+                    capacity_cpu_consistent=True, targeting_consistent=True, targeting_reserved=False)]))
+        if targeted:
+            snapshot['cluster']['job_table_complete'] = True
+            snapshot['cluster']['nodes'] = node_targeting.strict_nodes(nodes(slots=16), [])
+        cache = Path(local['local']['studies_root']) / '.ag-monitor'
+        for name in local.get('clusters', {'default': local}):
+            folder = cache / name if 'clusters' in local else cache
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'latest.json').write_text(json.dumps(dict(snapshot, cluster=dict(snapshot['cluster'], name=name))))
         manifest = attempt.prepare(local, study_name=study_id, template='gaussian', input_path=source,
-            tier='simple', walltime='00:30:00', label='optfreq', method_basis='Synthetic fixture')
+            tier='simple', walltime='00:30:00', label='optfreq', method_basis='Synthetic fixture', **node_opts)
         path = attempt.find(local, manifest['attempt_id'])
         policy = rule(local)
+        if targeted:
+            policy['clusters']['default']['nodes'] = ['compute-a']
         policy.update(study_id=study_id, study_key=autonomy_submission.study_identity(path.parent.parent)['study_key'])
         policy['routing_sha256'] = route.ladder_config_identity(local)
         policy['clusters']['default'].update(max_committed_cores=128, max_queued_cores=128, max_jobs=4)
@@ -1551,19 +1609,6 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
         run = autonomy.start(local, study_id, plan['plan_id'], 'fixture-session')
         policy.update(round_id=begun['state']['current_round'], plan_sha256=plan['sha256'])
         local['approval'] = {'autonomous_policies': {'bounded': policy}}
-        snapshot = dict(schema='ag-monitor/1', ok=True, error=None, warnings=[],
-            sampled_at=datetime.fromtimestamp(at[0], timezone.utc).isoformat(), interval_seconds=60,
-            last_ok_at=datetime.fromtimestamp(at[0], timezone.utc).isoformat(),
-            own=dict(cores_in_use=0, core_cap=local['resources']['max_cores'],
-                     cores_running=0, cores_queued=0, jobs=[]),
-            cluster=dict(name='default', scheduler='pbs', job_summary=dict(others_queued_jobs=0),
-                cores_total=44, cores_used=0, queues=[],
-                nodes=[dict(name='fixture-node', cores_total=44, cores_used=0, cores_idle=44, cores_other=0,
-                    mem_total_bytes=120 * 1024**3, mem_assigned_bytes=0, jobs=0, state='free',
-                    capacity_cpu_consistent=True, targeting_consistent=True, targeting_reserved=False)]))
-        cache = Path(local['local']['studies_root']) / '.ag-monitor'
-        cache.mkdir(exist_ok=True)
-        (cache / 'latest.json').write_text(json.dumps(snapshot))
         context = dict(policy_name='bounded', run_id=run['run_id'], token=run['token'],
                        plan_sha256=plan['sha256'], object_id='water', job_class='small')
         return local, path, manifest, context, at, policy
@@ -2935,3 +2980,214 @@ def test_legacy_manual_reservation_blocks_at_live_recheck(t186_driver, monkeypat
     entry, = [p for p in entries if p['attempt_id'] == path.name]
     assert (entry['job_id'], entry['state'], entry['cores']) == (None, 'reserved', 8)
     assert tree(path) == before
+
+
+@pytest.mark.parametrize('outcome', ['absent', 'growing', 'bound', 'one_sample', 'input_changed', 'live_conflict', 'late_output', 'missing_owner'])
+def test_isolated_unknown_and_later_reconciliation(t186_driver_factory, monkeypatch, outcome):
+    from datetime import datetime, timezone
+    from ag import attempt, autonomy, config, monitor, status
+    from test_core import job_text
+
+    cfg, old, manifest, context, clock, _ = t186_driver_factory('isolation', placements=2)
+    monkeypatch.setattr(status.time, 'time', lambda: clock[0])
+    source = Path(cfg['local']['studies_root']).parent / 'water.gjf'
+
+    def prepare(options, label):
+        new = attempt.prepare(cfg, study_name='smoke', template='gaussian', input_path=source,
+            tier='simple', walltime='00:30:00', label=label, method_basis='Synthetic test', autonomous=options)
+        return attempt.find(cfg, new['attempt_id'])
+
+    lost = Fake(cfg)
+    lost.qsub = Result(255, stderr='Broken pipe')
+    with pytest.raises(submit.UnknownSubmission):
+        submit.submit(cfg, [old.name], lost, autonomous=context)
+    current = autonomy.status(cfg, 'smoke')['state']
+    assert not current['paused'] and current['objects'][context['object_id']]['status'] == 'unknown_pending_reconcile'
+    assert autonomy_submission.read_reservations(cfg)['placements'][0]['state'] == 'unknown'
+    frozen = [(p, p.read_bytes()) for p in [old / 'manifest.json', old / '.submit-claim', *(old / 'inputs').iterdir()]]
+    other = dict(context, object_id='other')
+    # A local parse error never consumes the other object's slot or pauses this wake.
+    with pytest.raises(autonomy.ObjectRefused):
+        attempt.prepare(cfg, study_name='smoke', template='gaussian', input_path=source.with_suffix('.missing'),
+            tier='simple', walltime='00:30:00', label='invalid', method_basis='Synthetic test',
+            autonomous=dict(context, object_id='missing-input'))
+    assert autonomy.status(cfg, 'smoke')['state']['objects']['missing-input']['status'] == '需要你看'
+    second = prepare(other, 'other')
+    ok = Fake(cfg)
+    ok.qsub = Result(stdout='234.fixture\n')
+    assert submit.submit(cfg, [second.name], ok, autonomous=other)[0]['job_id'] == 'default:234.fixture'
+    with pytest.raises(ValueError):
+        submit.submit(cfg, [old.name], lost, autonomous=context)
+    assert lost.operations().count('submit') == 1
+
+    finished = autonomy.change(cfg, 'smoke', 'finish', context['run_id'], context['token'], reason='Next wake')
+    cache = monitor.cache_dir(cfg)
+    sample = json.loads((cache / 'latest.json').read_text())
+    sample['cluster'].update(jobs=[], jobs_omitted=0)
+    account = autonomy_submission.account_identity(config.select_cluster(cfg))
+    for _ in range(1 if outcome == 'one_sample' else 2):
+        clock[0] += 60
+        stamp = datetime.fromtimestamp(clock[0], timezone.utc).isoformat()
+        monitor.publish(cache, dict(sample, account_sha256=account, sampled_at=stamp, last_ok_at=stamp))
+    run = autonomy.start(cfg, 'smoke', finished['state']['current_plan'], 'next-owner')
+    context.update(run_id=run['run_id'], token=run['token'])
+
+    class Reader(Fake):
+        has_output = outcome == 'growing'
+
+        def run(self, command):
+            if command.operation == 'output_observation' and self.has_output:
+                return Result(stdout='water.log 10 2026-01-01 00:00:00 +0000\njob.pbs.out absent\n')
+            return super().run(command)
+
+    reader = Reader(cfg)
+    reader.files = deepcopy(lost.files)
+    if outcome == 'input_changed':
+        reader.files[manifest['inputs'][0]['name']] += b'changed'
+    if outcome == 'bound':
+        reader.qstat = Result(stdout=job_text(manifest, state_='Q'))
+    if outcome == 'missing_owner':
+        reader.qstat = Result(stdout='Job Id: 123.fixture\n    job_state = Q\n')
+    result = autonomy.reconcile_unknown(cfg, 'smoke', old.name, run['run_id'], run['token'],
+                                        context['plan_sha256'], transport=reader)
+    assert not {'submit', 'create_attempt', 'upload', 'cancel'}.intersection(reader.operations())
+    current = autonomy.status(cfg, 'smoke')['state']
+    assert not current['paused']
+    placements = {p['attempt_id']: p for p in autonomy_submission.read_reservations(cfg)['placements']}
+    if outcome == 'late_output':
+        assert result['status'] == 'reconciled_absent' and placements[old.name]['state'] == 'finished'
+        clock[0] += 1
+        reader.has_output = True
+        again = autonomy.reconcile_unknown(cfg, 'smoke', old.name, run['run_id'], run['token'],
+                                           context['plan_sha256'], transport=reader)
+        assert again['status'] == 'unknown_pending_reconcile'
+        current = autonomy.status(cfg, 'smoke')['state']
+        assert not current['paused'] and current['objects'][context['object_id']]['status'] == again['status']
+        assert next(p for p in autonomy_submission.read_reservations(cfg)['placements']
+                    if p['attempt_id'] == old.name)['state'] == 'unknown'
+        with pytest.raises(ValueError):
+            prepare(context, 'blocked')
+    elif outcome in ('absent', 'live_conflict'):
+        assert result['status'] == 'reconciled_absent', result
+        assert placements[old.name]['state'] == 'finished'
+        child = prepare(context, 'new')
+        assert child != old and attempt.read_manifest(child)['remote_dir'] != manifest['remote_dir']
+        dispatch = Fake(cfg)
+        if outcome == 'live_conflict':
+            dispatch.qstat = Result(stdout=job_text(manifest, state_='Q'))
+            with pytest.raises(ValueError):
+                submit.submit(cfg, [child.name], dispatch, autonomous=context)
+            assert 'submit' not in dispatch.operations()
+        else:
+            assert submit.submit(cfg, [child.name], dispatch, autonomous=context)[0]['state'] == 'submitted'
+    elif outcome == 'bound':
+        assert result['status'] == 'tracking'
+        assert (old / 'submission.json').is_file()
+    else:
+        assert result['status'] == 'unknown_pending_reconcile'
+        if outcome == 'missing_owner':
+            assert 'lacks owner/state' in result['reason']
+        assert placements[old.name]['state'] == 'unknown'
+        with pytest.raises(ValueError):
+            prepare(context, 'still-frozen')
+    assert all(p.read_bytes() == before for p, before in frozen)
+
+
+def test_unknown_reconciles_again_after_status_ttl_and_submits_successor(cfg, t186_driver_factory, monkeypatch):
+    from datetime import datetime, timezone
+    from hashlib import sha256
+    from ag import attempt, autonomy, config, monitor, status
+
+    # Both entry points share exactly one job's worth of account capacity.
+    entry = {k: deepcopy(cfg[k]) for k in ('ssh', 'remote', 'programs', 'resources')}
+    entry['resources'].update(max_cores=8, max_committed_cores=8, tiers={'simple': cfg['resources']['tiers']['simple']})
+    cfg['clusters'] = {name: dict(entry, scheduler={'queue': queue})
+                       for name, queue in [('default', 'batch'), ('peer', 'other')]}
+    cfg, old, manifest, context, clock, _ = t186_driver_factory('repeat-unknown')
+    monkeypatch.setattr(status.time, 'time', lambda: clock[0])
+    lost = Fake(cfg)
+    lost.qsub = Result(255, stderr='Broken pipe')
+    with pytest.raises(submit.UnknownSubmission):
+        submit.submit(cfg, [old.name], lost, autonomous=context)
+    original_claim = (old / '.submit-claim').read_bytes()
+    reader = Fake(cfg)
+    reader.files = deepcopy(lost.files)
+
+    def next_wake(owner, delay):
+        done = autonomy.change(cfg, 'smoke', 'finish', context['run_id'], context['token'], reason='Wake complete')
+        clock[0] += delay
+        for name in cfg['clusters']:
+            selected = config.select_cluster(cfg, name)
+            cache = monitor.cache_dir(selected)
+            sample = json.loads((cache / 'latest.json').read_text())
+            sample['cluster'].update(jobs=[], jobs_omitted=0)
+            for at in (clock[0] - 60, clock[0]):
+                stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                monitor.publish(cache, dict(sample, account_sha256=autonomy_submission.account_identity(selected),
+                                            sampled_at=stamp, last_ok_at=stamp))
+        run = autonomy.start(cfg, 'smoke', done['state']['current_plan'], owner)
+        context.update(run_id=run['run_id'], token=run['token'])
+        return run['run_id']
+
+    def reconcile():
+        result = autonomy.reconcile_unknown(cfg, 'smoke', old.name, context['run_id'], context['token'],
+                                           context['plan_sha256'], transport=reader)
+        assert result['status'] == 'reconciled_absent', result
+        placed, = autonomy_submission.read_reservations(cfg)['placements']
+        assert (placed['attempt_id'], placed['state'], placed['cores']) == (old.name, 'finished', 8)
+        assert {obs['cluster'] for obs in placed['unknown_release']['observations']} == {'default', 'peer'}
+
+    wake2 = next_wake('second', 120)
+    reconcile()
+    first = autonomy.status(cfg, 'smoke')['state']['auto_resolutions'][old.name]
+    assert first['status_sha256'] == sha256((old / 'status.json').read_bytes()).hexdigest()
+    assert first['evidence_sha256'] == approval.digest(state.read(old)['unknown_reconciliation'])
+    assert next_wake('third', 661) != wake2
+    assert clock[0] - first['observations']['status']['observed_at'] > 600
+    current = autonomy.status(cfg, 'smoke')['state']
+    with pytest.raises(autonomy.ObjectRefused, match='UNKNOWN observation is stale'):
+        autonomy_submission.prepare_remedy_evidence(cfg, current, context['object_id'])
+    reconcile()
+    assert first['status_sha256'] != sha256((old / 'status.json').read_bytes()).hexdigest()
+    assert first['evidence_sha256'] != approval.digest(state.read(old)['unknown_reconciliation'])
+    assert not {'submit', 'create_attempt', 'upload', 'cancel'}.intersection(reader.operations())
+
+    child = attempt.prepare(cfg, study_name='smoke', template='gaussian',
+        input_path=Path(cfg['local']['studies_root']).parent / 'water.gjf', tier='simple', walltime='00:30:00',
+        label='successor', method_basis='Synthetic fixture', autonomous=context)
+    assert child['attempt_id'] != old.name and child['remote_dir'] != manifest['remote_dir']
+    send = Fake(cfg)
+    send.qsub = Result(stdout='234.fixture\n')
+    result, = submit.submit(cfg, [child['attempt_id']], send, autonomous=context)
+    assert (result['state'], result['job_id']) == ('submitted', 'default:234.fixture')
+    assert lost.operations().count('submit') == send.operations().count('submit') == 1
+    assert (old / '.submit-claim').read_bytes() == original_claim and not (old / 'submission.json').exists()
+
+
+def test_bound_pbs_placement_connection_loss_keeps_round_available(t186_driver_factory):
+    from ag import attempt, autonomy, status
+    from test_core import job_text
+    from test_node_targeting import TargetFake, nodes
+
+    cfg, path, manifest, context, _, _ = t186_driver_factory('placement', placements=2, targeted=True)
+    fake = TargetFake(cfg)
+    fake.node_text = nodes(slots=16)
+    fake.job = Result(255, stderr='Broken pipe')
+    result, = submit.submit(cfg, [path.name], fake, autonomous=context)
+    assert result['node_placement']['state'] == 'unverified'
+    assert submission.verified_job(path, manifest, result) == '123.fixture'
+    current = autonomy.status(cfg, 'smoke')['state']
+    assert not current['paused'] and not current.get('presubmit_failures')
+    assert len(autonomy_submission.read_reservations(cfg)['placements']) == 1
+    other = dict(context, object_id='other')
+    new = attempt.prepare(cfg, study_name='smoke', template='gaussian',
+        input_path=Path(cfg['local']['studies_root']).parent / 'water.gjf',
+        tier='simple', walltime='00:30:00', label='another', method_basis='Synthetic test', autonomous=other)
+    fake.qsub = Result(stdout='234.fixture\n')
+    assert submit.submit(cfg, [new['attempt_id']], fake, autonomous=other)[0]['state'] == 'submitted'
+    fake.job = Result(stdout=job_text(manifest, state_='R') + '    exec_host = compute-a/0-7\n')
+    def publish():
+        return autonomy.observation_publication_guard(cfg, 'smoke', context['run_id'], context['token'],
+            action='observe', plan_sha256=context['plan_sha256'])
+    assert status.check(cfg, path, fake, publication=publish)['node_placement']['state'] == 'verified'
+    assert fake.operations().count('submit') == 2

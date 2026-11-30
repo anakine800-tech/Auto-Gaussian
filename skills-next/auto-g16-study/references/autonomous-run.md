@@ -2,7 +2,7 @@
 
 v4.8.2 提供绑定计划的自主提交。本卡用于负责人已显式启用、已逐轮确认计划且具备有效规则和唯一租约的研究。启动前按 [AGENTS](../../../AGENTS.md#自主运行) 核对前提。2026-10-30 的[离线演练](autonomous-offline-walkthrough.md#首个试点验收)与后续[真实验证](../../../CHANGELOG.md#v480)按各自范围记录。
 
-先读[已确认计划](autonomous-plan-template.md)，核对所用后端的 CLI。依赖入口缺失即停止该动作。自主取消、专用停止核验及改投路径仍关闭。取消或 UNKNOWN 只能按第 3 节由负责人显式解除，再核验新 Attempt 的资格。
+先读[已确认计划](autonomous-plan-template.md)，核对所用后端的 CLI。依赖入口缺失即停止该动作。自主取消、专用停止核验及改投路径仍关闭。取消及旧版 UNKNOWN 按第 3 节人工解除。T237 记录的派发不确定按第 2 节逐对象核清。
 
 首次建计划按[模板](autonomous-plan-template.md#首次取得路由身份)取得正式路由身份。配置变化须重新核对计划，不能直接替换已确认的哈希。配置身份仅用于识别路由配置，具体资源与提交权限在动作前核验。
 
@@ -45,14 +45,22 @@ CLI 错误 JSON 只有 `error` 和 `exit_code`，下表的异常名是实现分�
 | `skipped` | 核对跳过原因，不当作已解析；确需解析也只走已有受保护入口 |
 | `conflict` | 分支标“需要你看”，保留双方来源，不 refresh/reparse 或覆盖 |
 | `failed` | 保留解析错误，标解析阻塞；不能把解析失败当作计算失败补交 |
-| UNKNOWN | 正式暂停并把该对象标“需要你看”；仅合规只读核对，待第 3 节人工解除；不重提旧 Attempt |
+| UNKNOWN | 保留该对象的声明、消费及资源预留；每个后续 wake 对该 Attempt 运行下方只读核清，继续处理无关对象 |
 | cancelled / 取消来源 | 该对象标“需要你看”，等待负责人显式解除；取消接受或作业消失不自动触发后继 |
 | 哈希不符 / 取消不确定 | 正式暂停、保留证据与声明；仅允许合规只读核对 |
 | `PresubmitDeferred` | 本次唤醒不再尝试该对象；保存原因并在下一次唤醒取得新身份后重新核验，不绕过失败上限 |
 | `ObjectRefused` | 仅该对象标“需要你看”，保留原因与待办；其他分支只在无独立全局暂停条件时继续 |
 | 快照缺失/过期、SSH 失败 | 当前证据不可支持新动作；按第 5 节记录和熔断，未知不填零 |
 
-PBS 返回 `interrupted` 且没有退出回执时，先对确切 Attempt 执行一次正式 status，至少 300 秒后再次执行；每次携带当时有效的观察身份：
+每次唤醒先从本轮 submissions 找出较早 wake 中 `boundary_failure.failure_kind=unknown_pending_reconcile` 的来源。逐个运行：
+
+```sh
+ag autonomy reconcile-unknown --study <STUDY> --attempt <ATTEMPT> --run <RUN> --token <TOKEN> --plan-sha256 <PLAN_SHA256>
+```
+
+`tracking` 表示已绑定作业，继续正常观察。`unknown_pending_reconcile` 表示保留预留并记录原因，本 wake 转下一对象。`reconciled_absent` 表示当前正式 status 查无候选、开始及退出回执、声明输出，远端输入大小与哈希匹配，且共享账号各入口连续两张新鲜快照均无候选。保留原声明与实际消费。为该对象准备后继前复核这些证据，使用新 Attempt 和新目录。已有确切绑定或后继的对象按最新 Attempt 跟踪。已接受具名 PBS 作业显示 `unverified` 时，下次对确切作业执行正常 status。
+
+PBS 无退出回执时，对确切 Attempt 执行正式 status，保留非活动基线并立即处理下一对象。入口的 `incomplete_observe_interval_sec` 默认 60 秒，最小 30 秒。两次观察间隔达到设置值，或已满 30 秒且 Gaussian 日志尾部有明确终止标记时，可执行不完整取回。每次携带当时有效的观察身份：
 
 ```sh
 ag status <ATTEMPT> --run <RUN> --token <TOKEN> --plan-sha256 <PLAN_SHA256> --json
@@ -64,7 +72,7 @@ ag status <ATTEMPT> --run <RUN> --token <TOKEN> --plan-sha256 <PLAN_SHA256> --js
 ag fetch <ATTEMPT> --incomplete --run <RUN> --token <TOKEN> --plan-sha256 <PLAN_SHA256> --json
 ```
 
-取回成功不等于科学失败已分类，也不会把不完整结果当完整结果。核对正式不完整回执、原始输出和失败来源后，才由提交路径的证据核验确定 `interrupted` 或 `walltime`，再按第 4 节有界补救；不能用迟到的观察时间推定已跑满 walltime。Slurm 按正式 status 的确切 sacct 终态处理，其 `fetch --incomplete` 准入要求 `finished`（或已核验的 cancelled），不能把 PBS 的 interrupted 标签直接套用过去。取消和 UNKNOWN 仍先走第 3 节人工解除；不得用空队列、取消接受或前端回执替代所需证据。详见[异常说明](unknown-and-failures.md)。
+取回成功不等于科学失败已分类，也不会把不完整结果当完整结果。核对正式不完整回执、原始输出和失败来源后，才由提交路径的证据核验确定 `interrupted` 或 `walltime`，再按第 4 节有界补救；不能用迟到的观察时间推定已跑满 walltime。Slurm 按正式 status 的确切 sacct 终态处理，其 `fetch --incomplete` 准入要求 `finished`（或已核验的 cancelled），不能把 PBS 的 interrupted 标签直接套用过去。取消和历史 UNKNOWN 仍先走第 3 节人工解除；不得用空队列、取消接受或前端回执替代所需证据。详见[异常说明](unknown-and-failures.md)。
 
 ## 3. 取消与改投需求交人
 
@@ -72,7 +80,7 @@ ag fetch <ATTEMPT> --incomplete --run <RUN> --token <TOKEN> --plan-sha256 <PLAN_
 
 通过本地 update 将提醒放在 `summary` 第一行，并保存到 `pending` 和该对象记录；先保留其他分支条目，再由 status 读回核对。该入口不执行取消，也不触发后继。
 
-已是 `cancelled` 或 UNKNOWN 时，同样把该对象记为“需要你看”，等待负责人执行以下本地显式解除；逐字记录负责人对这个 Attempt 的原话，不代拟原话或自动调用：
+已是 `cancelled` 或历史 UNKNOWN 时，同样把该对象记为“需要你看”，等待负责人执行以下本地显式解除；逐字记录负责人对这个 Attempt 的原话，不代拟原话或自动调用：
 
 ```sh
 ag autonomy resolve-attempt --study <STUDY> --attempt <ATTEMPT> --quote '<负责人逐字解除原话>' --json
@@ -80,7 +88,7 @@ ag autonomy resolve-attempt --study <STUDY> --attempt <ATTEMPT> --quote '<负责
 
 该命令核对当前本地正式证据，不替人查询远端：cancelled 需两张相邻、新鲜、账号一致且确切作业号和作业名均缺席的 monitor 快照；UNKNOWN 需正式 status 保存的同账号、唯一作业名无匹配、远端无 start 回执且不超过 600 秒的观察。证据不足或过期就保留阻塞，不能编辑状态或制造证明。解除记录不自动恢复运行/解锁，不取消作业，不删除旧声明，不重置预算、减少实际消费或授权旧 Attempt 重提。只有明确解除且当前证据仍有效，才重新核对计划、规则、owner、额度、方法和字节等全部条件，考虑新 Attempt；已暂停还须负责人明确要求继续并通过正式 resume。
 
-即使旧规则允许取消，或已有长时间排队、更优候选等条件，本版也只提醒。人工取消回执不自动产生后继；资源核算按正式结束/解除证据处理，释放占用不退回已消费额度。UNKNOWN、哈希不符、取消不确定等全局暂停条件仍照常处理；其他分支仅在没有全局暂停条件时继续。
+即使旧规则允许取消，或已有长时间排队、更优候选等条件，本版也只提醒。人工取消回执不自动产生后继；资源核算按正式结束/解除证据处理，释放占用不退回已消费额度。哈希不符、取消不确定等全局暂停条件仍照常处理；其他分支仅在没有全局暂停条件时继续。
 
 Slurm 自主取消/改投移出 V4.8；PBS 自主取消/改投在试点后另行交付。这不为普通自主提交增加调度器版本门槛。取消及改投验收均为“正确提醒、零远程取消”，不是试点的前置开发依赖。
 
@@ -88,21 +96,21 @@ Slurm 自主取消/改投移出 V4.8；PBS 自主取消/改投在试点后另行
 
 科学步骤按需读[阶段决策](../SKILL.md#阶段决策)、[唯一补救表](../../auto-g16-recipes/cards/failure-diagnosis.md#症状与最小补救)、[TS 搜索](../../auto-g16-recipes/cards/ts-search.md)、[IRC](../../auto-g16-recipes/cards/irc.md)。不复制诊断阶梯，不恢复类比 TS 原型或基准计算。
 
-计划内的中间判断逐条写“待人确认”。仅对已有正式证据确认作业已结束且失败的对象，在计划与规则允许且无全局暂停条件时新建 Attempt 补救；原 Attempt 不重提、不复用声明。同对象同失败最多两次，每次一个最小改动并复验，改标签/猜测不清零。运行中、仅解析失败或未按第 3 节显式解除的取消/UNKNOWN 都不能进入新 Attempt 路径；人工解除不启用自主取消或改投。UNKNOWN 解除也不能改标为“未派发”或普通科学失败来清除旧消费。
+计划内的中间判断逐条写“待人确认”。仅对已有正式证据确认作业已结束且失败的对象，在计划与规则允许且无全局暂停条件时新建 Attempt 补救；原 Attempt 不重提、不复用声明。同对象同失败最多两次，每次一个最小改动并复验，改标签/猜测不清零。运行中、仅解析失败或尚未核清的 UNKNOWN 或未按第 3 节显式解除的取消 都不能进入新 Attempt 路径；人工解除不启用自主取消或改投。UNKNOWN 解除也不能改标为“未派发”或普通科学失败来清除旧消费。
 
 TS 极小点、方向错误须先走最终组合的科学失败证据入口；方法、积分网格、机理变化和结构/代表集合/最终结果签字仍请人，不放宽最终 Opt/Freq 收敛。
 
-路由选择必须与计划及规则绑定。SCNet 四个活跃自主作业和兜底两个排队自主作业按本机全部 study/轮次合计；未取得有效结束/人工解除证据的旧轮、UNKNOWN 和未观测预留保留，账号核数仍包含手动作业。CREST/xTB 沿用[现行建议顺序](../SKILL.md)，同时受实际统一额度约束；分散空闲核不能拼成 default 的 44 核单节点候选。
+路由选择必须与计划及规则绑定。SCNet 四个活跃自主作业和兜底两个排队自主作业按本机全部 study/轮次合计；未取得有效结束或核清证据的旧轮、UNKNOWN 和未观测预留保留，账号核数仍包含手动作业。CREST/xTB 沿用[现行建议顺序](../SKILL.md)，同时受实际统一额度约束；分散空闲核不能拼成 default 的 44 核单节点候选。
 
 预算按实际提交消费，prepare 来源和旧意图不另扣。逐 Attempt 保存[完整摘要](confirmation-summary.md)、方法依据、输入/bundle 哈希及授权来源，上传后再校验。放宽输入仅在计划、规则、实现和验证均允许时使用，逐次提醒跳过项及“方法口径未核验”，不把可提交当科学支持。
 
 ## 5. 保存、暂停与结束
 
-90% 预算、规则到期、计划/版本失效、UNKNOWN、哈希不符、取消不确定按正式接口暂停。`ObjectRefused` 本身不是全局暂停理由，`PresubmitDeferred` 也不允许在本次唤醒循环试探；先按第 2 节保存该对象的结果。
+90% 预算、规则到期、计划/版本失效、哈希不符、取消不确定按正式接口暂停。`ObjectRefused` 本身不是全局暂停理由，`PresubmitDeferred` 也不允许在本次唤醒循环试探；先按第 2 节保存该对象的结果。
 
 该 run 已观测 relay_outage 时，内核只豁免连续 SSH 两次暂停计数，恢复后本 wake 仍豁免；卡片不得再次把这次或其同 run 补检查计入 SSH 暂停阈值，不撤销其他原因已产生的暂停。
 
-prepare/submit 的真实派发前 SSH 失败由内核记录：非上述链路中断豁免的首次阻断该对象本 wake 的依赖动作，连续两次唤醒失败才全局暂停；同对象每轮实际派发前失败另限两次，尚未分配 Attempt 的实际失败也计入。同一已记录失败不重复计数，不占科学补救两次额度；已经消费的实际 Attempt 不退回。消费前 `LinkDeferred` 只等待；消费后的链路拒绝保存 `failed_presubmit` / `failure_kind=link`，同样计入对象每轮两次上限、禁止同 wake 恢复后准备后继。下一 wake 才可按既有规则考虑新 Attempt，两次后交人；link 不当作科学失败或伪造 SSH 实测。派发后结果不确定仍是 UNKNOWN，立即全局暂停。
+prepare/submit 的真实派发前 SSH 失败由内核记录：非上述链路中断豁免的首次阻断该对象本 wake 的依赖动作，连续两次唤醒全部可用入口失联才触发 SSH 全局暂停；同对象每轮实际派发前失败另限两次，尚未分配 Attempt 的实际失败也计入。同一已记录失败不重复计数，不占科学补救两次额度；已经消费的实际 Attempt 不退回。消费前 `LinkDeferred` 只等待；消费后的链路拒绝保存 `failed_presubmit` / `failure_kind=link`，同样计入对象每轮两次上限、禁止同 wake 恢复后准备后继。下一 wake 才可按既有规则考虑新 Attempt，两次后交人；link 不当作科学失败或伪造 SSH 实测。派发后不确定时只冻结该对象。
 
 其他观察条件（连续唤醒的监控快照过期、尚未由内核聚合且不属于上述链路中断豁免的 SSH 观察失败、同 wake 多对象同类失败）按 [AGENTS](../../../AGENTS.md#自主运行) 的暂停阈值据实汇总，必要时调用正式 pause，不把对象局部拒绝当作 SSH 或科学失败。保留当前及前次不同 wake 的 ID、观察结果（含成功）、来源文件/哈希、对象、失败类别与理由，通过 update 保存、下次 status 恢复；同对象重复报错不增加对象数。首次失败/过期已阻断依赖动作，不能重复登记内核已记录的失败；来源缺失或无法确认连续性就交人，不推定恢复。
 

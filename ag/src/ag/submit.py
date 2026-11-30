@@ -12,7 +12,7 @@ from ag.config import (for_manifest, scheduler_kind, committed_cap, shared_cap_s
                        optional_resource_caps, validate_walltime)
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
-from ag.transport import require_ok, TransportError
+from ag.transport import require_ok, TransportError, SSHConnectionError, error_class
 
 
 class UnknownSubmission(RuntimeError):
@@ -121,8 +121,8 @@ def report_autonomous_transport(cfg, study_id, context, exc, *, attempt_id=None)
     current = autonomy.status(cfg, study_id)['state']
     saved = current.get('submissions', {}).get(attempt_id)
     if saved is not None and saved['dispatch_started'] is not None:
-        # A known accepted job's optional placement query is not a pre-submit
-        # failure. Preserve its binding and the existing conservative stop.
+        # Transient placement reads are consumed inside observe_placement.
+        # Any other post-acceptance transport failure still requires review.
         autonomy.pause_if_current_owner(cfg, study_id, c['run_id'], c['token'],
                                          'Accepted job observation failed; review retained evidence')
         return
@@ -221,7 +221,7 @@ class AutonomousSubmission:
                          or actual_failure != self.reservation['record']['failure_class']):
             raise ValueError('Frozen remedy evidence changed after reservation')
         if self.requested_failure_class is not None and self.requested_failure_class != actual_failure:
-            raise ValueError('Claimed remedy class differs from verified failure evidence')
+            raise autonomy.ObjectRefused('Claimed remedy class differs from verified failure evidence')
         self.context['failure_class'] = actual_failure
         selected = select_cluster(cfg, manifest['cluster'])
         peers = shared_clusters(selected)
@@ -267,6 +267,10 @@ class AutonomousSubmission:
         placements = selection['input']['placements']
         usage = route._ladder_usage(cfg, manifest['cluster'], selection['input']['snapshots'],
                                     placements, datetime.fromtimestamp(autonomy.now(), timezone.utc))
+        if self.remedy_source and self.remedy_source['completion'].get('source') == 'verified-absence':
+            source = next((p for p in placements if p['record_sha256'] == self.remedy_source['source_ownership_sha256']), None)
+            if not source or 'unknown_release' not in source or source['state'] != 'finished':
+                raise autonomy.ObjectRefused('The reconciled UNKNOWN is no longer released by the shared account')
         occupancy = [dict(clusters=list(peers),
             committed_cores=usage['committed'], queued_cores=usage['queued'],
             jobs=sum(p.get('run_id') is not None for p in usage['active']),
@@ -374,7 +378,8 @@ class AutonomousSubmission:
         with autonomous_transaction(self.cfg):
             current = state.read(self.path)
             if current['state'] in ('submitting', 'unknown', 'failed_presubmit'):
-                state.write(self.path, target, note=note)
+                state.write(self.path, target, note=note, **(
+                    {'unknown_outcome': 'unknown_pending_reconcile'} if failure_kind == 'unknown_pending_reconcile' else {}))
             else:
                 # A separate current observer may already have reconciled a
                 # delayed dispatch. Preserve its exact known-job progression.
@@ -399,6 +404,9 @@ class AutonomousSubmission:
                        action='observe', plan_sha256=c['plan_sha256'])
         try:
             response = transport.run(remote.jobs(job_id))
+            if response.returncode == 255 and (response.ssh_failure == 'mux' or
+                    error_class(response.stderr, 'failed') in ('connection_timeout', 'connection_reset')):
+                raise SSHConnectionError('Placement query connection interrupted')
             if response.returncode and status.scheduler_absent(response):
                 observed = None
             else:
@@ -407,12 +415,21 @@ class AutonomousSubmission:
                         or jobs[0].get('Job_Name') != manifest['pbs_job_name']):
                     raise ValueError('Target placement scheduler identity mismatch')
                 observed = jobs[0]
-        except (OSError, ValueError, TransportError):
+        except (OSError, ValueError) as exc:
+            transient = (isinstance(exc, (TimeoutError, ConnectionError, SSHConnectionError)) or
+                         isinstance(exc, TransportError) and
+                         error_class(str(exc), 'failed') in ('connection_timeout', 'connection_reset'))
             with self.publication():
                 current = state.read(self.path)
-                state.write(self.path, current['state'],
-                    node_placement=dict(state='unverified', target=manifest['node_target']['name']),
-                    note='Job accepted; placement query failed; stop')
+                if submission.verified_job(self.path, manifest, current) != job_id:
+                    raise ValueError('Accepted placement binding changed')
+                # A concurrent exact status may already have verified a placement.
+                if current.get('node_placement', {}).get('state') not in ('verified', 'mismatch'):
+                    current = state.write(self.path, current['state'],
+                        node_placement=dict(state='unverified', target=manifest['node_target']['name']),
+                        note='Job accepted; placement unverified; check with status')
+            if transient and current.get('node_placement', {}).get('state') != 'mismatch':
+                return current
             raise
         with self.publication():
             return node_targeting.retain_placement(self.path, manifest, observed)
@@ -458,8 +475,12 @@ def prepare_autonomous(cfg, *, study_name, context, options):
     values = dict(options, cluster=choice['cluster'], tier=choice['tier'],
                   target_node=choice['target_node'], node_fraction=choice.get('node_fraction'))
 
+    publishing = False
+
     @contextmanager
     def publication():
+        nonlocal publishing
+        publishing = True
         with autonomous_transaction(cfg), autonomy.submission_guard(cfg, study_name, c['run_id'], c['token'],
                                         plan_sha256=c['plan_sha256']) as guard:
             fresh = autonomous_configuration(cfg)
@@ -484,7 +505,16 @@ def prepare_autonomous(cfg, *, study_name, context, options):
                 raise ValueError('Autonomous rule expired during preparation-boundary verification')
             yield
 
-    manifest = attempt._prepare(current, study_name=study_name, publication=publication, **values)
+    try:
+        manifest = attempt._prepare(current, study_name=study_name, publication=publication, **values)
+    except TransportError:
+        raise
+    except (ValueError, OSError) as exc:
+        # Once publication starts, failures can involve the shared sequence,
+        # the lease, or a partly written bundle. Preserve the global stop.
+        if publishing:
+            raise
+        raise autonomy.ObjectRefused(f'Object preparation failed: {exc}') from exc
     # Verify the actual frozen bytes, rather than a model's method declaration.
     from ag.autonomy_policy import check_attempt
     check_attempt(current, attempt.find(current, manifest['attempt_id']), policy)
@@ -584,7 +614,10 @@ def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomou
                 name = attempt.find(cfg, id_).parent.parent.name
                 report_autonomous_transport(cfg, name, autonomous, exc, attempt_id=id_)
             raise
-        except (ValueError, UnknownSubmission):
+        except UnknownSubmission:
+            # The failure at the durable dispatch boundary already froze this object.
+            raise
+        except (ValueError, OSError):
             # A valid local journal can record the stop even if the lease/rule
             # has just expired. Damaged state remains untouched and blocking.
             for id_ in ids:
@@ -622,6 +655,9 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             path = attempt.find(cfg, id_)
             m = attempt.read_manifest(path)
             if state.read(path)['state'] != 'prepared' or (path / '.submit-claim').exists():
+                if autonomous is not None:
+                    from ag.autonomy import ObjectRefused
+                    raise ObjectRefused('Attempt already consumed or not prepared; submission refused locally')
                 raise ValueError('Attempt already consumed or not prepared; submission refused locally')
             if m['cores'] > cfg['resources']['max_cores']:
                 raise ValueError('Single job exceeds max_cores')
@@ -735,6 +771,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             if autonomous_run is None:
                 state.write(path, 'submitting')
             qsub_started = False
+            binding_started = False
             try:
                 # Archive only claimed members; an interrupted batch must leave
                 # later prepared members free to submit with fresh authorization.
@@ -831,6 +868,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     # A late exact response may bind an already dispatched job.
                     # Do not hold a study guard: authorization verification reads
                     # that same state, and does not authorize another action.
+                    binding_started = True
                     with autonomous_transaction(root_cfg) if autonomous_run is not None else nullcontext():
                         submission.record(path, m, job, scheduler_cluster=reported_cluster,
                                           authorization=authorization)
@@ -852,7 +890,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 note = str(exc) if isinstance(exc, (ValueError, TransportError, UnknownSubmission)) else 'Submission interrupted'
                 if autonomous_run is not None:
                     from ag import autonomy
-                    kind = ('link' if isinstance(exc, autonomy.LinkDeferred) else
+                    kind = ('global' if binding_started else 'unknown_pending_reconcile' if qsub_started else
+                            'link' if isinstance(exc, autonomy.LinkDeferred) else
                             'ssh' if isinstance(exc, TransportError) else
                             'object' if isinstance(exc, (autonomy.ObjectRefused, autonomy.PresubmitDeferred)) else 'global')
                     autonomous_run.failed(target, note, failure_kind=kind)
