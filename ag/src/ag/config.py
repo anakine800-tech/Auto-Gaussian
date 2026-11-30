@@ -72,7 +72,7 @@ def load_config(path=None, *, local_only=False):
                 if 'default' in cfg['clusters']:
                     raise ConfigError('Legacy configuration and clusters.default are ambiguous')
                 cfg['clusters']['default'] = {key: cfg[key] for key in ('ssh', 'remote', 'scheduler', 'programs', 'resources')}
-                for key in ('allowed_templates', 'display_name', 'display_order', 'scheduler_timezone', 'monitor_interval_seconds', 'node_targeting', 'relay_group'):
+                for key in ('allowed_templates', 'display_name', 'display_order', 'scheduler_timezone', 'monitor_interval_seconds', 'incomplete_observe_interval_sec', 'node_targeting', 'relay_group'):
                     if key in cfg:
                         cfg['clusters']['default'][key] = cfg[key]
             for name, cluster in cfg['clusters'].items():
@@ -345,7 +345,21 @@ def validate_walltime(cfg, value):
             raise ConfigError('walltime exceeds resources.max_walltime')
 
 
+PBS_SHORT_OBSERVATION_SECONDS = 30
+
+
+def incomplete_observe_interval(cfg):
+    value = cfg.get('incomplete_observe_interval_sec', 60)
+    if type(value) is not int or value < PBS_SHORT_OBSERVATION_SECONDS:
+        raise ConfigError('incomplete_observe_interval_sec must be an integer of at least 30 seconds')
+    return value
+
+
 def validate_cluster(cfg):
+    if 'incomplete_observe_interval_sec' in cfg:
+        if scheduler_kind(cfg) != 'pbs':
+            raise ConfigError('incomplete_observe_interval_sec is only supported for PBS')
+        incomplete_observe_interval(cfg)
     if 'relay_group' in cfg:
         try:
             cluster_name(cfg['relay_group'])

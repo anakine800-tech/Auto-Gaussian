@@ -1,9 +1,9 @@
-"""Purely local autonomous-run bookkeeping, not submission authorization.
+"""Autonomous-run bookkeeping and read-only reconciliation, separate from submission.
 
 Journal replay prevents counter resets after crashes. A fresh lease token
 fences a resumed old process; pause is serialized only with short local IO.
-No remote operation, scheduler, scientific verdict or automatic retry lives
-here. Consumers must recheck at their action boundary, not cache check().
+Reconciliation delegates scheduler reads to status. Consumers recheck the
+lease before every publication and submission boundary.
 """
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
@@ -224,12 +224,27 @@ def check_presubmit_retry(state, object_id):
         raise PresubmitDeferred('Transport or link failed for this object in this wake; wait for the next wake')
 
 
-def _record_ssh_wake(state, run_id, at):
+def _presubmit_object(state, object_id, run_id):
+    if not state['lease'] or state['lease']['run_id'] != run_id:
+        return
+    count = len(_presubmit_failures(state, object_id))
+    old = state['objects'].get(object_id)
+    obj = dict(old) if isinstance(old, dict) else {}
+    obj.update(status='需要你看' if count >= 2 else 'wait_next_wake',
+               reason='Pre-dispatch transport failure', presubmit_failures=count,
+               round_id=state['current_round'], run_id=run_id)
+    state['objects'][object_id] = obj
+
+
+def _record_ssh_wake(state, run_id, at, *, monitor_only=False):
     run = state['runs'][run_id]
     if run.get('ssh_pause_exempt', False):
         run['ssh_failed_exempt'] = True
         return
-    run['ssh_failed'] = True
+    if monitor_only and run.get('available_seen'):
+        return  # A successful observation in this wake contradicts a complete outage.
+    if not monitor_only:
+        run['ssh_failed'] = True
     lease = state['lease']
     # A delayed old owner may retain its own evidence, but cannot turn it into
     # a current action or a new pause of its replacement's run.
@@ -243,7 +258,24 @@ def _record_ssh_wake(state, run_id, at):
     # Exempt wakes are neutral; the nearest non-exempt wake determines continuity.
     previous = next((state['runs'][key] for key in reversed(wakes[:position])
                      if not state['runs'][key].get('ssh_pause_exempt', False)), {})
-    if previous.get('ssh_failed'):
+    if run.get('ssh_pause_scope') == 'all-entries':
+        report = run.get('link_health', {})
+        single_probe = not monitor_only and len(report.get('entries', [])) == 1
+        if not single_probe and report.get('status') != 'local_outage':
+            return
+        run['all_entries_failed'] = True
+        previous_failed = previous.get('all_entries_failed', False)
+        if not single_probe:
+            samples = {row['name']: row['sampled_at'] for row in report['entries']}
+            older = previous.get('all_entries_failure_samples')
+            if older is not None:
+                previous_failed = previous_failed and samples.keys() == older.keys() and all(
+                    datetime.fromisoformat(stamp) > datetime.fromisoformat(older[name])
+                    for name, stamp in samples.items())
+            run['all_entries_failure_samples'] = samples
+    else:
+        previous_failed = previous.get('ssh_failed', False)
+    if previous_failed:
         state['paused'] = True
         if state['phase'] != 'ended':
             state['phase'] = 'paused'
@@ -272,6 +304,10 @@ def _apply_link_health(run, report, at):
     if report['observed_at'] != at:
         raise ValueError('Link health observation time differs from its event')
     run['link_health'] = deepcopy(report)
+    if run.get('ssh_pause_scope') == 'all-entries' and any(row['status'] == 'success' for row in report['entries']):
+        run['available_seen'] = True
+        run.pop('all_entries_failed', None)
+        run.pop('all_entries_failure_samples', None)
     if report['status'] == 'relay_outage':
         # This wake stays exempt even after recovery. Real object failure and
         # submission consumption records remain unchanged; no pause is undone.
@@ -433,6 +469,8 @@ def apply(previous, event):
                 if settings != expected:
                     raise ValueError('Invalid link recheck settings')
                 run = state['runs'][run_id]
+                if data.get('ssh_pause_scope') == 'all-entries':
+                    run['ssh_pause_scope'] = 'all-entries'
                 _apply_link_health(run, data['link_health'], at)
                 run['link_recheck'] = dict(interval_minutes=settings['link_recheck_interval_minutes'],
                     max_attempts=settings['link_recheck_max_attempts'], attempts=0, last_checked_at=at)
@@ -440,6 +478,9 @@ def apply(previous, event):
             if data['plan_id'] not in plans:
                 plans.append(data['plan_id'])
             state['current_plan'] = data['plan_id']
+            if (data.get('ssh_pause_scope') == 'all-entries'
+                    and data['link_health']['status'] == 'local_outage'):
+                _record_ssh_wake(state, run_id, at, monitor_only=True)
             state['phase'] = 'paused' if state['paused'] else 'running'
         elif op in ('link_observation', 'link_recheck'):
             if set(data) != {'run_id', 'token_sha256', 'versions', 'plan_sha256', 'report'}:
@@ -459,6 +500,8 @@ def apply(previous, event):
                   and data['report']['status'] in ('relay_outage', 'local_outage')):
                 run['link_recheck']['last_checked_at'] = at
             _apply_link_health(run, data['report'], at)
+            if run.get('ssh_pause_scope') == 'all-entries' and data['report']['status'] == 'local_outage':
+                _record_ssh_wake(state, data['run_id'], at, monitor_only=True)
         elif op == 'pause':
             text(data['reason'], 'Pause reason')
             state['paused'] = True
@@ -477,6 +520,35 @@ def apply(previous, event):
             text(data['reason'], 'Manual takeover reason')
             state['runs'][old['run_id']].update(ended_at=at, outcome='manual-takeover')
             state['lease'] = None
+        elif op == 'unknown_reconciled':
+            eligible(state, data['run_id'], data['token_sha256'], data['versions'], at,
+                     'observe', data['plan_sha256'])
+            proof = data['proof']
+            saved = state['submissions'][proof['attempt_id']]
+            if (saved['round_id'] != state['current_round'] or saved['run_id'] == data['run_id']
+                    or saved['ownership_sha256'] != proof['ownership_sha256']
+                    or saved['object_id'] != proof['object_id']
+                    or saved.get('boundary_failure', {}).get('failure_kind') != 'unknown_pending_reconcile'):
+                raise ValueError('UNKNOWN reconciliation does not match the dispatched object')
+            if proof['kind'] == 'unknown':
+                if 'observations' not in proof or proof['attempt_id'] in state.get('manual_resolutions', {}):
+                    raise ValueError('Missing automatic absence proof or conflicting manual decision')
+                state.setdefault('auto_resolutions', {}).setdefault(proof['attempt_id'], dict(proof, at=at))
+                outcome = 'reconciled_absent'
+            elif proof['kind'] == 'bound' and proof.get('job_id'):
+                outcome = 'tracking'
+            else:
+                raise ValueError('Unknown reconciliation outcome')
+            obj = state['objects'].get(saved['object_id'])
+            if not isinstance(obj, dict):
+                obj = {}
+            if obj.get('attempt_id') == proof['attempt_id']:
+                pending = saved['object_id'] + ': 需要你看 — ' + obj.get('reason', '')
+                if pending in state['pending']:
+                    state['pending'].remove(pending)
+            obj.update(status=outcome, attempt_id=proof['attempt_id'], round_id=saved['round_id'],
+                       run_id=data['run_id'], reason='Read-only scheduler and directory reconciliation')
+            state['objects'][saved['object_id']] = obj
         elif op == 'manual_resolution':
             if set(data) != {'attempt_id', 'object_id', 'ownership_sha256',
                              'status_sha256', 'evidence_sha256', 'kind', 'quote'}:
@@ -490,7 +562,7 @@ def apply(previous, event):
                     or any(saved[key] != data[key] for key in ('object_id', 'ownership_sha256'))):
                 raise ValueError('Manual resolution must bind a consumed Attempt in the current round')
             resolutions = state.setdefault('manual_resolutions', {})
-            if data['attempt_id'] in resolutions:
+            if data['attempt_id'] in resolutions or data['attempt_id'] in state.get('auto_resolutions', {}):
                 raise ValueError('Attempt already has a manual resolution')
             resolutions[data['attempt_id']] = dict(data, at=at)
         elif op == 'submission_consume':
@@ -519,7 +591,7 @@ def apply(previous, event):
             if set(data) not in (fields, fields | {'failure_kind'}):
                 raise ValueError('Invalid submission boundary failure event')
             kind = data.get('failure_kind')
-            if 'failure_kind' in data and kind not in ('ssh', 'link', 'object', 'global'):
+            if 'failure_kind' in data and kind not in ('ssh', 'link', 'object', 'global', 'unknown_pending_reconcile'):
                 raise ValueError('Invalid submission failure kind')
             saved = state.get('submissions', {}).get(data['attempt_id'])
             if (saved is None or saved['ownership_sha256'] != data['ownership_sha256']
@@ -539,8 +611,22 @@ def apply(previous, event):
                 saved['aborted_before_dispatch'] = {'at': at, 'reason': data['reason']}
             if kind == 'ssh':
                 _record_ssh_wake(state, saved['run_id'], at)
-            # Missing kind retains the exact historical event projection.
-            if kind in (None, 'global') or data['dispatched']:
+                if (state['runs'][saved['run_id']].get('ssh_pause_scope') == 'all-entries'
+                        and saved['round_id'] == state['current_round'] and not data['dispatched']):
+                    _presubmit_object(state, saved['object_id'], saved['run_id'])
+            if kind == 'unknown_pending_reconcile':
+                if not data['dispatched'] or data['reason'] != 'unknown':
+                    raise ValueError('UNKNOWN isolation requires a dispatched uncertain outcome')
+                if saved['round_id'] == state['current_round']:
+                    obj = state['objects'].get(saved['object_id'])
+                    if not isinstance(obj, dict):
+                        obj = {}
+                    state['objects'][saved['object_id']] = obj
+                    obj.update(
+                        status=kind, attempt_id=saved['attempt_id'], reason='Dispatch outcome uncertain',
+                        round_id=saved['round_id'], run_id=saved['run_id'])
+            # Old events retain their exact historical projection.
+            if kind in (None, 'global') or (data['dispatched'] and kind != 'unknown_pending_reconcile'):
                 state['paused'] = True
                 if state['phase'] != 'ended':
                     state['phase'] = 'paused'
@@ -564,8 +650,11 @@ def apply(previous, event):
                 raise ValueError('Pre-consumption failure already recorded')
             rows.append(dict(at=at, **{key: value for key, value in data.items() if key != 'token_sha256'}))
             _record_ssh_wake(state, data['run_id'], at)
+            if state['runs'][data['run_id']].get('ssh_pause_scope') == 'all-entries':
+                _presubmit_object(state, data['object_id'], data['run_id'])
         elif op == 'object_refused':
-            if set(data) != {'run_id', 'token_sha256', 'object_id', 'reason'}:
+            fields = {'run_id', 'token_sha256', 'object_id', 'reason'}
+            if set(data) not in (fields, fields | {'unknown_attempt'}):
                 raise ValueError('Invalid object refusal event')
             owner(state, data['run_id'], data['token_sha256'], at)
             study.identifier(data['object_id'])
@@ -574,6 +663,17 @@ def apply(previous, event):
             item = deepcopy(old) if isinstance(old, dict) else {}
             item.update(status='需要你看', reason=data['reason'], round_id=state['current_round'],
                         run_id=data['run_id'])
+            if state['runs'][data['run_id']].get('ssh_pause_scope') == 'all-entries':
+                item['refusals'] = 1 + (old.get('refusals', 0) if isinstance(old, dict)
+                                        and old.get('round_id') == state['current_round'] else 0)
+                if isinstance(old, dict) and old.get('status') == 'unknown_pending_reconcile':
+                    item['status'] = old['status']
+            if 'unknown_attempt' in data:
+                source = state['submissions'][data['unknown_attempt']]
+                if (source['object_id'] != data['object_id'] or source['round_id'] != state['current_round']
+                        or source.get('boundary_failure', {}).get('failure_kind') != 'unknown_pending_reconcile'):
+                    raise ValueError('Pending reconciliation must match an isolated dispatch')
+                item.update(status='unknown_pending_reconcile', attempt_id=data['unknown_attempt'])
             state['objects'][data['object_id']] = item
             pending = data['object_id'] + ': 需要你看 — ' + data['reason']
             if pending not in state['pending']:
@@ -768,7 +868,7 @@ def _start(cfg, name, plan_id, owner_name, *, takeover_reason, recover, observe_
         from ag import link_health
         from ag.config import link_recheck_settings
         at = now()
-        data.update(link_health=link_health.read(cfg, now=at), link_recheck=link_recheck_settings(cfg))
+        data.update(ssh_pause_scope='all-entries', link_health=link_health.read(cfg, now=at), link_recheck=link_recheck_settings(cfg))
         result = public(store.commit(snapshot, 'start', at, data, apply))
         result.update(run_id=run_id, token=token)
         return result
@@ -878,6 +978,72 @@ def resolve_attempt(cfg, name, attempt_id, quote):
     result['effect'] = ('Local resolution only; no resumption, job action, old Attempt retry, '
                         'submission-count reset or submission authorization')
     return result
+
+
+def reconcile_unknown(cfg, name, attempt_id, run_id, token, plan_sha256, *, transport=None):
+    """Refresh one uncertain dispatch using only the existing read-only status protocol."""
+    from ag import attempt, autonomy_submission, status as jobs
+    from ag.cli import ObservationTransport
+    from ag.config import for_manifest
+    from ag.transport import SSHTransport
+
+    def check_owner():
+        return check(cfg, name, run_id, token, action='observe', plan_sha256=plan_sha256)
+
+    current = check_owner()['state']
+    saved = current.get('submissions', {}).get(attempt_id)
+    if (not saved or saved['round_id'] != current['current_round'] or saved['run_id'] == run_id
+            or saved.get('boundary_failure', {}).get('failure_kind') != 'unknown_pending_reconcile'
+            or attempt_id in current.get('manual_resolutions', {})):
+        raise ObjectRefused('Reconciliation requires an isolated dispatch from an earlier wake of this round')
+    if autonomy_submission._remedy_previous(current, saved['object_id'], None)['attempt_id'] != attempt_id:
+        raise ObjectRefused('A newer Attempt already exists for this object')
+    path = attempt.find(cfg, attempt_id)
+    if path.parent.parent.name != name:
+        raise ValueError('UNKNOWN source study differs')
+    selected = for_manifest(cfg, attempt.read_manifest(path))
+    reader = ObservationTransport(transport or SSHTransport(selected, read_only=True), check_owner)
+
+    def publication():
+        return observation_publication_guard(cfg, name, run_id, token, action='observe', plan_sha256=plan_sha256)
+
+    try:
+        observed = jobs.check(selected, path, reader, publication=publication, reconcile_unknown=True)
+        if observed.get('job_id') is not None:
+            prepared = None
+        else:
+            prepared = autonomy_submission.prepare_resolution_evidence(cfg, current, attempt_id, automatic=True)
+    except PublicationRefused:
+        raise
+    except (ValueError, OSError) as exc:
+        check_owner()
+        object_refused(cfg, name, run_id, token, saved['object_id'], str(exc), unknown_attempt=attempt_id)
+        return dict(attempt_id=attempt_id, status='unknown_pending_reconcile', reason=str(exc))
+    with autonomy_submission.machine_lock(), disk.locked(cfg, name, write=True) as store:
+        snapshot, _ = load(store)
+        current = snapshot['state']
+        at, actual_versions = now(), versions()
+        token_hash = sha256(token.encode()).hexdigest()
+        eligible(current, run_id, token_hash, actual_versions, at, 'observe', plan_sha256)
+        latest = autonomy_submission._remedy_previous(current, saved['object_id'], None)
+        if latest['attempt_id'] != attempt_id:
+            raise ObjectRefused('A newer Attempt already exists for this object')
+        if prepared is None:
+            _, _, _, report, _ = autonomy_submission._resolution_source(cfg, current, attempt_id)
+            if report['job_id'] != observed['job_id']:
+                raise ObjectRefused('Exact job binding changed during observation')
+            proof = dict(kind='bound', attempt_id=attempt_id, object_id=saved['object_id'],
+                         ownership_sha256=saved['ownership_sha256'], job_id=report['job_id'])
+        else:
+            proof = autonomy_submission.verify_resolution_evidence(cfg, current, prepared)
+        obj = current['objects'].get(saved['object_id'])
+        if (attempt_id in current.get('auto_resolutions', {}) and prepared is not None
+                and isinstance(obj, dict) and obj.get('status') == 'reconciled_absent'):
+            return dict(attempt_id=attempt_id, status='reconciled_absent')
+        data = dict(run_id=run_id, token_sha256=token_hash, versions=actual_versions,
+                    plan_sha256=plan_sha256, proof=proof)
+        store.commit(snapshot, 'unknown_reconciled', at, data, apply)
+    return dict(attempt_id=attempt_id, status='tracking' if prepared is None else 'reconciled_absent')
 
 
 class _SubmissionGuard:
@@ -1096,7 +1262,7 @@ def record_presubmit_failure(cfg, name, run_id, token, *, object_id, attempt_id,
         return public(store.commit(snapshot, 'presubmit_failure', at, data, apply))
 
 
-def object_refused(cfg, name, run_id, token, object_id, reason):
+def object_refused(cfg, name, run_id, token, object_id, reason, *, unknown_attempt=None):
     """Mark only the affected branch, without granting or extending ownership."""
     from ag.autonomy_submission import machine_lock
     if not isinstance(token, str) or not token:
@@ -1110,11 +1276,16 @@ def object_refused(cfg, name, run_id, token, object_id, reason):
         except ValueError:
             return False
         previous = current['objects'].get(object_id)
-        if (isinstance(previous, dict) and previous.get('status') == '需要你看'
+        if (isinstance(previous, dict) and previous.get('status') in ('需要你看', 'unknown_pending_reconcile')
                 and previous.get('reason') == reason and previous.get('run_id') == run_id):
             return public(snapshot)
-        return public(store.commit(snapshot, 'object_refused', at,
-            dict(run_id=run_id, token_sha256=token_hash, object_id=object_id, reason=reason), apply))
+        data = dict(run_id=run_id, token_sha256=token_hash, object_id=object_id, reason=reason)
+        if unknown_attempt is not None:
+            from ag.autonomy_submission import _remedy_previous
+            if _remedy_previous(current, object_id, None)['attempt_id'] != unknown_attempt:
+                raise ObjectRefused('A newer Attempt already exists for this object')
+            data['unknown_attempt'] = unknown_attempt
+        return public(store.commit(snapshot, 'object_refused', at, data, apply))
 
 
 @contextmanager
@@ -1493,6 +1664,9 @@ def run(args):
         result = manual_writers(cfg, name)
     elif op == 'release-writer':
         result = release_writer(cfg, name, args.writer_id, args.quote)
+    elif op == 'reconcile-unknown':
+        from ag.config import load_config
+        result = reconcile_unknown(load_config(), name, args.attempt, args.run, args.token, args.plan_sha256)
     elif op == 'resolve-attempt':
         result = resolve_attempt(cfg, name, args.attempt, args.quote)
     elif op == 'scientific-review':
@@ -1538,13 +1712,13 @@ def _run_reservation_audit(args):
 
 
 def register(subparsers):
-    p = subparsers.add_parser('autonomy', help='Purely local plan, run lease, pause and journal (no submission)')
+    p = subparsers.add_parser('autonomy', help='Plan, lease, journal and read-only UNKNOWN reconciliation (no submission)')
     children = p.add_subparsers(dest='action', required=True)
     audit = children.add_parser('audit-reservations', help='Read-only full local reservation health check; never authorizes actions')
     audit.set_defaults(func=_run_reservation_audit)
     audit.add_argument('--cluster', help='Check the strict local reservation inputs for this configured PBS entry')
     audit.add_argument('--json', action='store_true', help='JSON output (also the default)')
-    for op in ('init', 'plan', 'confirm', 'begin', 'start', 'pause', 'resume', 'finish', 'end', 'update', 'count', 'recover', 'status', 'check', 'manual-writers', 'release-writer', 'resolve-attempt', 'scientific-review', 'publish-study', 'link-recheck'):
+    for op in ('init', 'plan', 'confirm', 'begin', 'start', 'pause', 'resume', 'finish', 'end', 'update', 'count', 'recover', 'status', 'check', 'manual-writers', 'release-writer', 'resolve-attempt', 'scientific-review', 'publish-study', 'link-recheck', 'reconcile-unknown'):
         child = children.add_parser(op)
         child.set_defaults(func=run)
         child.add_argument('--study', required=True)
@@ -1578,7 +1752,9 @@ def register(subparsers):
             child.add_argument('--outcome', choices=('ts_zero_imaginary', 'ts_wrong_mode'), required=True)
             child.add_argument('--reason', required=True, help='Scientific reasoning, pending human confirmation')
             child.add_argument('--mode-review', help='Existing source-bound mode review report; required for wrong direction')
-        if op in ('publish-study', 'link-recheck'):
+        if op == 'reconcile-unknown':
+            child.add_argument('--attempt', required=True)
+        if op in ('publish-study', 'link-recheck', 'reconcile-unknown'):
             child.add_argument('--run', required=True)
             child.add_argument('--token', required=True)
             child.add_argument('--plan-sha256', required=True)

@@ -5,7 +5,7 @@ import json
 import time
 from datetime import datetime, timezone
 from ag import attempt, journal, remote, state, slurm, submission, budget, study
-from ag.config import for_manifest, scheduler_kind
+from ag.config import for_manifest, scheduler_kind, incomplete_observe_interval, PBS_SHORT_OBSERVATION_SECONDS
 from ag.transport import bound_transport
 from ag.transport import require_ok, run_probes, TransportError
 
@@ -260,13 +260,46 @@ def _unknown_absence(cfg, manifest, matches, username, identity, start):
                 account_sha256=approval.digest({'scheduler': scheduler, 'ssh': list(identity)}))
 
 
-def check(cfg, path, transport, *, publication=None):
+def _check_unknown_candidate(cfg, manifest, current, transport, job_id, names):
+    if current.get('unknown_outcome') != 'unknown_pending_reconcile':
+        return
+    from ag.route import _possible_unknown_name
+    expected = manifest['attempt_id'] if manifest.get('scheduler') == 'slurm' else manifest['pbs_job_name']
+    if any(other != job_id and _possible_unknown_name(expected, name) for other, name in names):
+        raise ValueError('Ambiguous live job names during UNKNOWN reconciliation')
+    for name in ('ag-start.json', 'ag-exit.json'):
+        read_receipt(cfg, manifest, transport, name, job_id)
+
+
+def _unknown_directory(cfg, manifest, current, evidence, transport, live_names):
+    """Additional evidence only for dispatches covered by the isolation rule."""
+    if current.get('unknown_outcome') != 'unknown_pending_reconcile' or evidence is None:
+        return None
+    from ag import approval, route
+    if (not manifest.get('completion_receipts') or
+            any(route._possible_unknown_name(evidence['job_name'], name) for name in live_names)):
+        return None
+    from ag.submit import metadata
+    for item in manifest['inputs']:
+        if metadata(transport, cfg, manifest, item['name']) != (item['size'], item['sha256']):
+            raise ValueError('UNKNOWN directory inputs differ from the frozen dispatch')
+    if read_receipt(cfg, manifest, transport, 'ag-exit.json') is not None:
+        return None
+    if any(value is not None for value in outputs(cfg, manifest, transport).values()):
+        return None
+    identity = _unknown_account(cfg)
+    if approval.digest({'scheduler': evidence['scheduler'], 'ssh': list(identity)}) != evidence['account_sha256']:
+        raise ValueError('UNKNOWN directory account changed during query')
+    return approval.digest(evidence)
+
+
+def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
     m = attempt.read_manifest(path)
     cfg = for_manifest(cfg, m)
     attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
     transport = bound_transport(transport, cfg)
     if m.get('scheduler') == 'slurm':
-        return check_slurm(cfg, path, transport, m, publication=publication)
+        return check_slurm(cfg, path, transport, m, publication=publication, reconcile_unknown=reconcile_unknown)
     if hasattr(transport, 'record_to'):
         transport.record_to([path] if publication is None else [])
     m, current = attempt.read_manifest(path), state.read(path)
@@ -279,20 +312,30 @@ def check(cfg, path, transport, *, publication=None):
             # A failed or ambiguous later query must not leave an older
             # negative observation available for a human resolution.
             with publish():
-                state.write(path, 'unknown', unknown_reconciliation=None,
+                state.write(path, 'unknown', unknown_reconciliation=None, unknown_directory_idle=None,
                             note='Read-only UNKNOWN reconciliation in progress')
         identity = _unknown_account(cfg) if collect else None
+        if current.get('unknown_outcome') == 'unknown_pending_reconcile':
+            from ag.autonomy_submission import check_unknown_identity
+            check_unknown_identity(cfg, path, m)
         username, jobs, _ = inventory(transport)
+        if collect and identity[2] != username:
+            raise ValueError('UNKNOWN live account differs from the configured identity')
         matches = [j for j in jobs if j.get('Job_Name') == m['pbs_job_name']
                    and j.get('Job_Owner', '').split('@')[0] == username]
         if len(matches) == 1:
             job = matches[0]['job_id']
+            if collect and matches[0].get('queue') not in (None, cfg['scheduler']['queue']):
+                raise ValueError('UNKNOWN live job entry differs')
+            _check_unknown_candidate(cfg, m, current, transport, job,
+                [(row['job_id'], row.get('Job_Name')) for row in jobs if row['Job_Owner'].split('@')[0] == username])
             with publish() as autonomy_state:
                 if 'cluster' in m:
                     binding = {} if publication is None else {'autonomy_state': autonomy_state}
                     submission.record(path, m, job, **binding)
                     job = submission.qualified(m, job)
-                reconciled = state.write(path, 'submitted', job_id=job, note='Read-only scheduler reconciliation')
+                reconciled = state.write(path, 'submitted', job_id=job, note='Read-only scheduler reconciliation',
+                    **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
                 if 'node_target' in m:
                     from ag.node_targeting import retain_placement
                     return retain_placement(path, m, matches[0])
@@ -322,13 +365,18 @@ def check(cfg, path, transport, *, publication=None):
                     submission.record(path, m, candidate, **binding)
                     current = state.write(path, 'submitted', job_id=submission.qualified(m, candidate),
                                           note='Read-only start receipt reconciliation',
-                                          start_reconciliation=source, unknown_reconciliation=None)
+                                          start_reconciliation=source, unknown_reconciliation=None,
+                                          **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
         else:
             evidence = _unknown_absence(cfg, m, matches, username, identity, start) if collect else None
+            idle = None
+            if reconcile_unknown:
+                names = [row.get('Job_Name') for row in jobs if row['Job_Owner'].split('@')[0] == username]
+                idle = _unknown_directory(cfg, m, current, evidence, transport, names)
             with publish():
                 journal.append(path.parent.parent, 'status', path.name, 'unknown', 'No unique scheduler evidence; human review required')
                 if collect:
-                    return state.write(path, 'unknown', unknown_reconciliation=evidence,
+                    return state.write(path, 'unknown', unknown_reconciliation=evidence, unknown_directory_idle=idle,
                                        note='No unique scheduler evidence; human review required')
                 return {**current, 'note': 'No unique scheduler evidence; remains unknown. Human review required.'}
     if current['state'] not in ('submitted', 'running', 'stalled', 'interrupted', 'awaiting_second_observation', 'finished', 'fetched', 'cancelled'):
@@ -369,7 +417,7 @@ def check(cfg, path, transport, *, publication=None):
     now = time.time()
     # T47: retain the first and latest inactive observations, without changing
     # lifecycle classification or the existing 60-second legacy completion rule.
-    # A queue reappearance, receipt, or output change resets the five-minute
+    # A queue reappearance, receipt, or output change resets the stable
     # evidence needed by the explicit incomplete-fetch path.
     inactive = {'at': now, 'job_id': job_id, 'scheduler_state': scheduler,
                 'outputs': observed, 'exit_receipt': end}
@@ -408,8 +456,8 @@ def check(cfg, path, transport, *, publication=None):
                            **details)
     if current['state'] == 'cancelled':
         # Cancellation acceptance is not proof the writer has stopped. Reuse
-        # the five-minute inactive observations without rewinding lifecycle.
-        note = 'Cancelled; incomplete fetch requires two inactive, stable observations at least 300 seconds apart'
+        # the inactive observations without rewinding lifecycle.
+        note = f'Cancelled; stable incomplete-fetch observation window: {incomplete_observe_interval(cfg)} seconds'
         return save_observation('cancelled', exit_status=current.get('exit_status'), note=note, **details)
     same = (previous.get('outputs') == observed and previous.get('session_id') == session
             and previous.get('job_id') == job_id and previous.get('at', now + 1) <= now)
@@ -423,10 +471,15 @@ def check(cfg, path, transport, *, publication=None):
                         job.get('Exit_status', job.get('exit_status')) not in (None, '0'))
     if scheduler in (None, 'C'):
         note = 'No exit receipt; job absent from active scheduler (interrupted)'
-        if not stable and not scheduler_failed:
+        pair = details['incomplete_observations']
+        window = incomplete_observe_interval(cfg)
+        eligible_after = (PBS_SHORT_OBSERVATION_SECONDS if m['template'] in ('gaussian', 'gaussian-cp')
+                          and m.get('completion_receipts') else window)
+        eligible = len(pair) == 2 and pair[-1]['at'] - pair[0]['at'] >= eligible_after
+        if not stable and not scheduler_failed and not eligible:
             target = 'awaiting_second_observation'
-            details.update(wait_seconds=max(0, now - since), next_observation_at=since + 60)
-            note = '等待第二次观察；需相隔至少 60 秒的稳定输出及完整完成证据'
+            details.update(wait_seconds=max(0, now - since), next_observation_at=since + min(eligible_after, 60))
+            note = '等待第二次观察；输出必须保持稳定'
         elif scheduler_failed:
             note = 'Scheduler reports nonzero exit status; program exit receipt unavailable (interrupted)'
 
@@ -506,7 +559,7 @@ def _slurm_exact_queue(transport, job):
     return slurm.parse_queue(require_ok(result, 'squeue exact job'))
 
 
-def check_slurm(cfg, path, transport, m, *, publication=None):
+def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=False):
     username = None
     if hasattr(transport, 'record_to'):
         transport.record_to([path] if publication is None else [])
@@ -516,10 +569,15 @@ def check_slurm(cfg, path, transport, m, *, publication=None):
         collect = _collect_unknown_absence(path)
         if collect:
             with publish():
-                state.write(path, 'unknown', unknown_reconciliation=None,
+                state.write(path, 'unknown', unknown_reconciliation=None, unknown_directory_idle=None,
                             note='Read-only UNKNOWN reconciliation in progress')
         identity = _unknown_account(cfg) if collect else None
+        if current.get('unknown_outcome') == 'unknown_pending_reconcile':
+            from ag.autonomy_submission import check_unknown_identity
+            check_unknown_identity(cfg, path, m)
         username, jobs, _ = inventory(transport, cfg)
+        if collect and identity[2] != username:
+            raise ValueError('UNKNOWN live account differs from the configured identity')
         matches = {j['job_id'] for j in jobs if j['name'] == m['attempt_id'] and j['owner'] == username}
         # Explicit start date avoids sacct's default midnight window hiding a
         # submission whose reply was lost before the next day's reconciliation.
@@ -544,18 +602,26 @@ def check_slurm(cfg, path, transport, m, *, publication=None):
                     submission.record(path, m, candidate, **binding)
                     current = state.write(path, 'submitted', job_id=submission.qualified(m, candidate),
                                           note='Read-only start receipt reconciliation',
-                                          start_reconciliation=source, unknown_reconciliation=None)
+                                          start_reconciliation=source, unknown_reconciliation=None,
+                                          **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
         elif len(matches) != 1:
             evidence = _unknown_absence(cfg, m, matches, username, identity, start) if collect else None
+            idle = None
+            if reconcile_unknown:
+                names = [row.get('name') for row in jobs if row['owner'] == username]
+                idle = _unknown_directory(cfg, m, current, evidence, transport, names)
             with publish():
                 return state.write(path, 'unknown', note='No unique Slurm job evidence; human review required',
-                                   **({'unknown_reconciliation': evidence} if collect else {}))
+                                   **({'unknown_reconciliation': evidence, 'unknown_directory_idle': idle} if collect else {}))
         else:
             job = next(iter(matches))
+            _check_unknown_candidate(cfg, m, current, transport, job,
+                [(row['job_id'], row.get('name')) for row in jobs if row['owner'] == username])
             with publish() as autonomy_state:
                 binding = {} if publication is None else {'autonomy_state': autonomy_state}
                 submission.record(path, m, job, **binding)
-                current = state.write(path, 'submitted', job_id=submission.qualified(m, job), note='Read-only scheduler reconciliation')
+                current = state.write(path, 'submitted', job_id=submission.qualified(m, job), note='Read-only scheduler reconciliation',
+                    **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
     if current['state'] not in ('submitted', 'running', 'unknown', 'interrupted', 'finished', 'fetched', 'cancelled'):
         with publish():
             return current

@@ -229,6 +229,10 @@ doctor 通过只说明上述环境检查通过；它不验证科学方法、真�
 
 ## UNKNOWN 只读恢复：status
 
+已启用的自主轮次中，T237 的派发不确定仅冻结对应对象。后续 wake 用 `ag autonomy reconcile-unknown` 核查原账号与远端目录。命令返回 `tracking`、`reconciled_absent` 或 `unknown_pending_reconcile`。核清后仅可准备新 Attempt，原来的输入、声明和消费保留。详见[自主运行卡](../skills-next/auto-g16-study/references/autonomous-run.md)。
+
+PBS 的入口配置 `incomplete_observe_interval_sec` 接受至少 30 的整数，默认 60。缺退出回执时，`fetch --incomplete` 要求两次非活动观察的全部声明输出大小及 mtime 一致。Gaussian 终止尾标可将间隔缩至 30 秒。
+
 `ag status` 按唯一作业名查不到记录时，可使用同 Attempt 目录的 `ag-start.json`
 晚到绑定合法作业号，再进入原状态判断。恢复核对冻结输入/脚本、入口和远程目录、
 原 claim/授权及已有绑定，并通过原固定接口逐项核对远端冻结输入的大小/哈希；精确调度记录如有矛盾就拒绝。
@@ -623,7 +627,7 @@ ag autonomy count --study '<STUDY>' --run '<RUN_ID>' --token '<TOKEN>' --kind re
 不能把人工增加意图计数或本地状态显示当作实际提交或取消许可。
 
 本版提交不依赖 T187。已证实结束失败的作业可在同一计划内新建 Attempt 补救，
-同对象同失败最多两次；仍运行、未经人工解除的 UNKNOWN 和取消来源不能作为普通失败补救。
+同对象同失败最多两次；仍运行、尚未核清的 UNKNOWN 和未经人工解除的取消来源不能作为普通失败补救。
 负责人可用 `ag autonomy resolve-attempt --study '<STUDY>' --attempt '<ATTEMPT>' --quote '<原话>'`
 基于已核实的本地新鲜证据显式解除取消/UNKNOWN；不改旧声明、不退回预算、不自动恢复运行，
 后续仍只能准备新 Attempt 并重新通过完整授权与资源核验。

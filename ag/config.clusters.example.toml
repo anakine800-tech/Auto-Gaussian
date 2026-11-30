@@ -125,6 +125,8 @@ studies_root = "<absolute local studies directory outside Git>"
 # submission checks must be validated before autonomous use.
 
 [clusters.default]
+# PBS stable observation window in seconds (minimum 30).
+# incomplete_observe_interval_sec = 60
 scheduler = "pbs"
 queue = "<PBS queue>"
 # Optional local dependency label; omit for entries independent of the relay.

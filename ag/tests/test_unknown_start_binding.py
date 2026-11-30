@@ -370,7 +370,7 @@ def test_autonomous_start_recovery_preserves_actual_consumption(autonomous_drive
     original = frozen(path)
     before = autonomy.status(cfg, 'smoke')['state']
     consumed = deepcopy(before['submissions'])
-    assert len(consumed) == 1 and before['phase'] == 'paused'
+    assert len(consumed) == 1 and before['phase'] == 'running'
     authorization = json.loads((path / 'submission-summary.json').read_text())['authorization']
     first = len(fake.calls)
 

@@ -124,13 +124,13 @@ def test_exempt_wakes_do_not_pause_but_object_limit_is_retained(env):
     assert len(result['state']['presubmit_failures']) == 2
 
 
-def test_nonrelay_failures_still_pause_on_two_wakes_and_other_stops_remain(env):
+def test_all_entries_unreachable_on_two_wakes_still_pauses(env):
     plan, run = start(env)
     cfg, root, clock = env
     change(env, run, 'finish', reason='end exempt wake')
     for i in range(2):
         clock[0] += 10
-        snapshots(env, relay=True)
+        snapshots(env, relay=False, direct=False)
         current = a.start(cfg, root.name, plan['plan_id'], f'owner-{i}')
         result = failure(env, plan, current, f'water-{i}')
         assert result['state']['paused'] is (i == 1)
@@ -141,7 +141,7 @@ def test_nonrelay_failures_still_pause_on_two_wakes_and_other_stops_remain(env):
 
 
 @pytest.mark.parametrize('exempt_count', [1, 3])
-def test_ssh_streak_spans_exempt_wakes_without_counting_them_as_success(env, exempt_count):
+def test_local_ssh_failures_with_other_entries_available_do_not_pause(env, exempt_count):
     cfg, root, clock = env
     snapshots(env, relay=True)
     plan = ready(env)
@@ -163,9 +163,9 @@ def test_ssh_streak_spans_exempt_wakes_without_counting_them_as_success(env, exe
     snapshots(env, relay=True)
     last = a.start(cfg, root.name, plan['plan_id'], 'last-ordinary-owner')
     result = failure(env, plan, last, 'water-last')
-    assert result['state']['paused']
+    assert not result['state']['paused']
     replay = a.status(cfg, root.name)['state']
-    assert replay['paused'] and replay['phase'] == 'paused'
+    assert not replay['paused'] and replay['phase'] == 'running'
     assert len(replay['presubmit_failures']) == exempt_count + 2
     assert not replay.get('submissions') and replay['totals']['attempt'] == 0
 

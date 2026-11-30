@@ -1,6 +1,8 @@
 # Replace placeholders locally; never commit the populated configuration.
 # Staged plan-bound rule fields are documented in config.clusters.example.toml.
 # They do not enable autonomy; --policy continues to use manual policies only.
+# PBS stable observation window in seconds (minimum 30).
+# incomplete_observe_interval_sec = 60
 [ssh]
 config_file = "<absolute SSH configuration file>"
 host = "<SSH host alias>"

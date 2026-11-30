@@ -1,4 +1,5 @@
 """T47: synthetic outputs only; no network, scheduler submission or Gaussian."""
+import base64
 from hashlib import sha256
 import json
 import os
@@ -62,6 +63,9 @@ class IncompleteFake:
         if self.failure == command.operation:
             return Result(255, stderr='synthetic connection failure')
         if command.operation == 'output_observation':
+            if 'ag_meta=' in command.text:
+                data = self.files[remote.output_names(self.manifest)[0]]
+                return Result(stdout=f'{len(data)}\n0\n' + base64.b64encode(data[-8192:]).decode())
             if 'test -x' in command.text:  # new per-file strict observer
                 name = next(n for n in remote.output_names(self.manifest)
                             if ('/' + n) in command.text)
@@ -160,7 +164,7 @@ def test_pbs_end_evidence_refusal(cfg, interrupted, failure):
     if failure == 'one':
         current['incomplete_observations'].pop()
     elif failure == 'too_soon':
-        current['incomplete_observations'][-1]['at'] = 1299
+        current['incomplete_observations'][-1]['at'] = 1029
     elif failure == 'changed':
         current['incomplete_observations'][0]['outputs']['water.log']['size'] += 1
     elif failure in ('Q', 'R', 'E'):
@@ -192,8 +196,7 @@ def test_status_resets_evidence_when_output_changes_or_job_reappears(cfg, interr
     observe(cfg, path, fake, monkeypatch, 1600)
     result = observe(cfg, path, fake, monkeypatch, 1660)
     assert result['state'] == 'interrupted'
-    with pytest.raises(ValueError, match='300 seconds'):
-        fetch.fetch(cfg, path, fake, incomplete=True)
+    assert fetch.fetch(cfg, path, fake, incomplete=True)['state'] == 'interrupted'
 
 
 @pytest.mark.parametrize('failure', ['corrupt', 'change', 'appear', 'ssh', 'late_change', 'active'])
@@ -759,7 +762,7 @@ def test_cancelled_pbs_requires_two_stable_observations(cancelled, failure):
     if failure == 'one':
         observations.pop()
     elif failure == 'too_soon':
-        observations[1]['at'] = 1299
+        observations[1]['at'] = 1029
     elif failure == 'changed_size':
         observations[0]['outputs']['water.log']['size'] += 1
     elif failure == 'changed_mtime':
@@ -797,3 +800,43 @@ def test_cancelled_pbs_receipt_returns_to_normal_status_fetch(cancelled, monkeyp
     result = observe(cfg, path, fake, monkeypatch, 1400)
     assert result['state'] == 'finished' and result['incomplete_observations'] == []
     assert fetch.fetch(cfg, path, fake)['state'] == 'fetched'
+
+
+@pytest.mark.parametrize('marker', [b'Error termination via Lnk1e', b'Normal termination of Gaussian 16'])
+def test_short_terminal_window_requires_stable_final_log(cfg, prepared, monkeypatch, marker):
+    path, manifest = prepared
+    cfg['incomplete_observe_interval_sec'] = 120
+    fake = IncompleteFake(manifest)
+    state.write(path, 'submitting')
+    seed_submission(path)
+    observe(cfg, path, fake, monkeypatch, 1000)
+    fake.files['water.log'] += marker + b'\n'
+    assert len(observe(cfg, path, fake, monkeypatch, 1030)['incomplete_observations']) == 1
+    assert observe(cfg, path, fake, monkeypatch, 1060)['state'] == 'interrupted'
+    fetch.fetch(cfg, path, fake, incomplete=True)
+    end = fetch.incomplete_record(path)[1]['end_evidence']
+    assert end['terminal_tail'] and end['observe_interval_sec'] == 120
+
+
+def test_custom_pbs_window_rejects_old_marker_then_accepts_stable_output(cfg, prepared, monkeypatch):
+    path, manifest = prepared
+    cfg['incomplete_observe_interval_sec'] = 90
+    fake = IncompleteFake(manifest)
+    fake.files['water.log'] += b'Normal termination of Gaussian 16\nEntering Link 1\n'
+    state.write(path, 'submitting')
+    seed_submission(path)
+    observe(cfg, path, fake, monkeypatch, 1000)
+    observe(cfg, path, fake, monkeypatch, 1089)
+    with pytest.raises(ValueError, match='90 seconds'):
+        fetch.fetch(cfg, path, fake, incomplete=True)
+    assert not fake.downloaded
+    observe(cfg, path, fake, monkeypatch, 1090)
+    fetch.fetch(cfg, path, fake, incomplete=True)
+    assert not fetch.incomplete_record(path)[1]['end_evidence']['terminal_tail']
+
+
+@pytest.mark.parametrize('interval', [29, -1, True, 60.5, '60'])
+def test_invalid_pbs_window_rejected_by_config(cfg, interval):
+    cfg['incomplete_observe_interval_sec'] = interval
+    with pytest.raises(config.ConfigError, match='incomplete_observe_interval_sec'):
+        config.validate_cluster(cfg)

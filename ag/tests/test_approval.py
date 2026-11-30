@@ -924,7 +924,7 @@ def test_actual_transport_failure_respects_the_dispatch_boundary(late_reply_driv
     with pytest.raises(submit.UnknownSubmission if stage == 'submit' else TransportError):
         submit.submit(cfg, [path.name], fake, autonomous=context)
     current = autonomy.status(cfg, 'smoke')['state']
-    assert current['paused'] == (stage == 'submit')
+    assert not current['paused']
     if stage == 'pbs_inventory':
         assert state.read(path)['state'] == 'prepared'
         assert not (path / '.submit-claim').exists()
