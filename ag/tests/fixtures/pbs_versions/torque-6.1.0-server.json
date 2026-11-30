@@ -1,0 +1,7 @@
+{
+  "source_kind": "sanitized_readonly_capture",
+  "operation": "pbs_evidence_server",
+  "stdout": "Server: fixture-server1.invalid\n    server_state = Active\n    scheduling = True\n    total_jobs = 0\n    state_count = Transit:0 Queued:0 Held:0 Waiting:0 Running:0 Exiting:0 Comp\n\tlete:0 \n    acl_hosts = fixture3\n    managers = fixture4@fixture3\n    operators = fixture4@fixture3\n    default_queue = fixture5\n    log_events = 0000\n    mail_from = fixture6\n    resources_assigned.nodect = 0\n    resources_assigned.mem = 0b\n    node_check_rate = 000\n    tcp_timeout = 000\n    job_stat_rate = 000\n    poll_jobs = True\n    down_on_error = True\n    mom_job_sync = True\n    pbs_version = 6.1.0\n    keep_completed = 000\n    next_job_number = 000\n    net_counter = 0 0 0\n    moab_array_compatible = True\n    nppcu = 0\n    timeout_for_job_delete = 000\n    timeout_for_job_requeue = 000\n    note_append_on_error = True\n\n",
+  "stderr": "",
+  "returncode": 0
+}

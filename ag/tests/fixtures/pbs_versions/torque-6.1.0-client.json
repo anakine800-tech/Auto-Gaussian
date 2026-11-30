@@ -1,0 +1,7 @@
+{
+  "source_kind": "sanitized_readonly_capture",
+  "operation": "pbs_evidence_version",
+  "stdout": "",
+  "stderr": "Version: 6.1.0\nCommit: 1d115c5454b46ac0b4a6eb800665c7012bce6639\n",
+  "returncode": 0
+}

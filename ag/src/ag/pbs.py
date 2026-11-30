@@ -1,4 +1,6 @@
 """PBS node parsing for monitoring displays."""
+from copy import deepcopy
+import math
 import re
 from collections import Counter
 from datetime import datetime, timezone
@@ -468,3 +470,269 @@ def job_fields(job, sampled_at, tz=None, *, time_sources=None):
                 mem_gb=memory_gb(job.get('Resource_List.mem')), start_time=start,
                 qtime=queued, elapsed_seconds=elapsed, elapsed_source=source,
                 walltime_limit_seconds=duration_seconds(job.get('Resource_List.walltime')))
+
+
+def full_job_id(value):
+    """Keep the server suffix so cancellation cannot select a same-number job.
+
+    This is only the autonomous evidence requirement. The existing manual PBS
+    validator continues to accept its historical unqualified job IDs.
+    """
+    value = validate_job_id(value)
+    if '.' not in value:
+        raise ValueError('PBS evidence requires a complete job ID with server suffix')
+    return value
+
+
+_EVIDENCE_VERSION = r'[0-9]+(?:\.[0-9]+){2,3}(?:[-+][A-Za-z0-9][A-Za-z0-9._+-]*)?'
+
+
+KNOWN_SSH_PQ_WARNING = (
+    '** WARNING: connection is not using a post-quantum key exchange algorithm.\n'
+    '** This session may be vulnerable to "store now, decrypt later" attacks.\n'
+    '** The server may need to be upgraded. See https://openssh.com/pq.html\n')
+
+
+def split_known_ssh_warning(stderr):
+    """Recognize only the saved exact SSH warning prefix; retain other text."""
+    if not isinstance(stderr, str):
+        raise ValueError('Expected original stderr text')
+    if stderr.startswith(KNOWN_SSH_PQ_WARNING):
+        return stderr[len(KNOWN_SSH_PQ_WARNING):], [KNOWN_SSH_PQ_WARNING]
+    return stderr, []
+
+
+def parse_evidence_version(stdout, stderr, returncode=0):
+    """Retain the reported client version, commit and original response stream.
+
+    The reviewed Torque qstat version branch writes its two normal lines to
+    stderr and exits zero. Accept only that complete shape as the stderr
+    exception, so warnings and mixed streams cannot disappear into a version.
+    Format labels describe text only, not the actual server dialect, command
+    capabilities or permission to cancel. Unknown responses are not defaulted.
+    """
+    if type(returncode) is not int or returncode != 0 or not all(
+            isinstance(value, str) for value in (stdout, stderr)):
+        raise ValueError('PBS version query failed or lacks original response text')
+    stderr, warnings = split_known_ssh_warning(stderr)
+    def result(version, commit, stream, format_name):
+        value = dict(version=version, commit=commit, source_stream=stream, format=format_name)
+        if warnings:
+            value['known_warnings'] = warnings
+        return value
+    torque = rf'Version: ({_EVIDENCE_VERSION})\nCommit: ([0-9a-f]{{40}})\n'
+    if stderr == '':
+        match = re.fullmatch(torque, stdout)
+        if match:
+            return result(match[1], match[2], 'stdout', 'version_commit')
+        match = re.fullmatch(rf'pbs_version = ({_EVIDENCE_VERSION})\n', stdout)
+        if match:
+            return result(match[1], None, 'stdout', 'pbs_version')
+    elif stdout == '':
+        match = re.fullmatch(torque, stderr)
+        if match:
+            return result(match[1], match[2], 'stderr', 'version_commit')
+    raise ValueError('Unrecognized PBS version response or additional diagnostics')
+
+
+def parse_evidence_server(text):
+    """Read one server and its reported version without swallowing diagnostics.
+
+    A second server, duplicate attribute or indented diagnostic must not become
+    an apparently successful identity probe. Wrapped attribute values remain
+    data; a word such as warning inside a real attribute is not a diagnostic.
+    The returned version is a report, not a supported-dialect or execution tag.
+    """
+    if not isinstance(text, str):
+        raise ValueError('Expected original PBS server response text')
+    lines = text.splitlines()
+    header = re.fullmatch(r'Server: (\S+)', lines[0]) if lines else None
+    if header is None:
+        raise ValueError('Expected one PBS server record')
+    fields, current = {}, None
+    for line in lines[1:]:
+        if line == '':
+            continue
+        attribute = re.fullmatch(r'[ \t]+([A-Za-z][A-Za-z0-9_.-]*) = (.*)', line)
+        if attribute:
+            current, value = attribute.groups()
+            if current in fields:
+                raise ValueError('Duplicate PBS server attribute')
+            fields[current] = value
+            continue
+        expanded = line.expandtabs(8)
+        if (current is None or current == 'pbs_version' or not expanded.startswith(' ' * 8)
+                or re.match(r'(?i)(?:warning|error|fatal|qstat|ssh)\s*:', expanded.lstrip())):
+            raise ValueError('Invalid PBS server continuation or diagnostic')
+        fields[current] += expanded.lstrip()
+    version = fields.get('pbs_version')
+    if not isinstance(version, str) or re.fullmatch(_EVIDENCE_VERSION, version) is None:
+        raise ValueError('Missing or invalid reported PBS server version')
+    return dict(server=header[1], version=version, attributes=fields)
+
+
+def parse_evidence_job(text, *, job_id, name, username):
+    """Bind one qstat record to the original job, server, name and owner.
+
+    Inventory records, arrays and another owner's same-name job cannot stand in
+    for the exact submitted job. Keep raw attributes for dialect-specific
+    checks; absent runtime/history fields are not converted to zero.
+    """
+    from ag.status import parse_jobs
+
+    full_job_id(job_id)
+    if not isinstance(name, str) or not name:
+        raise ValueError('Expected the manifest PBS job name')
+    if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', username):
+        raise ValueError('Expected the observed PBS username')
+    if not isinstance(text, str):
+        raise ValueError('Expected original qstat text')
+    jobs = parse_jobs(text)
+    if len(jobs) != 1 or jobs[0].get('array') or jobs[0]['job_id'] != job_id:
+        raise ValueError('PBS evidence requires one exact non-array job and server')
+    job = jobs[0]
+    owner = job.get('Job_Owner')
+    matched_owner = re.fullmatch(r'([A-Za-z0-9_.-]+)(?:@([^\s@]+))?', owner) if isinstance(owner, str) else None
+    if job.get('Job_Name') != name or matched_owner is None or matched_owner[1] != username:
+        raise ValueError('PBS evidence job name or owner differs')
+    state = job.get('job_state')
+    if not isinstance(state, str) or not re.fullmatch(r'[A-Z]', state):
+        raise ValueError('PBS evidence lacks a valid scheduler state')
+    return dict(job_id=job_id, server=job_id.split('.', 1)[1], name=name,
+                username=username, owner=owner, state=state,
+                attributes={key: value for key, value in job.items() if key != 'job_id'})
+
+
+def evidence_job_absent(stdout, stderr, returncode, *, job_id):
+    """Recognize only Torque's exact unknown-job response for the bound full ID.
+
+    A transport failure or another job's diagnostic must not become a stopped
+    observation. The reviewed qstat get_err_msg branches emit either the server
+    error text or the 15001 fallback, followed by this job ID and one newline;
+    exit(15001) is reported by the shell as 153. Absence alone is not a stop.
+    """
+    full_job_id(job_id)
+    return (type(returncode) is int and returncode == 153 and stdout == ''
+            and isinstance(stderr, str) and stderr in (
+                f'qstat: Unknown Job Id Error {job_id}\n',
+                f'qstat: Error (15001 - Unknown Job Id Error) getting status of job {job_id}\n'))
+
+
+def evidence_time(value, *, field, tz=None, required=True):
+    """Require an unambiguous source time; missing dates cannot prove queue age."""
+    if value is None and not required:
+        return None
+    result, _ = _timestamp(value, tz)
+    if result is None:
+        raise ValueError(f'Missing or invalid PBS evidence time: {field}')
+    return result
+
+
+def evidence_count(value, *, field, required=True):
+    """Do not turn a missing or malformed restart/run count into zero."""
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]*', value):
+        raise ValueError(f'Missing or invalid PBS evidence count: {field}')
+    return int(value)
+
+
+def evidence_duration(value, *, field, required=True):
+    """Keep unknown usage distinct from an explicitly reported zero duration."""
+    if value is None and not required:
+        return None
+    result = duration_seconds(value)
+    if result is None:
+        raise ValueError(f'Missing or invalid PBS evidence duration: {field}')
+    return result
+
+
+def review_never_started(job, *, observed_at, dialect, origin, tz=None):
+    """Review explicit zero launch counts in one known PBS output dialect.
+
+    A job can return to Q after running, and an unset count is omitted from
+    qstat. OpenPBS v23.06.06 increments run_count before sending a non-checkpoint
+    job to MOM; the reviewed Torque 4.2.10, 6.1.0, 6.1.2 and 6.1.3 sources
+    increment start_count before that send. Neither a missing count nor missing
+    start/usage fields establishes zero launches. See src/server/req_runjob.c
+    (svr_strtjob2): 4.2.10 commit ddf5c4f40091b6157164a8846e5b60f42a5ae7f6,
+    lines 1368-1394; 6.1.0 commit 1d115c5454b46ac0b4a6eb800665c7012bce6639,
+    lines 1308-1332; 6.1.2 commit 661e092552de43a785c15d39a3634a541d86898e,
+    lines 1263-1287. Unset counts are omitted by encode_l in all three sources.
+
+    The caller must authenticate the origin, both raw observations and the
+    actual scheduler dialect. This local check does not establish site/version
+    support, exclude privileged count changes or authorize cancellation. Queue
+    age and the absence of program receipts are checked by the caller.
+    """
+    counters = {'openpbs-23.06.06': 'run_count', 'torque-4.2.10': 'start_count',
+                'torque-6.1.0': 'start_count', 'torque-6.1.2': 'start_count',
+                'torque-6.1.3': 'start_count'}
+    if not isinstance(dialect, str) or dialect not in counters:
+        raise ValueError('PBS never-started evidence requires a reviewed scheduler dialect')
+    if type(observed_at) not in (int, float) or not math.isfinite(observed_at) or observed_at < 0:
+        raise ValueError('Invalid PBS never-started observation time')
+    keys = ('job_id', 'server', 'name', 'username', 'owner')
+    if not isinstance(origin, dict) or not isinstance(job, dict):
+        raise ValueError('PBS never-started evidence requires original and current job records')
+    if any(key not in origin or key not in job or origin[key] != job[key] for key in keys):
+        raise ValueError('PBS original and current job identity differ')
+    counter = counters[dialect]
+    for record in (origin, job):
+        attributes = record.get('attributes')
+        if (full_job_id(record['job_id']).split('.', 1)[1] != record['server']
+                or not isinstance(record['name'], str) or not record['name']
+                or not isinstance(record['username'], str)
+                or not re.fullmatch(r'[A-Za-z0-9_.-]+', record['username'])
+                or not isinstance(record['owner'], str)
+                or not re.fullmatch(re.escape(record['username']) + r'(?:@[^\s@]+)?', record['owner'])
+                or not isinstance(attributes, dict)
+                or any(not isinstance(key, str) or not isinstance(value, str) for key, value in attributes.items())
+                or attributes.get('Job_Name') != record['name']
+                or attributes.get('Job_Owner') != record['owner']
+                or attributes.get('job_state') != record.get('state')):
+            raise ValueError('PBS parsed identity differs from its original attributes')
+        if record.get('state') not in ('Q', 'H', 'W'):
+            raise ValueError('PBS never-started evidence requires queued, held or waiting records')
+        if evidence_count(attributes.get(counter), field=counter) != 0:
+            raise ValueError('PBS launch count records a previous execution attempt')
+        # A second visible launch counter must not contradict the required one.
+        for key in ('run_count', 'start_count', 'run_version'):
+            if key in attributes and evidence_count(attributes[key], field=key) != 0:
+                raise ValueError('PBS launch counters conflict with never-started evidence')
+        # Launch/session records conflict with this proof; allocation or
+        # checkpoint fields can instead leave it inconclusive. Their presence
+        # does not individually prove execution. Resource_List.* and estimated
+        # starts remain distinct from these fields.
+        started = ('stime', 'start_time', 'start_time_epoch', 'session_id',
+                   'exec_host', 'exec_host2', 'exec_vnode', 'exec_host_orig',
+                   'exec_vnode_orig', 'exec_host_acct', 'exec_vnode_acct',
+                   'restart_name', 'checkpoint_name', 'checkpoint_time',
+                   'checkpoint_restart_status', 'comp_time', 'obittime')
+        if any(key in attributes for key in started):
+            raise ValueError('PBS launch, session, allocation or checkpoint fields prevent never-started proof')
+        for key, value in attributes.items():
+            if key.startswith(('resources_used.', 'resources_used_acct.', 'resources_used_update.')):
+                resource = key.split('.', 1)[1]
+                if resource in ('cput', 'walltime'):
+                    zero = evidence_duration(value, field=key) == 0
+                elif resource in ('cpupercent', 'ncpus'):
+                    zero = evidence_count(value, field=key) == 0
+                elif resource in ('mem', 'vmem'):
+                    # Do not use memory_gb: rounding a small positive usage to
+                    # zero would erase contrary execution evidence.
+                    zero = bool(re.fullmatch(r'0(?:[kmgtp]?[bw])?', value, flags=re.IGNORECASE))
+                else:
+                    raise ValueError('Unrecognized PBS usage cannot support never-started evidence')
+                if not zero:
+                    raise ValueError('PBS record contains nonzero execution usage')
+        # qtime/ctime are not required by this launch-count check. When present,
+        # reject invalid/future dates instead of silently losing source facts.
+        for key in ('qtime', 'ctime'):
+            if key in attributes:
+                stamp = evidence_time(attributes[key], field=key, tz=tz)
+                if datetime.fromisoformat(stamp).timestamp() > observed_at:
+                    raise ValueError('PBS job time is after its observation')
+    return dict(never_started_observed=True, dialect=dialect, counter_field=counter,
+                origin=deepcopy(origin), current=deepcopy(job), observed_at=observed_at,
+                cancellation_authorized=False, reroute_authorized=False, live_validated=False)

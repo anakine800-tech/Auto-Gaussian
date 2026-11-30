@@ -1,0 +1,7 @@
+{
+  "source_kind": "sanitized_readonly_capture",
+  "operation": "pbs_evidence_version",
+  "stdout": "",
+  "stderr": "** WARNING: connection is not using a post-quantum key exchange algorithm.\n** This session may be vulnerable to \"store now, decrypt later\" attacks.\n** The server may need to be upgraded. See https://openssh.com/pq.html\nVersion: 4.2.10\nCommit: ddf5c4f40091b6157164a8846e5b60f42a5ae7f6\n",
+  "returncode": 0
+}

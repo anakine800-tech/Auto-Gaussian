@@ -113,10 +113,20 @@ def autonomous_selection(cfg, state, context, *, template, walltime,
                    study_id=name, round_id=state['current_round'], run_id=context['run_id'],
                    object_id=context['object_id'], waiting_since=waiting_since,
                    parent_cluster=parent_cluster)
+    if context.get('reroute_source') is not None:
+        request['reroute_from'] = deepcopy(context['reroute_source'].reference)
     selector = select_ladder
     if template in ('crest', 'xtb'):
         selector = select_legacy
         request['tier'] = requested_tier
+        # Historical legacy selections precede queue handoffs. New ordinary
+        # submissions must also account for an old job on a different entry.
+        if ('reroute_from' not in request and any('queue_source' in row and
+                row['round_id'] == request['round_id'] and row['object_id'] == request['object_id']
+                for row in state.get('submissions', {}).values())):
+            if any(p['study_key'] == study_key and p.get('round_id') == request['round_id']
+                   and p.get('object_id') == request['object_id'] and p['state'] != 'finished' for p in placements):
+                raise autonomy.ObjectRefused('Object already has an active queue handoff in this round')
     result = selector(cfg, snapshots, **request, placements=placements,
                       wakeups=wakeups, batch_inputs=evidence['batch_inputs'], now=at)
     original = dict(config_sha256=ladder_config_identity(cfg), request=request,
@@ -611,9 +621,15 @@ def _ladder_usage(cfg, name, snapshots, placements, now):
     return dict(source=source, committed=committed, queued=queued, active=active, observed=observed)
 
 
+def _queue_destination(entry, target_node=None):
+    from ag.config import cluster_identity
+    queue = entry.get('partition') if scheduler_kind(entry) == 'slurm' else entry['scheduler']['queue']
+    return cluster_identity(entry), queue, target_node
+
+
 def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, study_id, round_id, run_id, object_id,
                   placements, wakeups, waiting_since=None, parent_cluster=None,
-                  batch_inputs=None, now=None, evaluate_from=None):
+                  batch_inputs=None, now=None, evaluate_from=None, reroute_from=None):
     """Pure T185/T186 selection kernel; no IO, SSH, preparation or approval.
 
     Inputs are captured by a trusted local adapter, not model-authored flags:
@@ -675,6 +691,10 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
     if not cells:
         raise ValueError('No routing.ladder configured')
     evaluation_source = None
+    if reroute_from is not None:
+        if evaluate_from is not None:
+            raise ValueError('A binding cannot be both an evaluation and a reroute')
+        evaluate_from = reroute_from['placement']
     if evaluate_from is not None:
         if (not isinstance(evaluate_from, dict)
                 or set(evaluate_from) != {'study_key', 'attempt_id', 'record_sha256'}):
@@ -722,7 +742,10 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
                    object_id=object_id, waiting_since=waiting_since, parent_cluster=parent_cluster)
     if evaluate_from is not None:
         # Preserve ordinary selection/batch hashes when evaluation is absent.
-        request['evaluate_from'] = deepcopy(evaluate_from)
+        if reroute_from is None:
+            request['evaluate_from'] = deepcopy(evaluate_from)
+        else:
+            request['reroute_from'] = deepcopy(reroute_from)
     evidence['input_sha256'] = _digest(dict(config_sha256=config_hash, request=request,
         snapshots=snapshots, placements=records, wakeups=wakeups, selected_at=now.isoformat()))
     result = dict(schema='ag-routing-ladder/1', study_key=study_key, study_id=study_id,
@@ -730,7 +753,7 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
                   template=template, job_class=job_class, walltime=walltime,
                   parent_cluster=parent_cluster, evidence=evidence, candidates=[],
                   recommendation=None, notes=[DISCLAIMER])
-    if evaluate_from is not None:
+    if evaluate_from is not None and reroute_from is None:
         result.update(evaluation_only=True, evaluate_from=deepcopy(evaluate_from))
     if any(p['study_key'] == study_key and p.get('round_id') == round_id and p.get('run_id') == run_id
            and p.get('object_id') == object_id and not is_original(p) for p in records):
@@ -784,6 +807,9 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
                     target_node=None, capacity_node=None, eligible=False, reasons=[],
                     cell_index=cell_index, occupied=False, walltime=time_check, notes=[time_note])
         reasons = base['reasons']
+        if (reroute_from is not None and cell != source_cell
+                and (name not in reroute_from['entries'] or cell['condition'] in ('jobs', 'queue'))):
+            reasons.append('reroute_requires_authorized_immediate_capacity')
         if parent_cluster is not None and name != parent_cluster:
             reasons.append('parent_cluster_binding')
         if not _enabled(selected, template) or ('node_targeting' in selected and template != 'gaussian'):
@@ -969,6 +995,18 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
             raise ValueError('Evaluation source node or fraction differs from its cell')
         source_rank = priority(source_rows[0])
         for row in rows:
+            if reroute_from is not None:
+                target = _queue_destination(select_cluster(cfg, row['cluster']), row['target_node'])
+                if target == _queue_destination(source_entry, evaluation_source.get('target_node')):
+                    row['eligible'] = False
+                    row['reasons'].append('same_queue_and_target')
+                # An explicitly ordered named node can be better within its
+                # own cell. Untargeted capacity observations cannot bind a node.
+                ordered = source_cell.get('nodes', [])
+                if (row['cell_id'] == source_cell['id'] and row['target_node'] in ordered
+                        and evaluation_source['target_node'] in ordered and row['condition'] in ('free', 'empty')
+                        and ordered.index(row['target_node']) < ordered.index(evaluation_source['target_node'])):
+                    continue
             if row['cell_id'] == evaluation_source['cell_id'] or priority(row) >= source_rank:
                 row['eligible'] = False
                 row['reasons'].append('not_strictly_higher_than_source')
@@ -999,7 +1037,7 @@ def autonomous_account_job_cap(cfg, name):
 
 def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, study_id,
                   round_id, run_id, object_id, tier, placements, wakeups,
-                  waiting_since=None, parent_cluster=None, batch_inputs=None, now=None):
+                  waiting_since=None, parent_cluster=None, batch_inputs=None, now=None, reroute_from=None):
     """Recheck CREST/xTB's existing recommendation with trusted reservations.
 
     Entry order and tier selection remain suggest's existing behavior. If that
@@ -1041,6 +1079,14 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
     request = dict(template=template, job_class=job_class, walltime=walltime, study_key=study_key,
                    study_id=study_id, round_id=round_id, run_id=run_id, object_id=object_id,
                    waiting_since=waiting_since, parent_cluster=parent_cluster, tier=tier)
+    source = None
+    if reroute_from is not None:
+        request['reroute_from'] = deepcopy(reroute_from)
+        ref = reroute_from['placement']
+        matches = [p for p in records if all(p[k] == ref[k] for k in ('study_key', 'record_sha256', 'attempt_id'))]
+        if len(matches) != 1 or any(matches[0].get(k) != request[k] for k in ('round_id', 'study_key', 'object_id')):
+            raise ValueError('Reroute requires one owned source placement')
+        source = matches[0]
     original = dict(config_sha256=config_hash, request=request, snapshots=snapshots,
                     placements=records, wakeups=wakeups, selected_at=now.isoformat())
     evidence = dict(config_sha256=config_hash, input_sha256=approval.digest(original),
@@ -1049,13 +1095,28 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
     result = dict(schema='ag-routing-legacy/1', **request, evidence=evidence,
                   recommendation=None, candidates=[], notes=[DISCLAIMER])
     if any(p['study_key'] == study_key and p.get('round_id') == round_id
-           and p.get('run_id') == run_id and p.get('object_id') == object_id for p in records):
+           and p.get('run_id') == run_id and p.get('object_id') == object_id and p != source for p in records):
         result['reason'] = 'object_already_placed_in_run'
         return result
     advice = suggest(cfg, template, tier, study_id, walltime=walltime, now=now,
                      captured_snapshots=snapshots)
     result['candidates'] = advice['clusters']
     recommendation = advice['recommendation']
+    if source is not None:
+        order = advice['order'] or []
+        earlier = order[:order.index(source['cluster'])] if source['cluster'] in order else []
+        previous_target = _queue_destination(select_cluster(cfg, source['cluster']))
+        chosen = next((row for row in advice['clusters'] if row['name'] in earlier
+                       and row['name'] in reroute_from['entries'] and row['conclusion'] == READY
+                       and _queue_destination(select_cluster(cfg, row['name'])) != previous_target), None)
+        if chosen is None:
+            result['reason'] = 'no_authorized_higher_immediate_entry'
+            return result
+        recommendation = dict(name=chosen['name'], needs_queue=False)
+        if any(p != source and p['study_key'] == study_key and p.get('round_id') == round_id
+               and p.get('object_id') == object_id and p['state'] != 'finished' for p in records):
+            result['reason'] = 'object_already_active_in_round'
+            return result
     if recommendation is None:
         result['reason'] = 'legacy_route_has_no_recommendation'
         return result
@@ -1073,7 +1134,7 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
     # still receives all snapshots and records for shared-account accounting.
     order = advice['order']
     relevant = [n for n in order[:order.index(name) + 1]
-                if _enabled(select_cluster(cfg, n), template)
+                if (source is None or n in reroute_from['entries']) and _enabled(select_cluster(cfg, n), template)
                 and tier in select_cluster(cfg, n)['resources']['tiers']]
     if any(not _ladder_snapshot(cfg, n, snapshots.get(n), now) for n in relevant):
         result['reason'] = 'snapshot_missing_failed_or_stale'
@@ -1097,7 +1158,7 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
         result['reason'] = 'account_or_queue_core_limit'
         return result
     if any(p['study_key'] == study_key and p.get('round_id') == round_id
-           and p.get('object_id') == object_id for p in usage['active']):
+           and p.get('object_id') == object_id and p != source for p in usage['active']):
         result['reason'] = 'object_already_active_in_round'
         return result
     data = snapshots[name]

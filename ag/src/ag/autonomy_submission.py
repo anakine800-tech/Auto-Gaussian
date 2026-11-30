@@ -708,7 +708,7 @@ def _selection(selection):
     legacy = result['schema'] == 'ag-routing-legacy/1'
     keys = _REQUEST_KEYS | ({'tier'} if legacy else set())
     request = original['request']
-    _fields(request, keys, 'original selection request')
+    _fields(request, keys | ({'reroute_from'} & request.keys()), 'original selection request')
     if legacy:
         _require(original['request']['template'] in ('crest', 'xtb'), 'Legacy selector only supports CREST/xTB')
     _require(_hash(original['config_sha256']), 'Invalid selection config hash')
@@ -741,7 +741,11 @@ def verify_selection(cfg, selection, *, batch_inputs=None):
 
 def consume(record, digest):
     _require(_hash(digest), 'Invalid ownership SHA-256')
-    return {**{key: record[key] for key in _CONSUME_KEYS}, 'ownership_sha256': digest}
+    value = {**{key: record[key] for key in _CONSUME_KEYS}, 'ownership_sha256': digest}
+    ref = record['selection']['input']['request'].get('reroute_from')
+    if ref is not None:
+        value['queue_source'] = study.identifier(ref['placement']['attempt_id'])
+    return value
 
 
 def authorization(record, digest):
@@ -774,7 +778,7 @@ def _manifest_bytes(path):
 
 
 def write_reservation(cfg, path, record, *, batch_inputs=None, verified_state, validate_consume=None,
-                      prepared_remedy=None):
+                      prepared_remedy=None, queue_source=None):
     """Exclusive durable ownership; caller holds machine + current study locks.
 
     Call only after freshly reconciling all reservations, selecting from that
@@ -784,7 +788,15 @@ def write_reservation(cfg, path, record, *, batch_inputs=None, verified_state, v
     """
     _fields(record, _CONTEXT_KEYS, 'reservation context')
     _context(record)
-    source = verify_remedy_evidence(cfg, verified_state, record['object_id'], prepared_remedy)
+    ref = record['selection']['input']['request'].get('reroute_from')
+    if ref is not None:
+        from ag.cancel import QueueSource
+        _require(isinstance(queue_source, QueueSource) and queue_source.reference == ref
+                 and prepared_remedy is None, 'Missing verified queue source')
+        queue_source.verify(cfg, verified_state, record, record['rule_sha256'], path=path)
+        source = None
+    else:
+        source = verify_remedy_evidence(cfg, verified_state, record['object_id'], prepared_remedy)
     _require(source == record['remedy_source'], 'Remedy source differs from verified previous consumption')
     path = study.local_path(Path(cfg['local']['studies_root']), Path(path).absolute())
     _require(path.parent.name == 'attempts' and path.parent.parent.parent == Path(cfg['local']['studies_root']).absolute(),
@@ -1749,11 +1761,64 @@ def _scientific_reservation(path):
     return record, sha256(raw).hexdigest()
 
 
+def verified_departure(path, job, current, *, account_sha256):
+    handoff = (current or {}).get('queue_handoffs', {}).get(path.name)
+    if not handoff or handoff['stage'] != 'departed':
+        return False
+    old, old_hash = _scientific_reservation(path)
+    _require(old['account_sha256'] == account_sha256, 'Departed queue handoff account changed')
+    _check_consumption(old, old_hash, current)
+    old_report = _owned_audit(path, old, old_hash)
+    target = path.parent / study.identifier(handoff['successor'])
+    new, new_hash = _scientific_reservation(target)
+    consumed = _check_consumption(new, new_hash, current)
+    new_report = _owned_audit(target, new, new_hash)
+    ref = new['selection']['input']['request']['reroute_from']
+    _require(consumed.get('queue_source') == path.name and consumed['dispatch_started'] is not None
+             and ref['placement']['record_sha256'] == old_hash and new['round_id'] == old['round_id']
+             and ref['job_id'] == old_report['job_id'] == handoff['old_job'] == job
+             and new_report['job_id'] == handoff['new_job'], 'Departed queue handoff binding changed')
+    return True
+
+
+def confirmed_successor(path, current):
+    record, digest = _scientific_reservation(path)
+    consumed = _check_consumption(record, digest, current)
+    report = _owned_audit(path, record, digest)
+    local = _json(_read_file(path / 'status.json'))
+    if not report['job_id'] or not local.get('job_id'):
+        return False
+    _require(consumed.get('dispatch_started') is not None, 'Queue successor lacks dispatch evidence')
+    submission.verified_job(path, attempt.read_manifest(path), local)
+    return True
+
+
 def _latest_object_consumption(history):
     latest = max(item['at'] for item in history)
     candidates = [item for item in history if item['at'] == latest]
     _object_require(len(candidates) == 1, 'Ambiguous latest object consumption')
     return candidates[0]
+
+
+def _object_history(current, object_id, round_id):
+    return [row for row in current.get('submissions', {}).values()
+            if row['round_id'] == round_id and row['object_id'] == object_id]
+
+
+def _successor_bindings(directory, current, history):
+    return {row['attempt_id']: confirmed_successor(directory / row['attempt_id'], current)
+            for row in history if 'queue_source' in row}
+
+
+def _scientific_owner(history, bindings):
+    # Consumption precedes dispatch. A bound handoff supersedes its parent
+    # even if both events have the same clock tick. Failed successors do not.
+    _require({row['attempt_id'] for row in history if 'queue_source' in row} == set(bindings),
+             'Scientific review must use the latest actual Attempt for this object')
+    eligible = [row for row in history if 'queue_source' not in row or bindings[row['attempt_id']]]
+    superseded = {row['queue_source'] for row in eligible if 'queue_source' in row}
+    candidates = [row for row in eligible if row['attempt_id'] not in superseded]
+    return _latest_object_consumption(candidates)['attempt_id'] if candidates else None
 
 
 def write_scientific_review(cfg, path, *, run_id, token, plan_sha256, object_id,
@@ -1777,6 +1842,9 @@ def write_scientific_review(cfg, path, *, run_id, token, plan_sha256, object_id,
         _completion(path, manifest, report)
         material = _scientific_material(path, manifest, outcome, mode_review, reparse=True)
         submission_hash = sha256(_read_file(path / 'submission.json')).hexdigest()
+        snapshot = autonomy.status(cfg, path.parent.parent.name)['state']
+        history = _object_history(snapshot, object_id, record['round_id'])
+        bindings = _successor_bindings(path.parent, snapshot, history)
     with autonomy.observation_publication_guard(cfg, path.parent.parent.name, run_id, token,
             action='organize', plan_sha256=plan_sha256) as current:
         consumed = _check_consumption(record, digest, current)
@@ -1784,9 +1852,8 @@ def write_scientific_review(cfg, path, *, run_id, token, plan_sha256, object_id,
                  and consumed.get('dispatch_started') is not None
                  and consumed.get('aborted_before_dispatch') is None,
                  'Scientific review needs a dispatched Attempt from the current round')
-        same_object = [item for item in current.get('submissions', {}).values()
-                       if item['round_id'] == record['round_id'] and item['object_id'] == object_id]
-        _require(same_object and _latest_object_consumption(same_object)['attempt_id'] == path.name,
+        latest = _object_history(current, object_id, record['round_id'])
+        _require(_scientific_owner(latest, bindings) == path.name,
                  'Scientific review must use the latest actual Attempt for this object')
         captured.verify()
         current_versions = autonomy.versions()
@@ -1874,12 +1941,14 @@ def _presubmit_classification(current, record, digest):
         record, digest = matches[0]['record'], matches[0]['sha256']
 
 
-def _remedy_previous(current, object_id, exclude_attempt):
+def _remedy_previous(current, object_id, exclude_attempt, *, skip_aborted_handoffs=False):
     _require(isinstance(current, dict), 'Remedy requires verified autonomy state')
     study.identifier(object_id)
     history = [item for key, item in current.get('submissions', {}).items()
                if key != exclude_attempt and item['round_id'] == current.get('current_round')
                and item['object_id'] == object_id]
+    if skip_aborted_handoffs:
+        history = [row for row in history if 'queue_source' not in row or not row['aborted_before_dispatch']]
     return _latest_object_consumption(history) if history else None
 
 
@@ -1903,7 +1972,7 @@ class PreparedRemedy:
 
 def prepare_remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=None):
     """Parse and hash remedy evidence outside every submission/publication lock."""
-    previous = _remedy_previous(verified_state, object_id, exclude_attempt)
+    previous = _remedy_previous(verified_state, object_id, exclude_attempt, skip_aborted_handoffs=True)
     with _capture_reads() as reads:
         evidence = remedy_evidence(cfg, verified_state, object_id, exclude_attempt=exclude_attempt)
     sources = [path.parent for path in reads.files if path.name == 'status.json'
@@ -1916,7 +1985,7 @@ def prepare_remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=N
 
 
 def _prepared_remedy_binding(cfg, current, object_id, prepared, exclude_attempt):
-    previous = _remedy_previous(current, object_id, exclude_attempt)
+    previous = _remedy_previous(current, object_id, exclude_attempt, skip_aborted_handoffs=True)
     _require(type(prepared) is PreparedRemedy, 'Remedy requires an internal prepared evidence receipt')
     _require(prepared.root == str(Path(cfg['local']['studies_root']).absolute())
              and prepared.round_id == current.get('current_round') and prepared.object_id == object_id
@@ -1941,7 +2010,7 @@ def verify_remedy_evidence(cfg, verified_state, object_id, prepared, *, exclude_
     if prepared is None:
         # Compatibility for existing initial-submission callers. A missing
         # receipt must never trigger expensive parsing inside this transaction.
-        _require(_remedy_previous(verified_state, object_id, exclude_attempt) is None,
+        _require(_remedy_previous(verified_state, object_id, exclude_attempt, skip_aborted_handoffs=True) is None,
                  'Existing remedy source requires evidence prepared outside the submission lock')
         return None
     _prepared_remedy_binding(cfg, verified_state, object_id, prepared, exclude_attempt)
@@ -2000,7 +2069,7 @@ def remedy_evidence(cfg, verified_state, object_id, *, exclude_attempt=None):
     this parser. A caller assertion cannot rename failure or turn success into
     a retry; different scientific stages use their planned object identity.
     """
-    previous = _remedy_previous(verified_state, object_id, exclude_attempt)
+    previous = _remedy_previous(verified_state, object_id, exclude_attempt, skip_aborted_handoffs=True)
     if previous is None:
         return None
     matches = [saved for saved in _read_global_records()
@@ -2245,8 +2314,12 @@ def _owned_accounting(cfg, saved, current, identities, *, pbs_path=None):
             pass  # Lost negative evidence retains the reservation.
         else:
             resolved = True
-    placement_state = ('finished' if resolved else
-        _placement_state(path, manifest, report, current=current, absence=absence))
+    if path.name in current.get('queue_handoffs', {}):
+        departed = verified_departure(path, report['job_id'], current, account_sha256=record['account_sha256'])
+        placement_state = 'finished' if departed else ('running' if report['state'] == 'running' else 'queued')
+    else:
+        placement_state = ('finished' if resolved else
+            _placement_state(path, manifest, report, current=current, absence=absence))
     placement = dict(study_id=record['study_id'], study_key=record['study_key'], attempt_id=record['attempt_id'], cluster=name,
         scheduler_job_name=manifest['attempt_id'] if manifest.get('scheduler') == 'slurm' else manifest['pbs_job_name'],
         state=placement_state, cores=manifest['cores'], mem_gb=manifest['mem_gb'], job_id=bound_job,

@@ -321,7 +321,7 @@ def _submission_record(state, data, at):
             or ('failure_accounting' in data and data['failure_accounting'] != 'separate-presubmit/1')):
         raise ValueError('Invalid submission consumption event')
     record = data['record']
-    if not isinstance(record, dict) or set(record) != SUBMISSION_FIELDS:
+    if not isinstance(record, dict) or set(record) not in (SUBMISSION_FIELDS, SUBMISSION_FIELDS | {'queue_source'}):
         raise ValueError('Invalid submission consumption fields')
     for key in ('attempt_id', 'object_id', 'round_id', 'run_id'):
         study.identifier(record[key])
@@ -345,6 +345,15 @@ def _submission_record(state, data, at):
     if any(saved['ownership_sha256'] == record['ownership_sha256'] for saved in submissions.values()):
         raise ValueError('Immutable ownership record already consumed')
     consumed = [saved for saved in submissions.values() if saved['round_id'] == record['round_id']]
+    if 'queue_source' in record:
+        source = submissions.get(record['queue_source'])
+        from ag.autonomy_policy import reroute_limits
+        limits = reroute_limits(plan['body']['spec']['submission_policy'])
+        if (not source or not limits or source['object_id'] != record['object_id']
+                or source['round_id'] != record['round_id'] or source['plan_sha256'] != record['plan_sha256']
+                or source['dispatch_started'] is None or failure is not None):
+            raise ObjectRefused('Ineligible original submission for a queue handoff')
+        check_reroute_count(consumed, record, limits)
     if len(consumed) >= maximum:
         raise _SubmissionLimit('Actual round submission limit reached')
     if len(consumed) * 10 >= maximum * 9:
@@ -360,6 +369,13 @@ def _submission_record(state, data, at):
             for saved in consumed) >= 2:
         raise ObjectRefused('Object already consumed two remedies for this failure class')
     return record, len(consumed) + 1, maximum
+
+
+def check_reroute_count(consumptions, record, limits):
+    replacements = [v for v in consumptions if 'queue_source' in v and v['round_id'] == record['round_id']]
+    if (sum(v['object_id'] == record['object_id'] for v in replacements) >= limits['max_per_object']
+            or sum(v['run_id'] == record['run_id'] for v in replacements) >= limits['max_per_wake']):
+        raise ObjectRefused('Queue reroute limit reached')
 
 
 def _submission_reference(state, data, at, *, dispatch):
@@ -381,6 +397,49 @@ def _submission_reference(state, data, at, *, dispatch):
     if not dispatch:
         text(data['reason'], 'Exact reason submission was not dispatched')
     return saved
+
+
+def _apply_handoff(state, data, at):
+    run = data['run_id']
+    eligible(state, run, data['token_sha256'], data['versions'], at, 'cancel', data['plan_sha256'])
+    successor = state['submissions'][data['successor']]
+    source = state['submissions'][successor['queue_source']]
+    if (source['round_id'] != state['current_round'] or successor['round_id'] != state['current_round']
+            or successor['plan_sha256'] != data['plan_sha256'] or successor['dispatch_started'] is None):
+        raise ValueError('Queue handoff belongs to a different round or undispatched successor')
+    entries = state.setdefault('queue_handoffs', {})
+    previous = entries.get(source['attempt_id'])
+    binding = {k: data[k] for k in ('successor', 'new_job', 'old_job')}
+    if previous is None:
+        if data['stage'] != 'superseded_cancel_pending':
+            raise ValueError('Missing confirmed queue handoff')
+        entries[source['attempt_id']] = dict(binding, stage=data['stage'], attempts=[], bound_at=at)
+        item = state['objects'].get(source['object_id'])
+        item = dict(item) if isinstance(item, dict) else {}
+        item.update(status='tracking', attempt_id=successor['attempt_id'], round_id=successor['round_id'],
+                    run_id=run, reason='Verified replacement scheduler binding')
+        state['objects'][source['object_id']] = item
+        return
+    if any(binding[k] != previous[k] for k in binding) or previous['stage'] == 'departed':
+        raise ValueError('Queue handoff binding or completion changed')
+    if data['stage'] == 'departed':
+        if data['observation'] != 'departed':
+            raise ValueError('Queue departure requires an exact scheduler observation')
+        previous.update(stage='departed', departed_at=at)
+    elif data['stage'] in ('cancel_dispatch', 'superseded_started_before_cancel'):
+        attempts = previous['attempts']
+        if (any(v['run_id'] == run for v in attempts) or
+                sum(v['run_id'] == run for h in entries.values() for v in h['attempts']) >= 2):
+            raise ObjectRefused('This wake already consumed its cancellation allowance')
+        attempts.append(dict(run_id=run, at=at, stage=data['stage'], observed_state=data['observation']))
+    elif data['stage'] == 'cancel_response':
+        last = previous['attempts'][-1]
+        if (last['run_id'] != run or 'response' in last
+                or data['observation'] not in ('acknowledged', 'scheduler_error', 'response_lost')):
+            raise ValueError('Cancellation response differs from the current dispatch')
+        last.update(response=data['observation'], response_at=at)
+    else:
+        raise ValueError('Invalid queue handoff transition')
 
 
 def apply(previous, event):
@@ -579,6 +638,8 @@ def apply(previous, event):
                 state['phase'] = 'paused'
                 state['submission_pause'] = dict(at=at, attempt_id=record['attempt_id'],
                     round_id=record['round_id'], reason='Actual round submission count reached 90%')
+        elif op == 'queue_handoff':
+            _apply_handoff(state, data, at)
         elif op in ('submission_dispatch', 'submission_abort'):
             dispatch = op == 'submission_dispatch'
             saved = _submission_reference(state, data, at, dispatch=dispatch)
@@ -1134,6 +1195,13 @@ class _SubmissionGuard:
             raise
         return deepcopy(self._snapshot)
 
+    def handoff(self, stage, successor, new_job, old_job, *, observation=None):
+        at, versions_now = self._recheck('cancel')
+        data = dict(stage=stage, successor=successor, new_job=new_job, old_job=old_job, observation=observation,
+                    run_id=self._run_id, token_sha256=self._token_hash,
+                    plan_sha256=self._plan_sha256, versions=versions_now)
+        self._snapshot = self._store.commit(self._snapshot, 'queue_handoff', at, data, apply)
+
     def validate_consume(self, record):
         """Reject known limits before publishing any immutable reservation."""
         at, current_versions = self._recheck('submit')
@@ -1664,6 +1732,12 @@ def run(args):
         result = manual_writers(cfg, name)
     elif op == 'release-writer':
         result = release_writer(cfg, name, args.writer_id, args.quote)
+    elif op in ('reroute', 'reroute-sweep'):
+        from ag import cancel
+        from ag.config import load_config
+        context = dict(study_id=name, run_id=args.run, token=args.token, plan_sha256=args.plan_sha256,
+                       policy_name=args.policy)
+        result = cancel.reroute_queue(load_config(), name, context, source_id=getattr(args, 'attempt', None))
     elif op == 'reconcile-unknown':
         from ag.config import load_config
         result = reconcile_unknown(load_config(), name, args.attempt, args.run, args.token, args.plan_sha256)
@@ -1712,13 +1786,13 @@ def _run_reservation_audit(args):
 
 
 def register(subparsers):
-    p = subparsers.add_parser('autonomy', help='Plan, lease, journal and read-only UNKNOWN reconciliation (no submission)')
+    p = subparsers.add_parser('autonomy', help='Plan, lease, journal, read-only UNKNOWN reconciliation and opt-in queue rerouting')
     children = p.add_subparsers(dest='action', required=True)
     audit = children.add_parser('audit-reservations', help='Read-only full local reservation health check; never authorizes actions')
     audit.set_defaults(func=_run_reservation_audit)
     audit.add_argument('--cluster', help='Check the strict local reservation inputs for this configured PBS entry')
     audit.add_argument('--json', action='store_true', help='JSON output (also the default)')
-    for op in ('init', 'plan', 'confirm', 'begin', 'start', 'pause', 'resume', 'finish', 'end', 'update', 'count', 'recover', 'status', 'check', 'manual-writers', 'release-writer', 'resolve-attempt', 'scientific-review', 'publish-study', 'link-recheck', 'reconcile-unknown'):
+    for op in ('init', 'plan', 'confirm', 'begin', 'start', 'pause', 'resume', 'finish', 'end', 'update', 'count', 'recover', 'status', 'check', 'manual-writers', 'release-writer', 'resolve-attempt', 'scientific-review', 'publish-study', 'link-recheck', 'reconcile-unknown', 'reroute', 'reroute-sweep'):
         child = children.add_parser(op)
         child.set_defaults(func=run)
         child.add_argument('--study', required=True)
@@ -1752,9 +1826,11 @@ def register(subparsers):
             child.add_argument('--outcome', choices=('ts_zero_imaginary', 'ts_wrong_mode'), required=True)
             child.add_argument('--reason', required=True, help='Scientific reasoning, pending human confirmation')
             child.add_argument('--mode-review', help='Existing source-bound mode review report; required for wrong direction')
-        if op == 'reconcile-unknown':
+        if op in ('reroute', 'reroute-sweep'):
+            child.add_argument('--policy', required=True, help='Plan-bound reroute rule')
+        if op in ('reroute', 'reconcile-unknown'):
             child.add_argument('--attempt', required=True)
-        if op in ('publish-study', 'link-recheck', 'reconcile-unknown'):
+        if op in ('publish-study', 'link-recheck', 'reconcile-unknown', 'reroute', 'reroute-sweep'):
             child.add_argument('--run', required=True)
             child.add_argument('--token', required=True)
             child.add_argument('--plan-sha256', required=True)

@@ -10,7 +10,7 @@ RDKit 与 CI 固定为同一精确版本；平台包边界见上述安装步骤�
 整体架构、常用命令和 Skill 部署见[根目录 README](../README.md)；
 规则见 [AGENTS.md](../AGENTS.md)，设计见[改造方案](../docs/REDESIGN-PLAN.md)。
 
-本文普通计算命令描述手动模式；`autonomy` 保存本地计划、状态及实际提交消费，T186 已接入自主 prepare/submit/route 与最终本地发布保护。自主运行按本轮计划和有效规则核验，自主取消与自主改投尚未启用，现有 cancel 仍须 Mac 人工点击。T185/T186/T188 的既往真实验证与监督确认见 [v4.8.0 发布说明](../CHANGELOG.md#v480)。[自主运行规则](../AGENTS.md#自主运行) · [开发手册](../docs/DEVELOPING.md#自主运行的实现边界)
+本文普通计算命令描述手动模式；`autonomy` 保存本地计划、状态及实际提交消费，T186 已接入自主 prepare/submit/route 与最终本地发布保护。自主运行按本轮计划和有效规则核验，长期排队改投由计划和规则显式启用，手动 cancel 仍须 Mac 人工点击。T185/T186/T188 的既往真实验证与监督确认见 [v4.8.0 发布说明](../CHANGELOG.md#v480)。[自主运行规则](../AGENTS.md#自主运行) · [开发手册](../docs/DEVELOPING.md#自主运行的实现边界)
 
 ## 提交阶梯与整节点（T185）
 
@@ -55,8 +55,7 @@ request 包含 study_key、study_id、template、job_class、walltime、round_id
 原格子由 T186 的不可变 recommendation 填入 placement，cell、节点、资源和配置身份须一致；不能调用 `exclude_ownership` 删除原记录。
 仅这条确切来源豁免“同对象已放置”的快捷拒绝，原占用继续参与全部核数、名额和节点容量检查，其他同对象记录仍按原规则阻断。
 候选必须与来源不同 cell 且严格更优，复用 main/small 现有排序；省略参数时原行为和输入哈希不变。
-结果带 `evaluation_only=True` 及 `evaluate_from`，仅供评估；首个组合不启用取消、停止核验、后继或改投入口，不等待 T187。后续接入评估时，薄适配须独立透传该参数，普通 reservation 消费必须拒绝评估结果；T187 复用此结果，不复制选格算法。
-T187 仍须核验立即可运行、从未运行且排队至少六小时、无 chk 依赖、归属与租约、取消次数及消费等改投资格；本接口不授权取消或再提交，也不新增 CLI 参数、警告界面或真实操作。
+结果带 `evaluation_only=True` 及 `evaluate_from`，仅供评估。T239 使用单独的经核验来源，在标准提交过程中复算排序、单节点容量与新旧叠加后的账号占用。
 
 两份半节点任务通过首次选格的完整输入重放同一算法，确认批次起点满足全部选格条件，再逐次核对当前剩余容量；
 只保留一张原始快照不足以证明首次选格合格。已读回的作业不重复计入，
@@ -533,9 +532,9 @@ study 内符号链接、歧义、非法显式路径、空分析目录、收集�
 ## 本地自主运行记录：autonomy
 
 `ag autonomy` 在已有 study 的 `autonomy/` 内保存计划、运行租约和日志，
-只加载本地配置，不连接集群或运行量化程序；`scientific-review` 另在原 Attempt
+计划和租约操作只加载本地配置。改投和 UNKNOWN 核清按各自用途加载完整配置。`scientific-review` 另在原 Attempt
 保存待人确认的来源记录，不改 facts、签字或 `study.md`。T186 已接入开发中的
-自主 prepare/submit 和已结束失败的有界补救；自主取消、改投关闭，取消来源须先由负责人显式解除。计划确认和资格检查本身不能启用
+自主 prepare/submit 和已结束失败的有界补救。手动取消来源须先由负责人显式解除。计划确认和资格检查本身不能启用
 自主计算。所有子命令默认输出 JSON，接受 `--json`。
 
 组合 T185 后，可在创建计划前读取当前本地路由配置身份：
@@ -666,9 +665,17 @@ ag autonomy count --study '<STUDY>' --run '<RUN_ID>' --token '<TOKEN>' --kind re
 提交复查在已有实时清单中看到本账号同名或疑似截断的作业时，会同时计入该作业和旧预留。
 `autonomy audit-reservations` 可同时查看生命周期的 `state` 和额度用的 `accounting_state`。
 核时账本和实际消费继续保留，后继来源仍需新鲜正式 status。
-自主取消、取消停止证明、改投入口关闭，`--reroute-source` 不再提供。
-需要取消或改投时，唯一 owner 用上述 `update` 保存“需要你看”和原因，保留其他分支，
-summary 第一行提醒负责人在 Mac 上亲手确认取消；自主会话不执行取消命令。
+### 长期排队改投
+
+在已确认计划的 `submission_policy.reroute` 和本轮配置的 `approval.autonomous_policies.<规则名>.reroute` 中均列出 `entries`。源、目标入口均需在名单内。缺少此表的旧计划和规则默认关闭。可选的 `min_queue_minutes` 默认为 360，`max_per_object` 默认为 1，`max_per_wake` 默认为 2，次数上限均为 2。规则只能缩小已确认的范围。达到阈值的原作业仍需有一致的调度器身份、从未启动及无 chk 依赖的证据。
+
+```sh
+ag autonomy reroute --study <STUDY> --attempt <OLD> --policy <RULE> --run <RUN> --token <TOKEN> --plan-sha256 <SHA>
+ag autonomy reroute-sweep --study <STUDY> --policy <RULE> --run <RUN> --token <TOKEN> --plan-sha256 <SHA>
+```
+
+持锁会话每次正常唤醒先用 sweep 巡检本轮已消费的后继。派发前失败保留旧作业，派发响应丢失时用 T237 核清。新绑定核验成功后，审阅转向新 Attempt，旧作业在自主状态的 `queue_handoffs` 中显示为 `superseded_cancel_pending`。每次补发前核对旧实例，每个旧作业同次唤醒最多发一次。发现旧实例在交接中已启动，记录 `superseded_started_before_cancel`。核实旧作业离队后释放并发占用，Slurm 核时预留保留至 sacct 终态。手动取消继续通过 Mac 弹窗和一次性声明。
+
 旧 `count/check` 的取消/改投意图只供历史记录，不能赋予执行权限。
 对象拒绝只记录对应分支“需要你看”；派发前失败每对象每轮最多 2 次，独立于科学补救额度，
 实际 Attempt 消费不清零。第一次派发前 SSH 失败停止依赖动作，连续两次唤醒失败才全局暂停。
