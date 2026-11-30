@@ -321,14 +321,14 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
         username, jobs, _ = inventory(transport)
         if collect and identity[2] != username:
             raise ValueError('UNKNOWN live account differs from the configured identity')
-        matches = [j for j in jobs if j.get('Job_Name') == m['pbs_job_name']
-                   and j.get('Job_Owner', '').split('@')[0] == username]
+        owned_jobs = [row for row in jobs if row.get('Job_Owner', '').split('@')[0] == username]
+        matches = [row for row in owned_jobs if row.get('Job_Name') == m['pbs_job_name']]
         if len(matches) == 1:
             job = matches[0]['job_id']
             if collect and matches[0].get('queue') not in (None, cfg['scheduler']['queue']):
                 raise ValueError('UNKNOWN live job entry differs')
             _check_unknown_candidate(cfg, m, current, transport, job,
-                [(row['job_id'], row.get('Job_Name')) for row in jobs if row['Job_Owner'].split('@')[0] == username])
+                [(row['job_id'], row.get('Job_Name')) for row in owned_jobs])
             with publish() as autonomy_state:
                 if 'cluster' in m:
                     binding = {} if publication is None else {'autonomy_state': autonomy_state}
@@ -371,7 +371,7 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
             evidence = _unknown_absence(cfg, m, matches, username, identity, start) if collect else None
             idle = None
             if reconcile_unknown:
-                names = [row.get('Job_Name') for row in jobs if row['Job_Owner'].split('@')[0] == username]
+                names = [row.get('Job_Name') for row in owned_jobs]
                 idle = _unknown_directory(cfg, m, current, evidence, transport, names)
             with publish():
                 journal.append(path.parent.parent, 'status', path.name, 'unknown', 'No unique scheduler evidence; human review required')

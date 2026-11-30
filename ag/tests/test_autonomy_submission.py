@@ -1588,8 +1588,10 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
             snapshot['cluster']['job_table_complete'] = True
             snapshot['cluster']['nodes'] = node_targeting.strict_nodes(nodes(slots=16), [])
         cache = Path(local['local']['studies_root']) / '.ag-monitor'
-        cache.mkdir(exist_ok=True)
-        (cache / 'latest.json').write_text(json.dumps(snapshot))
+        for name in local.get('clusters', {'default': local}):
+            folder = cache / name if 'clusters' in local else cache
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'latest.json').write_text(json.dumps(dict(snapshot, cluster=dict(snapshot['cluster'], name=name))))
         manifest = attempt.prepare(local, study_name=study_id, template='gaussian', input_path=source,
             tier='simple', walltime='00:30:00', label='optfreq', method_basis='Synthetic fixture', **node_opts)
         path = attempt.find(local, manifest['attempt_id'])
@@ -2980,7 +2982,7 @@ def test_legacy_manual_reservation_blocks_at_live_recheck(t186_driver, monkeypat
     assert tree(path) == before
 
 
-@pytest.mark.parametrize('outcome', ['absent', 'growing', 'bound', 'one_sample', 'input_changed', 'live_conflict', 'late_output'])
+@pytest.mark.parametrize('outcome', ['absent', 'growing', 'bound', 'one_sample', 'input_changed', 'live_conflict', 'late_output', 'missing_owner'])
 def test_isolated_unknown_and_later_reconciliation(t186_driver_factory, monkeypatch, outcome):
     from datetime import datetime, timezone
     from ag import attempt, autonomy, config, monitor, status
@@ -3044,6 +3046,8 @@ def test_isolated_unknown_and_later_reconciliation(t186_driver_factory, monkeypa
         reader.files[manifest['inputs'][0]['name']] += b'changed'
     if outcome == 'bound':
         reader.qstat = Result(stdout=job_text(manifest, state_='Q'))
+    if outcome == 'missing_owner':
+        reader.qstat = Result(stdout='Job Id: 123.fixture\n    job_state = Q\n')
     result = autonomy.reconcile_unknown(cfg, 'smoke', old.name, run['run_id'], run['token'],
                                         context['plan_sha256'], transport=reader)
     assert not {'submit', 'create_attempt', 'upload', 'cancel'}.intersection(reader.operations())
@@ -3081,10 +3085,83 @@ def test_isolated_unknown_and_later_reconciliation(t186_driver_factory, monkeypa
         assert (old / 'submission.json').is_file()
     else:
         assert result['status'] == 'unknown_pending_reconcile'
+        if outcome == 'missing_owner':
+            assert 'lacks owner/state' in result['reason']
         assert placements[old.name]['state'] == 'unknown'
         with pytest.raises(ValueError):
             prepare(context, 'still-frozen')
     assert all(p.read_bytes() == before for p, before in frozen)
+
+
+def test_unknown_reconciles_again_after_status_ttl_and_submits_successor(cfg, t186_driver_factory, monkeypatch):
+    from datetime import datetime, timezone
+    from hashlib import sha256
+    from ag import attempt, autonomy, config, monitor, status
+
+    # Both entry points share exactly one job's worth of account capacity.
+    entry = {k: deepcopy(cfg[k]) for k in ('ssh', 'remote', 'programs', 'resources')}
+    entry['resources'].update(max_cores=8, max_committed_cores=8, tiers={'simple': cfg['resources']['tiers']['simple']})
+    cfg['clusters'] = {name: dict(entry, scheduler={'queue': queue})
+                       for name, queue in [('default', 'batch'), ('peer', 'other')]}
+    cfg, old, manifest, context, clock, _ = t186_driver_factory('repeat-unknown')
+    monkeypatch.setattr(status.time, 'time', lambda: clock[0])
+    lost = Fake(cfg)
+    lost.qsub = Result(255, stderr='Broken pipe')
+    with pytest.raises(submit.UnknownSubmission):
+        submit.submit(cfg, [old.name], lost, autonomous=context)
+    original_claim = (old / '.submit-claim').read_bytes()
+    reader = Fake(cfg)
+    reader.files = deepcopy(lost.files)
+
+    def next_wake(owner, delay):
+        done = autonomy.change(cfg, 'smoke', 'finish', context['run_id'], context['token'], reason='Wake complete')
+        clock[0] += delay
+        for name in cfg['clusters']:
+            selected = config.select_cluster(cfg, name)
+            cache = monitor.cache_dir(selected)
+            sample = json.loads((cache / 'latest.json').read_text())
+            sample['cluster'].update(jobs=[], jobs_omitted=0)
+            for at in (clock[0] - 60, clock[0]):
+                stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                monitor.publish(cache, dict(sample, account_sha256=autonomy_submission.account_identity(selected),
+                                            sampled_at=stamp, last_ok_at=stamp))
+        run = autonomy.start(cfg, 'smoke', done['state']['current_plan'], owner)
+        context.update(run_id=run['run_id'], token=run['token'])
+        return run['run_id']
+
+    def reconcile():
+        result = autonomy.reconcile_unknown(cfg, 'smoke', old.name, context['run_id'], context['token'],
+                                           context['plan_sha256'], transport=reader)
+        assert result['status'] == 'reconciled_absent', result
+        placed, = autonomy_submission.read_reservations(cfg)['placements']
+        assert (placed['attempt_id'], placed['state'], placed['cores']) == (old.name, 'finished', 8)
+        assert {obs['cluster'] for obs in placed['unknown_release']['observations']} == {'default', 'peer'}
+
+    wake2 = next_wake('second', 120)
+    reconcile()
+    first = autonomy.status(cfg, 'smoke')['state']['auto_resolutions'][old.name]
+    assert first['status_sha256'] == sha256((old / 'status.json').read_bytes()).hexdigest()
+    assert first['evidence_sha256'] == approval.digest(state.read(old)['unknown_reconciliation'])
+    assert next_wake('third', 661) != wake2
+    assert clock[0] - first['observations']['status']['observed_at'] > 600
+    current = autonomy.status(cfg, 'smoke')['state']
+    with pytest.raises(autonomy.ObjectRefused, match='UNKNOWN observation is stale'):
+        autonomy_submission.prepare_remedy_evidence(cfg, current, context['object_id'])
+    reconcile()
+    assert first['status_sha256'] != sha256((old / 'status.json').read_bytes()).hexdigest()
+    assert first['evidence_sha256'] != approval.digest(state.read(old)['unknown_reconciliation'])
+    assert not {'submit', 'create_attempt', 'upload', 'cancel'}.intersection(reader.operations())
+
+    child = attempt.prepare(cfg, study_name='smoke', template='gaussian',
+        input_path=Path(cfg['local']['studies_root']).parent / 'water.gjf', tier='simple', walltime='00:30:00',
+        label='successor', method_basis='Synthetic fixture', autonomous=context)
+    assert child['attempt_id'] != old.name and child['remote_dir'] != manifest['remote_dir']
+    send = Fake(cfg)
+    send.qsub = Result(stdout='234.fixture\n')
+    result, = submit.submit(cfg, [child['attempt_id']], send, autonomous=context)
+    assert (result['state'], result['job_id']) == ('submitted', 'default:234.fixture')
+    assert lost.operations().count('submit') == send.operations().count('submit') == 1
+    assert (old / '.submit-claim').read_bytes() == original_claim and not (old / 'submission.json').exists()
 
 
 def test_bound_pbs_placement_connection_loss_keeps_round_available(t186_driver_factory):
