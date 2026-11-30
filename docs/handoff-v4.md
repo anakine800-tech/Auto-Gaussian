@@ -116,7 +116,7 @@
 - T90 已提供按约束组枚举；真实用例中的二面角网格、位点范围与组合上限仍需审阅设定，超限应缩小范围，不随机抽样或以候选数证明采样完备。
 
 - 证据清单对缺失/越界引用列出 `unresolved_references`，退出码 4 且不写入；签字人核对后用 `--accept-unresolved` 生成，不需改写历史卡片副本。study 内存在的 analyses 外引用和无 analyses 同名文件的裸名只记信息条目、汇总数量；普通 JSON 支持源目录/study 根目录回退与歧义拒绝。study 内符号链接、专用证据指针缺失/越界、收集期间改动仍硬拒绝，详见 [review manifest](../ag/README.md#签字证据清单review-manifest)。
-- T101/T106：同一实际集群多个入口合并核数统计，总上限取各入口最小值。`max_cores` 为单作业上限，`max_committed_cores` 为运行加排队总上限，已取消四倍限制；可选 `max_queued_cores` 另限排队、挂起和未观测预留。ag 不控制调度器何时启动作业，运行核数可能达到总上限。升级时核对资源配置；default 明写 `max_cores = 44`，迁移须携带各 Slurm 入口台账。[#310](https://github.com/anakine800-tech/Auto-Gaussian/pull/310)、[#313](https://github.com/anakine800-tech/Auto-Gaussian/pull/313)
+- T101/T106：同一实际集群多个入口合并核数统计，总上限取各入口最小值。`max_cores` 为单作业上限，`max_committed_cores` 为运行加排队总上限，已取消四倍限制；可选 `max_queued_cores` 另限排队、挂起和未观测预留。ag 不控制调度器何时启动作业，运行核数可能达到总上限。升级时核对各入口的资源配置，原 44 核 `default` 入口显式保留 `max_cores = 44`，迁移须携带各 Slurm 入口台账。[#310](https://github.com/anakine800-tech/Auto-Gaussian/pull/310)、[#313](https://github.com/anakine800-tech/Auto-Gaussian/pull/313)
 
 2026-10-14 卡片审阅的后续清单（按 T48 审阅确认更新）；T36–T47 完成不表示以下事项全部完成：
 

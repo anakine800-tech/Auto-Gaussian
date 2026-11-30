@@ -193,8 +193,8 @@ PBS 与 Slurm 都可配置入口级 `resources.max_walltime`，如 `"36:00:00"`�
 `ag clusters --json` 的 `resources.max_walltime` 与监控的 `own.max_walltime` 仅配置时出现，
 未配置时省略；失败快照也更新当前限制，移除配置后不保留旧限额。共享排队上限机制保持不变。
 
-PBS 和 Slurm 的 `resources.max_cores` 均由配置的正整数决定；default 必须在本机配置里明确写 `max_cores = 44`，代码不再提供 PBS 44 核硬上限。Gaussian 仅在单节点运行，单作业上限不得超过队列中最小可用节点的核数，内存档位也按该节点并为系统留余量。
-`max_committed_cores` 不小于 `max_cores`，总上限由负责人按集群设定，没有四倍上限。可选 `max_queued_cores` 在确认前和确认后限制排队（含挂起、本人非 ag 作业及适用的未观测预留）加本次申请；同集群取所有已配置排队上限的最小值，未配置的入口也不能绕过。
+PBS 和 Slurm 各入口都须显式配置正整数 `resources.max_cores` 作为单作业上限。沿用 T106 的 44 核 `default` 部署时，在该入口保留 `max_cores = 44`。Gaussian 仅在单节点运行，单作业上限不得超过队列中最小可用节点的核数，内存档位也按该节点并为系统留余量。
+`max_committed_cores` 是运行加排队的总上限，省略时取本入口的 `max_cores`，显式配置时可取任何不小于它的整数。同集群多入口取各入口有效总上限的最小值。可选 `max_queued_cores` 在确认前和确认后限制排队（含挂起、本人非 ag 作业及适用的未观测预留）加本次申请；同集群取所有已配置排队上限的最小值，未配置的入口也不能绕过。
 可选 `scheduler_max_running_cores` 仅记录同时运行上限：**由调度器执行，ag 未核实**，不是 ag 的运行限流。确认框显示单作业上限、排队/排队上限和运行加排队/总上限；未设排队上限时保持原提交行为。
 
 仅有 Gaussian 安装的入口须显式设置 `allowed_templates = ["gaussian"]`；也可只列 `gaussian-cp` 或同时列这两个 Gaussian 家族模板。此时可省略整个 `programs.xtb` 表，`doctor` 仅检查 Gaussian，静态入口列表将 xTB/CREST 标为未配置。`programs.gaussian.g16root` 仍必须填写直接包含 `g16` 的真实绝对目录；不填空串、占位路径或假软件。省略 `allowed_templates`、空白名单或包含其他模板时仍须提供原有完整程序配置；独立 CREST 路径仍要求 xTB 配置。已有完整配置的程序检查和脚本字节保持不变，`prepare` 在创建 Attempt 前拒绝白名单外模板。静态配置通过不替代远程 `doctor` 或实际运行验收。
@@ -631,7 +631,7 @@ Slurm 的 `cluster.budget` 为 null，clusters 查询省略 budget；本地台�
 - T66 已验证 Slurm 缺少声明输出的不完整取回分支；T102 允许取消证据、绑定和独立结束证据齐全的 `cancelled` Attempt 使用 `ag fetch --incomplete`。取消本身不证明作业已停止，取回成功也不等于计算成功。
 - 组里集群的 PBS 有时在作业结束后仍短暂显示 R，曾观察到约 6 分钟后自行消失；ag 会把残留计入已占用核数，只会多算，不保证所有残留都会自行消失。
 - T89 已支持固定编号下的共振等价识别，但枚举失败或超限保留 `unknown`；拓扑和立体化学仍须人工审阅，不能从共振等价推断电子密度。
-- 升级前查看 [v4.5.0 升级须知](CHANGELOG.md#v450)：确认提交批准方式、监控 30–600 秒采样参数与重启、catalog 锁迁移、路由与 PBS IANA 时区配置、本机扫描 hook；Gaussian prepare 可自动补缺失 `%mem`。从更早版本升级仍须查看 [v4.4.0 升级须知](CHANGELOG.md#v440)：迁移须携带各 Slurm 入口台账，default 明写 `max_cores = 44`，独立 CREST 路径在 prepare 时通过 SSH 核验。较早版本升级仍须遵循 [v4.3.0 升级须知](CHANGELOG.md#v430)：facts 重新解析先预览并保留旧证据，thermo/profile 继续检查口径与频率证据。
+- 升级前查看 [v4.5.0 升级须知](CHANGELOG.md#v450)：确认提交批准方式、监控 30–600 秒采样参数与重启、catalog 锁迁移、路由与 PBS IANA 时区配置、本机扫描 hook；Gaussian prepare 可自动补缺失 `%mem`。从更早版本升级仍须查看 [v4.4.0 升级须知](CHANGELOG.md#v440)：迁移须携带各 Slurm 入口台账，原 44 核 `default` 入口须显式保留该上限，独立 CREST 路径在 prepare 时通过 SSH 核验。较早版本升级仍须遵循 [v4.3.0 升级须知](CHANGELOG.md#v430)：facts 重新解析先预览并保留旧证据，thermo/profile 继续检查口径与频率证据。
 
 - PBS 队列解析支持数组父/子作业，节点显示支持数组子作业槽位；其他用户的数组不会阻断本人核数统计和监控。本人有数组记录时，因无法可靠统计核数，`ag submit` 和 `ag doctor` 会明确拒绝，`ag monitor` 也会报错。已完成但仍保留在 `qstat` 中的本人数组记录（C 状态）也会导致拒绝，须等记录消失后再提交。ag 不提交或取消数组作业，命令参数仍只接受普通作业号；未知格式仍报错。逗号组合槽位范围已支持（#243）；数组行为见 T77（[#291](https://github.com/anakine800-tech/Auto-Gaussian/pull/291)）。
 - 分子很大时，少数极性氢的局部变化会被整体 RMSD 平均稀释，灵敏度下降；仍需结合相关二面角、氢键模式和结构审阅，不能仅凭去重报告证明等价。

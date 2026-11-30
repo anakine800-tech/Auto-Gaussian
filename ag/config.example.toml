@@ -12,12 +12,16 @@ ag_root = "<absolute SDL root>/ag"
 [scheduler]
 queue = "<queue>"
 [resources]
-# Per-job and tier cap: positive integer, sized for one eligible node.
-# Running + queued cap: integer >= max_cores; defaults to max_cores.
-# Optional queue cap includes held jobs and unobserved reservations.
-# Optional scheduler running cap is advisory; admins must enforce it.
-# ag does not set or verify a scheduler runtime cap.
+# Size the per-job and tier cap for one eligible node.
 max_cores = 44
+# The running plus queued cap defaults to max_cores. An explicit total can
+# be any integer >= max_cores.
+# max_committed_cores = 264
+# Optional queue cap. Plan it within the total above. Held jobs, applicable
+# unobserved reservations and the new request all count towards this cap.
+# max_queued_cores = 198
+# Optional routing hint. The scheduler administrator enforces the running cap.
+# scheduler_max_running_cores = 66
 # PBS-only, owner-authorized per-entry memory ceiling: integer 120..200 GB.
 # Omitted: 120 GB. Each tier stays at or below the configured ceiling.
 # This does not verify node capacity or scheduler/account permission.
@@ -25,9 +29,6 @@ max_cores = 44
 # Optional hard per-job walltime; positive HH:MM:SS, 2..4 hour digits.
 # Omitted: no extra ag limit; the scheduler may still impose one.
 # max_walltime = "36:00:00"
-# max_committed_cores = 264
-# max_queued_cores = 198
-# scheduler_max_running_cores = 66
 [resources.tiers.mini]
 cores = 4
 mem_gb = 10
