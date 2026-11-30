@@ -637,8 +637,6 @@ def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomou
 def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomous=None):
     root_cfg = cfg
     cfg = preflight(cfg, ids)
-    if 'node_targeting' in cfg and policy_name is not None:
-        raise ValueError('Targeted submission requires explicit node-bound approval or dialog, not a standing policy')
     transport = bound_transport(transport, cfg)
     is_slurm = scheduler_kind(cfg) == 'slurm'
     scheduler_command = 'sbatch' if is_slurm else 'qsub'

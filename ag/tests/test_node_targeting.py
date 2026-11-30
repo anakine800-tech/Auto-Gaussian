@@ -265,15 +265,48 @@ def test_explicit_approval_not_consumed_on_insufficient_total_memory(targeted):
     assert not (path/'.submit-claim').exists()
 
 
-def test_standing_policy_missing_target_and_batch_refused(targeted):
+def test_missing_target_and_targeted_batch_refused(targeted):
     cfg,path,m = prepared(targeted)
-    with pytest.raises(ValueError,match='standing policy'):
-        submit.submit(cfg,[m['attempt_id']],TargetFake(cfg),policy_name='automatic')
     with pytest.raises(ValueError,match='Explicit target'):
         nt.validate_binding(config.select_cluster(cfg), {k:v for k,v in m.items() if k!='node_target'})
     other = attempt.prepare(cfg,**(targeted[1]|dict(label='second')))
     with pytest.raises(ValueError,match='exactly one'):
         submit.preflight(cfg,[m['attempt_id'],other['attempt_id']])
+
+
+@pytest.mark.parametrize('fields,relaxed,denial', [
+    ({}, False, 'allowed_nodes'),
+    ({'allow_relaxed': True}, True, 'allowed_nodes'),
+    ({'allowed_nodes': {'peer': ['compute-a']}}, False, 'allowed_nodes'),
+    ({'allowed_nodes': {'default': ['compute-b']}}, False, 'allowed_nodes'),
+    ({'allowed_nodes': {'default': ['compute-a']}}, True, 'allow_relaxed'),
+    ({'allowed_nodes': {'default': ['compute-a']}}, False, None),
+    ({'allowed_nodes': {'default': ['compute-a']}, 'allow_relaxed': True}, True, None),
+])
+def test_named_manual_policy(targeted, monkeypatch, capsys, fields, relaxed, denial):
+    from ag import cli
+    from test_approval import policy as manual_policy
+    cfg, args = targeted
+    rule = manual_policy(cfg, studies=[args['study_name']], clusters=['peer', 'default'],
+                         max_cores_per_job=24, max_walltime=args['walltime'], **fields)
+    manifest = attempt.prepare(cfg, **args, relaxed_input=relaxed)
+    path = attempt.find(cfg, manifest['attempt_id'])
+    fake = TargetFake(cfg)
+    monkeypatch.setattr(cli, 'load_config', lambda: cfg)
+    monkeypatch.setattr('ag.transport.SSHTransport', lambda *args, **kwargs: fake)
+    monkeypatch.setattr(confirm, 'confirm', lambda *args: pytest.fail('explicit policy opened a dialog'))
+    code = cli.main(['submit', path.name, '--policy', 'validation', '--json'])
+    result = json.loads(capsys.readouterr().out)
+    if denial:
+        assert code == result['exit_code'] == 1 and denial in result['error']
+        assert not fake.calls and not (path / '.submit-claim').exists()
+    else:
+        assert code == 0 and result[0]['state'] == 'submitted'
+        assert fake.operations().count('nodes') == 2 and fake.operations().count('submit') == 1
+        auth = json.loads((path / 'submission.json').read_text())['authorization']
+        assert auth == json.loads((path / 'submission-summary.json').read_text())['authorization']
+        assert (auth['method'], auth['policy_name'], auth['rule_sha256']) == (
+            'policy', 'validation', approval.digest(rule))
 
 
 @pytest.mark.parametrize('mutation', [dict(name='compute-b'),dict(fraction='1/4'),dict(slots=64),dict(queue='other')])

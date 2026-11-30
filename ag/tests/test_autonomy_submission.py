@@ -1540,7 +1540,8 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
     def load(path=None, **kwargs):
         return deepcopy(configurations[str(Path(path).absolute())])
     monkeypatch.setattr(config, 'load_config', load)
-    def create(name, *, relay_group=None, studies_root=None, study_id='smoke', placements=1, targeted=False):
+    def create(name, *, relay_group=None, studies_root=None, study_id='smoke', placements=1,
+               targeted=False, relaxed_input=False):
         local = deepcopy(cfg)
         if relay_group is not None:
             local['relay_group'] = relay_group
@@ -1587,15 +1588,18 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
         if targeted:
             snapshot['cluster']['job_table_complete'] = True
             snapshot['cluster']['nodes'] = node_targeting.strict_nodes(nodes(slots=16), [])
+            snapshot['cluster']['cores_total'] = 16
         cache = Path(local['local']['studies_root']) / '.ag-monitor'
         for name in local.get('clusters', {'default': local}):
             folder = cache / name if 'clusters' in local else cache
             folder.mkdir(parents=True, exist_ok=True)
             (folder / 'latest.json').write_text(json.dumps(dict(snapshot, cluster=dict(snapshot['cluster'], name=name))))
         manifest = attempt.prepare(local, study_name=study_id, template='gaussian', input_path=source,
-            tier='simple', walltime='00:30:00', label='optfreq', method_basis='Synthetic fixture', **node_opts)
+            tier='simple', walltime='00:30:00', label='optfreq', method_basis='Synthetic fixture',
+            relaxed_input=relaxed_input, **node_opts)
         path = attempt.find(local, manifest['attempt_id'])
         policy = rule(local)
+        policy['allow_relaxed'] = relaxed_input
         if targeted:
             policy['clusters']['default']['nodes'] = ['compute-a']
         policy.update(study_id=study_id, study_key=autonomy_submission.study_identity(path.parent.parent)['study_key'])
@@ -1618,6 +1622,23 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
 @pytest.fixture
 def t186_driver(t186_driver_factory):
     return t186_driver_factory('driver')
+
+
+def test_autonomous_named_relaxed_submission_preserves_ownership(t186_driver_factory, monkeypatch):
+    from ag import confirm
+    from test_node_targeting import TargetFake, nodes
+    cfg, path, manifest, context, _, policy = t186_driver_factory('named-relaxed', targeted=True, relaxed_input=True)
+    monkeypatch.setattr(confirm, 'confirm', lambda *args: pytest.fail('autonomous policy opened a dialog'))
+    fake = TargetFake(cfg)
+    fake.node_text = nodes(slots=16)
+    assert submit.submit(cfg, [path.name], fake, autonomous=context)[0]['state'] == 'submitted'
+    assert fake.operations().count('submit') == 1
+    assert manifest['node_target']['name'] == 'compute-a'
+    assert manifest['input_validation']['method_verified'] is False
+    auth = json.loads((path / 'submission.json').read_text())['authorization']
+    assert auth['method'] == 'autonomy-policy' and auth['policy_name'] == context['policy_name']
+    assert auth['rule_sha256'] == approval.digest(policy) and auth['plan_sha256'] == context['plan_sha256']
+    assert autonomy_submission.verified_authorization(path, auth) == auth
 
 
 def test_driver_claim_dispatch_and_late_binding(t186_driver):
