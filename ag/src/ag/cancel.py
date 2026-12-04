@@ -1,10 +1,12 @@
-"""Explicit, separately confirmed cancellation of a recorded exact job ID."""
+"""Authorized cancellation of a recorded exact job ID."""
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
+import os
 import re
 
-from ag import attempt, autonomy, confirm, journal, remote, state, submission
+from ag import approval, attempt, autonomy, confirm, journal, remote, state, submission
 from ag.config import for_manifest, scheduler_kind
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
@@ -12,9 +14,48 @@ from ag.submit import UserCancelled
 from ag.transport import require_ok
 
 
-def cancel(cfg, path, transport):
+CANCEL_CLAIMED = 'Exact-job cancellation already attempted; no retry'
+
+
+def _require_unclaimed(path):
+    if os.path.lexists(path / '.cancel-claim'):
+        raise ValueError(CANCEL_CLAIMED)
+
+
+def _job_binding(path, manifest, current):
+    try:
+        job = submission.verified_job(path, manifest, current)
+    except AttributeError as exc:
+        raise ValueError('Invalid submission binding record') from exc
+    binding = dict(study=manifest['study_id'], attempt_id=manifest['attempt_id'],
+                   cluster=manifest.get('cluster', 'default'))
+    if 'cluster' not in manifest and not (path / 'submission.json').exists():
+        if manifest.get('scheduler', 'pbs') != 'pbs':
+            raise ValueError('A status-only cancellation binding requires legacy default PBS')
+        binding.update(binding_source='status.json', job_id=job)
+    else:
+        binding.update(binding_source='submission.json', job_id=submission.qualified(manifest, job),
+                       manifest_sha256=sha256((path / 'manifest.json').read_bytes()).hexdigest())
+    return job, binding
+
+
+def cancellation_target(path, manifest, current):
+    _require_unclaimed(path)
+    status = current['state']
+    if status in ('finished', 'fetched') and current.get('scheduler_residue') is True:
+        status = 'scheduler_residue'
+    elif status not in approval.ACTIVE_CANCEL_STATES:
+        raise ValueError('Cancellation requires an active job or scheduler residue and recorded job ID')
+    if current.get('queue_handoff') == 'departed' or not current.get('job_id'):
+        raise ValueError('Cancellation requires an active job or scheduler residue and recorded job ID')
+    job, binding = _job_binding(path, manifest, current)
+    return job, binding, status
+
+
+def cancel(cfg, path, transport, *, approval_id=None, policy_name=None):
     m = attempt.read_manifest(path)
     cfg = for_manifest(cfg, m)
+    root = path.parent.parent
     transport = bound_transport(transport, cfg)
     is_slurm = scheduler_kind(cfg) == 'slurm'
     if hasattr(transport, 'record_to'):
@@ -22,11 +63,11 @@ def cancel(cfg, path, transport):
         transport.record_to([])
 
     def publication():
-        return autonomy.manual_publication_guard(cfg, path.parent.parent.name)
+        return autonomy.manual_publication_guard(cfg, root.name)
 
     def bound_status():
         current = state.read(path)
-        if attempt.read_manifest(path) != m or submission.verified_job(path, m, current) != job:
+        if attempt.read_manifest(path) != m or _job_binding(path, m, current) != (job, binding):
             raise ValueError('Submission binding changed during cancellation')
         return current
 
@@ -35,49 +76,59 @@ def cancel(cfg, path, transport):
             current = state.read(path)
             if attempt.read_manifest(path) != m:
                 raise ValueError('Submission binding changed before cancellation')
-            residue = current['state'] in ('finished', 'fetched') and current.get('scheduler_residue')
-            active = current['state'] in ('submitted', 'running', 'stalled')
-            if current.get('queue_handoff') == 'departed' or not (active or residue) or not current.get('job_id'):
-                raise ValueError('Cancellation requires an active job or scheduler residue and recorded job ID')
-            if (path / '.cancel-claim').exists():
-                raise ValueError('Exact-job cancellation already attempted; no retry')
-            job = submission.verified_job(path, m, current)
+            job, binding, canonical_state = cancellation_target(path, m, current)
         command = remote.slurm_cancel(job) if is_slurm else remote.cancel(job)
-        text = (f"{path.name}\nCluster: {cfg['_cluster']}\nJob: {current['job_id']}\n{m['template']} | {m['tier']} {m['cores']} cores | "
-                f"{m['walltime']} | SHA256 {m['bundle_sha256'][:12]}\n"
-                f"点「终止作业」将停止 {cfg['_cluster']}:{job}，不会自动重提；"
-                "点「保留作业」或按回车保持运行。")
-        if not confirm.confirm(text, '取消作业'):
-            with publication():
-                bound_status()
-                journal.append(path.parent.parent, 'cancel', path.name, 'user_cancelled')
-            raise UserCancelled('Cancellation declined')
+        if approval_id is None and policy_name is None:
+            text = (f"{path.name}\nCluster: {cfg['_cluster']}\nJob: {current['job_id']}\n{m['template']} | {m['tier']} {m['cores']} cores | "
+                    f"{m['walltime']} | SHA256 {m['bundle_sha256'][:12]}\n"
+                    f"点「终止作业」将停止 {cfg['_cluster']}:{job}，不会自动重提；"
+                    "点「保留作业」或按回车保持运行。")
+            if not confirm.confirm(text, '取消作业'):
+                with publication():
+                    bound_status()
+                    journal.append(root, 'cancel', path.name, 'user_cancelled')
+                raise UserCancelled('Cancellation declined')
         with publication():
             if bound_status() != current:
-                raise ValueError('Status changed during confirmation; no cancellation issued')
+                raise ValueError('Status changed during confirmation or authorization; no cancellation issued')
+            _require_unclaimed(path)
+            authorization = approval.authorize_cancel(cfg, root, binding, canonical_state,
+                                                     approval_id=approval_id, policy_name=policy_name)
+            audit = dict(binding, job_id=current['job_id'], canonical_state=canonical_state,
+                         authorization=authorization)
+            approval.consume_cancel(root, binding, authorization)
             # qdel may succeed before SSH drops. Serialize the permanent claim
             # with owner observations, but release short locks before dispatch.
-            claim(path / '.cancel-claim')
+            try:
+                claim(path / '.cancel-claim')
+            except FileExistsError as exc:
+                raise ValueError(CANCEL_CLAIMED) from exc
         try:
             result = transport.run(command)
             require_ok(result, 'scancel' if is_slurm else 'qdel')
-        except BaseException:
+        except BaseException as exc:
+            audit['outcome'] = 'failed_or_unknown'
             with publication():
                 bound_status()
-                journal.append(path.parent.parent, 'cancel', path.name, 'failed_or_unknown', 'No automatic retry')
+                journal.append(root, 'cancel', path.name, 'failed_or_unknown', audit)
+            exc.cancellation = audit
             raise
         with publication():
             current = bound_status()
-            journal.append(path.parent.parent, 'cancel', path.name, 'succeeded', {'job_id': current['job_id']})
-            if current['state'] not in ('submitted', 'running', 'stalled'):
+            # Incomplete fetch compares the journal with the exact status ID.
+            audit.update(outcome='cancelled', job_id=current['job_id'])
+            journal.append(root, 'cancel', path.name, 'succeeded', audit)
+            if current['state'] not in approval.ACTIVE_CANCEL_STATES:
                 # A status/fetch publication can complete while qdel/scancel is
                 # in flight. Keep that newer observation and its exit status.
-                return state.write(path, current['state'], exit_status=current.get('exit_status'),
-                                   note=('Confirmed exact-job scancel accepted' if is_slurm else
-                                         'Scheduler cleanup qdel accepted; removal not yet verified'),
-                                   cleanup_status='scancel_accepted' if is_slurm else 'qdel_accepted')
-            return state.write(path, 'cancelled', note=('Confirmed exact-job scancel accepted' if is_slurm else
-                                                       'Confirmed exact-job qdel succeeded'))
+                result = state.write(path, current['state'], exit_status=current.get('exit_status'),
+                                     note=('Confirmed exact-job scancel accepted' if is_slurm else
+                                           'Scheduler cleanup qdel accepted; removal not yet verified'),
+                                     cleanup_status='scancel_accepted' if is_slurm else 'qdel_accepted')
+            else:
+                result = state.write(path, 'cancelled', note=('Confirmed exact-job scancel accepted' if is_slurm else
+                                                             'Confirmed exact-job qdel succeeded'))
+            return dict(result, cancellation=audit)
 
 
 def _checkpoint_free_route(route, multiplicity):

@@ -1,4 +1,4 @@
-"""Local, bounded submission authorization; never authorizes cancellation.
+"""Local authorization for submission and exact-job cancellation.
 
 Explicit records fail closed so an expired, changed or partly mismatched batch
 cannot silently fall back to a dialog. O_EXCL consumption survives interruption.
@@ -15,6 +15,10 @@ from uuid import uuid4
 from ag import attempt, journal, state, study
 from ag.config import cluster_name
 from ag.locks import submission_lock
+
+
+ACTIVE_CANCEL_STATES = ('submitted', 'running', 'stalled')
+CANCEL_APPROVAL_SCHEMA = 'ag-cancel-approval/1'
 
 
 def timestamp(value):
@@ -67,10 +71,18 @@ def entry(manifest):
                 cluster=manifest.get('cluster', 'default'), cores=manifest['cores'])
 
 
+def _validate_window(value, now):
+    created, expires = timestamp(value['created_at']), timestamp(value['expires_at'])
+    if not created <= now < expires or not timedelta(0) < expires - created <= timedelta(hours=24):
+        raise ValueError('Approval expired or invalid validity period (maximum 24 hours)')
+
+
 def validate_record(value, approval_id, *, now=None):
     now = now or datetime.now(timezone.utc)
     keys = {'schema', 'id', 'created_at', 'expires_at', 'quote', 'study_id',
             'attempts', 'total_cores', 'used'}
+    if isinstance(value, dict) and (value.get('schema') == CANCEL_APPROVAL_SCHEMA or value.get('action') == 'cancel'):
+        raise ValueError('Cancel approval cannot authorize submission')
     if not isinstance(value, dict) or set(value) != keys or value['schema'] != 'ag-approval/1':
         raise ValueError('Invalid approval record format')
     if value['id'] != study.identifier(approval_id) or value['used'] is not None:
@@ -78,9 +90,7 @@ def validate_record(value, approval_id, *, now=None):
     study.identifier(value['study_id'])
     if not isinstance(value['quote'], str) or not value['quote'].strip():
         raise ValueError('Approval quote must not be empty')
-    created, expires = timestamp(value['created_at']), timestamp(value['expires_at'])
-    if not created <= now < expires or not timedelta(0) < expires - created <= timedelta(hours=24):
-        raise ValueError('Approval expired or invalid validity period (maximum 24 hours)')
+    _validate_window(value, now)
     entries = value['attempts']
     if not isinstance(entries, list) or not entries:
         raise ValueError('Approval requires Attempts')
@@ -100,11 +110,15 @@ def validate_record(value, approval_id, *, now=None):
     return value
 
 
-def create(cfg, study_name, ids, quote, hours=24):
+def _validate_request(quote, hours):
     if not isinstance(quote, str) or not quote.strip():
         raise ValueError('Approval quote must not be empty; preserve the human words verbatim')
     if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 24:
         raise ValueError('Approval hours must be positive and at most 24')
+
+
+def create(cfg, study_name, ids, quote, hours=24):
+    _validate_request(quote, hours)
     if not ids or len(ids) != len(set(ids)):
         raise ValueError('Expected unique Attempt IDs')
     root = study.locate(cfg, study_name)
@@ -131,17 +145,20 @@ def create(cfg, study_name, ids, quote, hours=24):
     return value
 
 
-def read_record(root, approval_id):
+def _read_unconsumed(root, approval_id):
     study.identifier(approval_id)
     path = study.local_path(root, root / 'approvals' / (approval_id + '.json'))
     marker = study.local_path(root, path.with_suffix('.used'))
     if marker.exists():
         raise ValueError('Approval already used')
     try:
-        value = json.loads(path.read_text(encoding='utf-8'))
+        return json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
         raise ValueError('Approval record missing or unreadable') from exc
-    return validate_record(value, approval_id)
+
+
+def read_record(root, approval_id):
+    return validate_record(_read_unconsumed(root, approval_id), approval_id)
 
 
 def check_record(root, value, prepared):
@@ -206,6 +223,80 @@ def consume(cfg, prepared, authorization):
                      attempts=[m['attempt_id'] for _, m, _ in prepared],
                      record_sha256=authorization['record_sha256'])
         exclusive_write(root, root / 'approvals' / (approval_id + '.used'), json_bytes(value))
+
+
+def create_cancel(cfg, study_name, attempt_id, quote, hours=24):
+    from ag.cancel import cancellation_target
+    from ag.config import for_manifest
+
+    _validate_request(quote, hours)
+    root = study.locate(cfg, study_name)
+    with submission_lock(cfg):
+        path = attempt.find(cfg, attempt_id)
+        if path.parent.parent != root:
+            raise ValueError('The Attempt must belong to the requested study')
+        manifest = attempt.read_manifest(path)
+        for_manifest(cfg, manifest)
+        _, binding, _ = cancellation_target(path, manifest, state.read(path))
+        now = datetime.now(timezone.utc)
+        value = dict(binding, schema=CANCEL_APPROVAL_SCHEMA, action='cancel', id='cancel-approval-' + uuid4().hex,
+                     created_at=now.isoformat(), expires_at=(now + timedelta(hours=hours)).isoformat(), quote=quote)
+        _validate_window(value, now)
+        directory = study.local_path(root, root / 'approvals')
+        directory.mkdir(exist_ok=True)
+        exclusive_write(root, directory / (value['id'] + '.json'), json_bytes(value))
+        journal.append(root, 'approve_cancel', path.name, detail={
+            'approval_id': value['id'], 'quote': quote, 'record_sha256': digest(value), **binding,
+        })
+    return value
+
+
+def authorize_cancel(cfg, root, binding, canonical_state, *, approval_id=None, policy_name=None):
+    if approval_id is not None and policy_name is not None:
+        raise ValueError('Choose either --approval or --policy')
+    if approval_id is not None:
+        value = _read_unconsumed(root, approval_id)
+        if not isinstance(value, dict) or value.get('schema') != CANCEL_APPROVAL_SCHEMA or value.get('action') != 'cancel':
+            raise ValueError('Cancellation requires an ag-cancel-approval/1 record with action cancel')
+        for field, expected in binding.items():
+            if value.get(field) != expected:
+                raise ValueError(f'Cancel approval {field} mismatch')
+        keys = {'id', 'schema', 'action', 'quote', 'created_at', 'expires_at'}
+        if value.keys() != keys | binding.keys() or value['id'] != approval_id:
+            raise ValueError('Invalid cancel approval fields or ID')
+        if not isinstance(value['quote'], str) or not value['quote'].strip():
+            raise ValueError('Cancel approval quote must not be empty')
+        _validate_window(value, datetime.now(timezone.utc))
+        return dict(method='approval', approval_id=approval_id, quote=value['quote'], record_sha256=digest(value))
+    if policy_name is not None:
+        from ag.config import validate_cancel_policy
+        policies = cfg.get('approval', {}).get('cancel_policies', {})
+        if not isinstance(policies, dict):
+            raise ValueError('Expected approval.cancel_policies table')
+        if policy_name not in policies:
+            raise ValueError('Cancel policy does not exist in approval.cancel_policies')
+        policy = policies[policy_name]
+        expires = validate_cancel_policy(policy)
+        if expires is not None and expires <= datetime.now(timezone.utc):
+            raise ValueError('Cancel policy expires_at has passed')
+        for field, actual in (('studies', binding['study']), ('clusters', binding['cluster']),
+                              ('allowed_states', canonical_state)):
+            if actual not in policy[field]:
+                raise ValueError(f'Cancel policy does not include {actual!r} in {field}')
+        return dict(method='policy', policy_name=policy_name, quote=policy['quote'])
+    return dict(method='dialog')
+
+
+def consume_cancel(root, binding, authorization):
+    if authorization['method'] != 'approval':
+        return
+    approval_id = authorization['approval_id']
+    value = dict(schema='ag-cancel-approval-used/1', id=approval_id, used_at=journal.now(),
+                 attempt_id=binding['attempt_id'], record_sha256=authorization['record_sha256'])
+    try:
+        exclusive_write(root, root / 'approvals' / (approval_id + '.used'), json_bytes(value))
+    except FileExistsError as exc:
+        raise ValueError('Approval already used') from exc
 
 
 def archive(path, authorization, summary):

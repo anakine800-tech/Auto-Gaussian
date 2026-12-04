@@ -447,12 +447,10 @@ def test_cli_approve_is_local_and_doctor_lists_scope(cfg, prepared, monkeypatch,
     assert json.loads(capsys.readouterr().out)['approval_policies'] == {'validation': rules}
 
 
-def test_cli_mutual_exclusion_and_cancel_rejects_authorization():
-    for args in (['submit', 'smoke-001-sp', '--approval', 'a', '--policy', 'b'],
-                 ['cancel', 'smoke-001-sp', '--approval', 'a'],
-                 ['cancel', 'smoke-001-sp', '--policy', 'b']):
-        with pytest.raises(SystemExit):
-            cli.main(args)
+def test_cli_mutual_exclusion_for_submit():
+    with pytest.raises(SystemExit) as exc:
+        cli.main(['submit', 'smoke-001-sp', '--approval', 'a', '--policy', 'b'])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize('mode', ['approval', 'policy', 'dialog'])

@@ -8,7 +8,8 @@ from ag import __version__
 from ag.config import load_config, select_cluster, for_manifest, RESOURCE_TIERS
 
 
-CONFIG_COMMANDS = ('init', 'prepare', 'approve', 'submit', 'status', 'fetch', 'snapshot', 'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes')
+CONFIG_COMMANDS = ('init', 'prepare', 'approve', 'approve-cancel', 'submit', 'status', 'fetch', 'snapshot',
+                   'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes')
 
 
 def autonomous_args(args):
@@ -118,6 +119,10 @@ def core_command(args):
         result = study.init(cfg, args.directory)
     elif command == 'approve':
         result = approval.create(cfg, args.study, args.attempt, args.quote, args.hours)
+    elif command == 'approve-cancel':
+        if len(args.attempt) != 1:
+            raise ValueError('approve-cancel requires exactly one --attempt')
+        result = approval.create_cancel(cfg, args.study, args.attempt[0], args.quote, args.hours)
     elif command == 'prepare':
         if len(args.parent) != len(args.relation):
             raise ValueError('Each --parent needs one --relation, in matching order')
@@ -201,7 +206,8 @@ def core_command(args):
                         'no-facts' if getattr(args, 'no_facts', False) else None)
                 result['facts'] = fetch.auto_facts(path, skip=skip, **options)
         else:
-            result = cancel.cancel(cfg, attempt.find(cfg, args.id), transport)
+            result = cancel.cancel(cfg, attempt.find(cfg, args.id), transport,
+                                   approval_id=args.approval, policy_name=args.policy)
     if command == 'status' and not args.json:
         print(status.format_status(result))
     elif command == 'snapshot' and not args.json:
@@ -297,9 +303,10 @@ def register(subparsers):
             p.add_argument('--parent-chk', help='Completed parent Attempt ID:checkpoint filename')
             p.add_argument('--relation', action='append', default=[])
             p.add_argument('--param', action='append', default=[], help='Template option, e.g. --param=--gfn=2 or --param=--quick')
-        elif name == 'approve':
+        elif name in ('approve', 'approve-cancel'):
             p.add_argument('--study', required=True)
-            p.add_argument('--attempt', action='append', required=True)
+            p.add_argument('--attempt', action='append', required=True,
+                           help='Single Attempt ID' if name == 'approve-cancel' else None)
             p.add_argument('--quote', required=True, help='Verbatim explicit approval from the human in this study conversation')
             p.add_argument('--hours', type=float, default=24, help='Validity in hours, positive and at most 24')
         elif name == 'submit':
@@ -313,16 +320,20 @@ def register(subparsers):
             p.add_argument('--study')
             p.add_argument('--max-bytes', type=int, default=DEFAULT_MAX_BYTES,
                            help='Copy at most this many trailing log bytes (default: 20000000)')
-        elif name in ('fetch', 'cancel'):
+        elif name == 'cancel':
             p.add_argument('id')
-            if name == 'fetch':
-                p.add_argument('--no-facts', action='store_true',
-                               help='Skip automatic local facts parsing after successful fetch')
-                mode = p.add_mutually_exclusive_group()
-                mode.add_argument('--add-missing', action='store_true',
-                               help='Verify existing outputs and collect only missing files for a fetched Attempt')
-                mode.add_argument('--incomplete', action='store_true',
-                                  help='Read-only fetch of available outputs after verified job termination')
+            authorization = p.add_mutually_exclusive_group()
+            authorization.add_argument('--approval', help='Single-use cancel approval for this Attempt')
+            authorization.add_argument('--policy', help='Explicit machine-local cancel policy name')
+        elif name == 'fetch':
+            p.add_argument('id')
+            p.add_argument('--no-facts', action='store_true',
+                           help='Skip automatic local facts parsing after successful fetch')
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument('--add-missing', action='store_true',
+                              help='Verify existing outputs and collect only missing files for a fetched Attempt')
+            mode.add_argument('--incomplete', action='store_true',
+                              help='Read-only fetch of available outputs after verified job termination')
         elif name in ('status', 'list'):
             p.add_argument('--study')
             if name == 'status':
@@ -375,25 +386,32 @@ def main(argv=None):
         if args.command == 'monitor' and args.track and (args.retry is None or not args.json):
             raise ValueError('--track requires --retry and --json')
         if args.command == 'autonomy' or (args.command in CONFIG_COMMANDS and not (args.command == 'review' and args.action == 'manifest')):
-            args.config = load_config(local_only=True) if args.command in ('review', 'approve', 'autonomy') else load_config()
+            args.config = load_config(local_only=True) if args.command in ('review', 'approve', 'approve-cancel', 'autonomy') else load_config()
         return args.func(args)
     except UnknownSubmission as exc:
         code = 3
-        message = str(exc)
+        error = exc
     except (ValueError, FileExistsError) as exc:
         code = 1
-        message = str(exc)
+        error = exc
     except (OSError, KeyError) as exc:
         code = 2
-        message = str(exc)
+        error = exc
+    message = str(error)
     if args.command == 'clusters':
         # This discovery endpoint must not leak paths or config values through
         # exception text, even when loading the configuration itself fails.
         message = 'Cannot read local cluster configuration or budget; check local files'
+    cancellation = getattr(error, 'cancellation', None)
     if getattr(args, 'json', False):
-        print(json.dumps({'error': message, 'exit_code': code}, ensure_ascii=False))
+        result = {'error': message, 'exit_code': code}
+        if cancellation is not None:
+            result['cancellation'] = cancellation
+        print(json.dumps(result, ensure_ascii=False))
     else:
         print(message, file=sys.stderr)
+        if cancellation is not None:
+            print(json.dumps({'cancellation': cancellation}, ensure_ascii=False), file=sys.stderr)
     return code
 
 
