@@ -1,16 +1,139 @@
 # Auto-Gaussian CLI
 
-`ag/` 是独立 Python 项目，负责作业生命周期的安全控制和确定性本地工具。**CLI 和配套前端版本均为 4.8.2。** 在临时副本上审阅振动模式可用独立离线目录；排查具名 PBS 入口时可只读核验本地预留来源。[v4.8.2 发布说明](../CHANGELOG.md#v482) · [命令和输出](#临时验收和-pbs-预留排查)
+`ag/` 是独立 Python 项目，负责作业生命周期的安全控制和确定性本地工具。
+下面的普通计算命令使用手动模式。自主动作须核对本轮计划、规则和启用状态。
+[项目入口](../README.md) · [自主实现与验证边界](../docs/DEVELOPING.md#自主运行的实现边界) · [版本记录](../CHANGELOG.md)
 
-按[根目录安装步骤](../README.md#安装)为当前 worktree 创建独立 `.venv`，
-从仓库根目录在 Python 3.11+ 环境运行 `python -m pip install -e 'ag[test,chem]' 'rdkit==2026.3.3'`，
-然后用 `ag --version` 和 `ag --help` 检查安装。
-运行需同提交完整源码中的 `ag/templates/` 与 `skills-next/`；wheel/sdist 不是独立完整部署包。
-RDKit 与 CI 固定为同一精确版本；平台包边界见上述安装步骤，固定版本不保证跨硬件数值逐位一致。
-整体架构、常用命令和 Skill 部署见[根目录 README](../README.md)；
-规则见 [AGENTS.md](../AGENTS.md)，设计见[改造方案](../docs/REDESIGN-PLAN.md)。
+作业命令的通用退出码为 `0` 成功、`1` 校验失败或拒绝操作、`2` 环境错误、`3` 提交结果不确定。各命令的专项状态见其说明。
 
-本文普通计算命令描述手动模式；`autonomy` 保存本地计划、状态及实际提交消费，T186 已接入自主 prepare/submit/route 与最终本地发布保护。自主运行按本轮计划和有效规则核验，长期排队改投由计划和规则显式启用，手动 cancel 仍须 Mac 人工点击。T185/T186/T188 的既往真实验证与监督确认见 [v4.8.0 发布说明](../CHANGELOG.md#v480)。[自主运行规则](../AGENTS.md#自主运行) · [开发手册](../docs/DEVELOPING.md#自主运行的实现边界)
+## 安装与依赖
+
+按[根目录安装步骤](../README.md#安装)为每个检出创建独立 `.venv`。开发与 CI 使用
+`python -m pip install -e 'ag[test,chem]' 'rdkit==2026.3.3'`。其中 `test` 提供 pytest，
+`chem` 提供 cclib、NumPy 和 GoodVibes。运行与测试要求同一提交的 Git 元数据、`ag/templates/`
+和 `skills-next/`。Release 源码归档可用于浏览与构建，wheel/sdist 只含 Python 项目。
+
+[固定版本的 RDKit 文件列表](https://pypi.org/project/rdkit/2026.3.3/#files)提供 Python 3.11 的
+Linux x86-64/ARM64 和 macOS ARM64 wheel。macOS Intel 须核对已有 `chem` 环境能否提供
+同一版本，`--system-site-packages` 可复用它。记录实际环境及输入以便复现。
+Gaussian、xTB、CREST、调度器和 OpenSSH 分别准备并遵守各自许可。
+
+## 部署 Skills
+
+从获准且长期保留的运行检出链接 `auto-g16-study`、`auto-g16-recipes`、`auto-g16-structures`、
+`auto-g16-literature`、`auto-g16-chemdraw-structures` 和 `auto-g16-gaussian-learning-library`。
+先检查既有目录和链接，将旧部署放入 `~/.codex/skills-disabled/` 下新建的备份目录。
+确认目标名空闲后，按实际 Skill 名称和检出位置逐个建立链接。
+
+```bash
+mkdir -p "$HOME/.codex/skills"
+ln -s '<REPO_ROOT>/skills-next/<SKILL_NAME>' "$HOME/.codex/skills/<SKILL_NAME>"
+```
+
+核对链接中的 `SKILL.md` 及其 Git 来源，并在新的 Codex 会话确认可见。
+[部署目标与授权](../docs/OPERATIONS.md#部署目标与授权适用表) · [Skills 目录](../skills-next/)
+
+## 集群配置与路由
+
+在本机维护 `~/.config/ag/config.toml`。在 `local` 填写 `python` 和仓库外的 `studies_root`，
+在 `clusters.<CLUSTER>` 填写 scheduler、SSH 配置、受控远程根、程序和入口所需的队列参数。
+历史单集群配置仍以 `default` PBS 读取。
+[多集群样例](config.clusters.example.toml) · [单集群样例](config.example.toml) · [专用 SSH 配置](#在新-mac-上重建直连-ssh-配置)
+
+- 入口的 `ssh.connect_timeout_seconds` 接受 15–60 的整数，默认 15。比默认值多出的秒数也加到命令总超时、上传超时和下载无进展阈值。慢链路可参照[采样与连接说明](../docs/OPERATIONS.md#6-采样间隔建议)。
+- PBS 与 Slurm 的 `resources.max_cores` 限制单作业。`max_committed_cores` 约束运行加排队，缺省取单作业上限。同组入口共享最小总上限及最小已配置 `max_queued_cores`，本人非 ag 作业、挂起及适用的本地预留也计入。`scheduler_max_running_cores` 记录由调度器执行的运行上限。`budget_core_hours` 仅供旧配置兼容，已有 Slurm 台账随配置一起迁移。
+- `resources.tiers` 配置 `mini`、`simple`、`general`、`complex`，可增补 `max` 和 `ultra`。新 `prepare` 可用所选入口的 `resources.default_tier`，显式 `--tier` 优先。入口可设 `resources.max_walltime`，prepare 和 submit 均核对。PBS 的 `resources.pbs_max_mem_gb` 缺省 120，显式取 120–200 的整数。
+- 入口的 `allowed_templates` 省略时允许全部，空列表禁止新 prepare。仅列 `gaussian` 或 `gaussian-cp` 时可省略 `programs.xtb`；仍须配置真实 `programs.gaussian.g16root`。独立安装的 CREST 可用 `programs.crest.executable`，此时 prepare 建立 Attempt 前会只读核验远端路径。
+  [资源规则](../docs/DEVELOPING.md#提交流程规范顺序) · [资源档位与回退](../CHANGELOG.md#v461) · [独立 CREST 与台账迁移](../CHANGELOG.md#v440)
+
+路由建议读取本机正式 monitor 快照，结合入口配置、用户额度和同一节点的容量。有效快照须成功且在采样间隔的三倍内。可在 `routing.studies."<study>"` 按 study 覆盖配置顺序。省略 `--walltime` 的建议不核对请求时长。选择后用 `prepare --cluster` 固定入口，`ag cluster` 用于本地构象聚类。
+
+```bash
+ag clusters --json --verify-studies-root '<STUDIES_ROOT>'
+ag route --template gaussian --tier general --walltime 04:00:00 --study '<STUDY_ID>' --json
+```
+
+`clusters` 只读本机配置，目录核对返回 `studies_root_matches`。路由建议也只读本机，实际放行取决于提交时的实时核对与授权。详见[路由建议](../docs/redesign-tasks/T117-route-suggestion.md)、
+[时限筛选](../docs/redesign-tasks/T155-route-walltime.md)与[自主提交阶梯](#提交阶梯与整节点t185)。
+
+## 准备与手动提交
+
+```bash
+ag prepare --study '<STUDY_ID>' --cluster '<CLUSTER>' \
+  --template gaussian --input '<INPUT_GJF>' --card opt-freq \
+  --tier simple --walltime 01:00:00 --label optfreq \
+  --method-basis '<方法依据>'
+ag approve --study '<STUDY_ID>' --attempt '<ATTEMPT_ID>' --quote '<负责人逐字原话>'
+ag submit '<ATTEMPT_ID>' --approval '<批准ID>'
+```
+
+`prepare` 要求 `--method-basis`。填写文献 DOI 与位置、已有方案及来源（注明没有文献先例且精度未经验证）、或兜底方法声明。
+展示结构、立体警告、电荷和多重度、完整 route、方法依据、资源、远程目录及哈希后再取得授权。
+普通严格 Gaussian 和 Gaussian CP 输入缺少 `%nprocshared` 时可按档位补齐。缺少 `%mem` 时可填入
+`min(核数 × 2, floor(档位内存 × 0.85))` GB。显式资源仍须匹配档位及内存上限。授权使用补齐后冻结的字节。
+同 study、同集群的父 checkpoint 复用须声明 `--parent-chk`，并核对因来源和取向而异的科学限制。
+[父力常数检查](#严格-gaussian-输入读取父力常数) · [父 checkpoint 报告](../docs/parent-chk-report.md)
+
+`approve` 记录最长 24 小时的一次性提交批准，可重复 `--attempt` 形成批次。
+提交可用 `--approval`、显式选择 `--policy`，或在两者均省略时请负责人点击 Mac 对话框。
+具名节点及放宽输入须在手动提交规则内明确允许。详见[手动提交核验顺序](../docs/DEVELOPING.md#提交流程规范顺序)
+与[按节点及输入类型的授权](#具名-pbs-节点与放宽输入的提交授权)。
+
+## 手动取消
+
+用 `ag cancel '<ATTEMPT_ID>'` 时，默认由负责人在 Mac 对话框亲手确认。负责人在本 study 当前会话明确点名单个 Attempt 并逐字批准时，可在本机写入一次性取消批准。
+
+```bash
+ag approve-cancel --study '<STUDY_ID>' --attempt '<ATTEMPT_ID>' \
+  --quote '<负责人逐字取消批准>' --hours 2
+ag cancel '<ATTEMPT_ID>' --approval '<取消批准ID>'
+```
+
+批准最多 24 小时，绑定 study、Attempt、入口和确切作业号。对新式提交同时绑定 manifest 哈希。
+既有默认 PBS 的历史状态绑定按原口径核对。也可显式选择负责人设定的本机取消策略，例如
+`ag cancel '<ATTEMPT_ID>' --policy '<规则名>'`。下例的范围是单个 study 在 `default` 入口处于 `submitted` 状态的 Attempt。
+
+```toml
+[approval.cancel_policies.water-validation]
+studies = ["water-validation"]
+clusters = ["default"]
+allowed_states = ["submitted"]
+quote = "<负责人对该范围的授权原话>"
+set_at = "<含时区的 ISO 时间>"
+```
+
+`studies`、`clusters` 和 `allowed_states` 是精确名单。可选 `expires_at` 须有效。
+允许的状态为 `submitted`、`running`、`stalled`，以及有调度器残留证据时的 `scheduler_residue`。
+显式选用的批准或规则校验失败即拒绝。`--approval` 与 `--policy` 互斥，提交批准与自主规则不授予手动取消权限。
+核对确切绑定、状态与授权后，先消费一次性批准的 `.used`（如适用），再独占创建永久 `.cancel-claim`。
+响应不明须保留声明并用 `ag status` 核对。取消回执须和调度器结束证据分别判断。
+[T240 已合并实现及验证范围](../docs/DEVELOPING.md#手动取消核验顺序)
+
+## 监控与容量快照
+
+`ag monitor --watch 30` 在前台只读采样并保存 `ag-monitor/1`。间隔为 30–600 秒，单入口可配置
+`monitor_interval_seconds`。省略该字段时 PBS 用 watch 间隔，Slurm 至少 60 秒。
+多集群快照保存到 study 根下的 `.ag-monitor/<CLUSTER>/latest.json`。旧单集群读取 `.ag-monitor/latest.json`，
+两个 default 来源并存时须核查歧义。前端读取保存的快照。采样失败保留 `last_ok_at` 对应的旧证据，
+无新鲜证据时容量为未知。服务部署、退避和恢复见[运维文档](../docs/OPERATIONS.md#3-常驻服务及回退)。
+
+`ag monitor --retry '<ENTRY>' --track --json` 为运行中的 watch 登记一次本地追踪请求。
+认证或主机指纹修复后可显式加 `--auth-fixed`。查看 `retry-status.json` 的请求标识及终态可核实对应采样，
+默认不加 `--track` 时保留四键响应。详见[请求与配置重读](../docs/redesign-tasks/T149-monitor-retry-reload.md)。
+
+`ag capacity --cluster '<ENTRY>' --tier '<TIER>' [--target-node '<NODE>'] --json` 只读本机快照，
+按同一节点的精确核数和内存返回 `fits_total` 和 `availability`。容量未知、可申请排队和观测时足够各有证据含义。
+具名 PBS 入口用 `ag nodes --cluster '<ENTRY>' --json` 查看 `selectable`、比例和容量。
+PBS 展示非完成作业，运行核数按分配值、排队按申请值；前端展示值与提交预留分别核算。
+Slurm 作业明细只含本人，另提供分区汇总及用于容量判断的节点记录。PBS 的 `scheduler_timezone`
+须经核对后配置，时间矛盾时按 `timezone-mismatch` 处理，耗时退回到已用 walltime。
+`display_name`、`display_order` 用于显示。更多字段及兼容性见
+[同节点容量](../docs/redesign-tasks/T156-node-capacity.md)、
+[作业与硬件字段](../docs/redesign-tasks/T114-monitor-all-jobs-hardware.md)、
+[PBS 数组作业](../docs/redesign-tasks/T77-pbs-array-jobs.md)、
+[时区与内存精度](../docs/redesign-tasks/T148-pbs-monitor-accuracy.md)、
+[退避与旧缓存](../docs/redesign-tasks/T127-monitor-resilience.md)和
+[具名节点说明](../docs/T145-node-targeting.md)。
 
 ## 提交阶梯与整节点（T185）
 
@@ -272,6 +395,14 @@ journal、取回标记或 facts；不主动调用 `ag status`。后续 fetch/fac
 已有 facts 内容相同时保留原字节和修改时间；不同时绝不自动覆盖。请人工核对差异后才使用
 `ag facts <ATTEMPT_ID> --refresh`。journal 写入失败也只提示，请保留 JSON 输出以供核对。
 
+补取时用 `ag fetch '<ATTEMPT_ID>' --add-missing --json`。仅适用于已取回的 Attempt，
+会核对所有声明输出与已有本地文件，只独占写入缺失项并单独记录。已有 facts 不随补取刷新。
+
+显式的 `--incomplete` 只下载确认存在且可读的声明输出，逐文件核对大小与 SHA-256，并记录确认缺失项。
+PBS 与 Slurm 的结束证据、取消后取回和异常分支见[状态速查](../docs/DEVELOPING.md#状态速查)。
+保留原 Attempt 状态及独立取回记录。不完整结果禁止进入 thermo/profile，读取父 checkpoint 的可行性须单独审阅。
+下载按无进展阈值停止，基础值 60 秒，可随入口 SSH 连接超时顺延，另有 24 小时硬上限。超时后保留暂存内容。
+
 ## 严格 Gaussian 输入的坐标写法
 
 `ag prepare --template gaussian` 要求每个显式分子结构的 x、y、z 坐标写成实数，包括 QST2 和 QST3 的每一组。
@@ -468,6 +599,39 @@ ag scan-peak <attempt> --point 2,2 --out <new-seed.xyz> --json
 完整科学判据见 [TS 卡片](../skills-next/auto-g16-recipes/cards/ts.md)：初猜仍需 TS 优化、
 频率方向审阅和双向 IRC。
 
+### 一维扫描诊断与草稿
+
+先用 `ag scan-path` 审阅相邻点的键变化、接触、二面角及能量跳变，再用 `ag scan-peak`
+选择合格局部峰。`--expect-bond` 可重复声明发生变化的成键对，B 扫描的指定原子对会自动纳入。
+`--gaussian-ts` 与 `--route` 可同时导出几何和输入草稿。输出路径和候选 ID 须各自为新值。
+`--dry-run` 仅预览候选登记，仍会写出几何或草稿。对接下来的 TS 优化与科学判据见
+[初猜卡片及示例](../skills-next/auto-g16-recipes/cards/ts-guess.md)、
+[草稿校验参数](../docs/redesign-tasks/T133-scan-peak-ts-input.md)与
+[连续性阈值和字段](../docs/redesign-tasks/T136-scan-path.md)。
+
+### QST2 端点映射与输入草稿
+
+```bash
+ag qst-endpoints '<STUDY_DIR>' --reactant '<REACTANT_ATTEMPT>' \
+  --product '<PRODUCT_ATTEMPT>' --mapping '<MAPPING_JSON>' \
+  --route '# <METHOD>/<BASIS> Opt=(QST2,CalcFC)' --out '<NEW_QST2_GJF>' --json
+```
+
+输入为同一 study 下已取回且优化已收敛的两端 Attempt。电荷与多重度须一致，已知虚频数须为零，
+未知时提示审阅。提供完整的一一对应映射，例如 `{"product_to_reactant": [[1, 3], [2, 1], [3, 2]]}`，
+每对为从 1 开始的“产物原编号、反应物原编号”。工具按映射重排产物，仅旋转和平移。
+若对称等价映射的 RMSD 改善超过 0.01 Å，默认拒绝；人工审阅后可用 `--keep-mapping --reason` 记录保留理由。
+该容差只用于报告比较。草稿写入新文件，资源在另一次 prepare 时确定。
+旋转后的新取向不得用于读取旧 checkpoint 的 Cartesian 力常数。
+[端点选择、对齐选项与登记](../docs/redesign-tasks/T134-endpoint-qst2.md#要做的)
+
+### G0 候选诊断
+
+`ag g0` 读取已登记的候选几何，提供完整性、距离、立体与振动模式的本地报告。
+单候选可用 Gaussian 频率或显式指定受支持的本地 xTB Hessian 导入结果。
+排序和模式投影用于候选审阅，TS/Freq 与双向 IRC 仍按卡片验证。
+[窗口、模式和可选登记](../docs/g0.md) · [xTB Hessian 导入](../docs/research/xtb-hessian-import.md#8-t176-本地导入接口)
+
 ## 本地审阅与旧 Attempt
 
 `ag review init <ATTEMPT_ID> --json` 从准备时保存的卡片生成审阅骨架，
@@ -654,7 +818,7 @@ ag autonomy count --study '<STUDY>' --run '<RUN_ID>' --token '<TOKEN>' --kind re
 本命令不运行全机审计，JSON 仍明示 `submission_counts_verified: false`；
 不能把人工增加意图计数或本地状态显示当作实际提交或取消许可。
 
-本版提交不依赖 T187。已证实结束失败的作业可在同一计划内新建 Attempt 补救，
+已证实结束失败的作业可在同一计划内新建 Attempt 补救，
 同对象同失败最多两次；仍运行、尚未核清的 UNKNOWN 和未经人工解除的取消来源不能作为普通失败补救。
 负责人可用 `ag autonomy resolve-attempt --study '<STUDY>' --attempt '<ATTEMPT>' --quote '<原话>'`
 基于已核实的本地新鲜证据显式解除取消/UNKNOWN；不改旧声明、不退回预算、不自动恢复运行，
@@ -674,7 +838,7 @@ ag autonomy reroute --study <STUDY> --attempt <OLD> --policy <RULE> --run <RUN> 
 ag autonomy reroute-sweep --study <STUDY> --policy <RULE> --run <RUN> --token <TOKEN> --plan-sha256 <SHA>
 ```
 
-持锁会话每次正常唤醒先用 sweep 巡检本轮已消费的后继。派发前失败保留旧作业，派发响应丢失时用 T237 核清。新绑定核验成功后，审阅转向新 Attempt，旧作业在自主状态的 `queue_handoffs` 中显示为 `superseded_cancel_pending`。每次补发前核对旧实例，每个旧作业同次唤醒最多发一次。发现旧实例在交接中已启动，记录 `superseded_started_before_cancel`。核实旧作业离队后释放并发占用，Slurm 核时预留保留至 sacct 终态。手动取消继续通过 Mac 弹窗和一次性声明。
+持锁会话每次正常唤醒先用 sweep 巡检本轮已消费的后继。派发前失败保留旧作业，派发响应丢失时用 T237 核清。新绑定核验成功后，审阅转向新 Attempt，旧作业在自主状态的 `queue_handoffs` 中显示为 `superseded_cancel_pending`。每次补发前核对旧实例，每个旧作业同次唤醒最多发一次。发现旧实例在交接中已启动，记录 `superseded_started_before_cancel`。核实旧作业离队后释放并发占用，Slurm 核时预留保留至 sacct 终态。手动取消按[独立授权流程](#手动取消)执行。轻量改投已通过离线测试和 CI，真实集群验证待另行授权。
 
 旧 `count/check` 的取消/改投意图只供历史记录，不能赋予执行权限。
 对象拒绝只记录对应分支“需要你看”；派发前失败每对象每轮最多 2 次，独立于科学补救额度，
@@ -747,6 +911,27 @@ python -B -m ag.cli autonomy audit-reservations --cluster '<入口名>' --json
 
 CLI 子命令模块通过 `register(subparsers)` 注册，用 `set_defaults(func=handler)`
 指定处理函数；确定性本地工具与远程作业控制分别维护，科学判据放在 `skills-next/` 的卡片中。
+
+## 结构、热化学与证据入口
+
+- `ag graph --study '<STUDY_DIR>' --json` 查看 Attempt 谱系。`ag catalog show '<STUDY_DIR>' --json`
+  查看对象及采用结果，`ag catalog suggest '<STUDY_DIR>'` 只打印来源建议。事件登记、预览、升级和兼容性见
+  [对象与采用记录](../docs/ag-catalog-1.md)和[通道与候选台账](../docs/ag-catalog-2.md)。
+- `ag fragments '<ATTEMPT_OR_XYZ>' --study '<STUDY_DIR>' --out 'analyses/<NEW_REPORT>.json' --json`
+  报告原子映射、分子式与不确定接触，多片段时另导出单片段 XYZ。电荷与多重度由人确认。
+  [复合物与片段审阅](../skills-next/auto-g16-recipes/cards/complex.md)
+- `ag irc-compare` 比较两个方向经独立优化后的端点和参考物种。`ag mode-review` 导出振动位移。
+  [IRC 命令与证据](../skills-next/auto-g16-recipes/cards/irc.md) · [振动方向与临时验收](#临时验收和-pbs-预留排查)
+- `ag cp-report` 报告气相 Counterpoise，并可通过 `--solvent-sp` 和两次 `--solvent-fragment-sp`
+  接入同几何的已有溶剂单点。缺片段值时溶剂相互作用能保持未知。
+  [片段模板、报告与验证](../docs/ag-cp-1.md) · [Counterpoise 卡片](../skills-next/auto-g16-recipes/cards/counterpoise.md)
+- `ag profile '<PROFILE_JSON>' --name '<NEW_PROFILE_NAME>' --json` 使用已审阅物种和可比热化学来源，
+  `--perturb 1` 给出逐 TS 的能垒扰动。`selectivity` 可按产物汇总通道权重与构象，自由能曲线按已确认
+  的离散极小点及 TS 建立。速率和选择性使用带明确假设的 TST 换算。
+  [profile 卡片](../skills-next/auto-g16-recipes/cards/profile.md) · [最低 TS、系综与差值](../docs/redesign-tasks/T135-profile-three-numbers.md)
+- `ag facts` 输出确定性解析结果，检测到差异时经人审阅再用 `--refresh` 存档旧 facts 并发布新版。
+  CREST 诊断保留日志来源、行号、警告及错误，构象集合缺失时继续报告不完整。
+  [解析口径](../docs/ag-facts-1.md#t159crest-本地诊断) · [版本与证据维护](../docs/DEVELOPING.md#本地证据与签字)
 
 ## 本地分析命令：结构比较（topology）
 
