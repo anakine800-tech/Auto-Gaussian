@@ -730,7 +730,7 @@ def test_cli_selects_retry_only_for_read_only_commands(cfg, prepared, monkeypatc
     monkeypatch.setattr(status, 'check', lambda *a: {'state': 'prepared'})
     monkeypatch.setattr(fetch, 'fetch', lambda *a, **kw: {})
     monkeypatch.setattr(submit, 'submit', lambda *a, **kw: {})
-    monkeypatch.setattr(cancel, 'cancel', lambda *a: {})
+    monkeypatch.setattr(cancel, 'cancel', lambda *a, **kw: {})
     args = SimpleNamespace(config=cfg, command=name, id=p.name, ids=[p.name], study=None, json=True,
                            add_missing=False, approval=None, policy=None)
     assert cli.core_command(args) == 0

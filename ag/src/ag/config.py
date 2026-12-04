@@ -3,7 +3,7 @@ from pathlib import Path, PurePosixPath
 import re
 import math
 import subprocess
-from datetime import date
+from datetime import date, datetime
 import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -259,6 +259,42 @@ def validate_ladder(cfg, ladder):
         raise ConfigError('Invalid routing.ladder node policy') from exc
 
 
+def validate_cancel_policy(policy):
+    from ag.approval import ACTIVE_CANCEL_STATES, timestamp
+    from ag.study import identifier
+
+    required = {'studies', 'clusters', 'allowed_states', 'quote', 'set_at'}
+    if not isinstance(policy, dict) or set(policy) - {'expires_at'} != required:
+        raise ValueError('Expected studies, clusters, allowed_states, quote, set_at and optional expires_at')
+    for key, validate in (('studies', identifier), ('clusters', cluster_name)):
+        values = policy[key]
+        if not isinstance(values, list) or not values:
+            raise ValueError(f'Cancel policy {key} requires a nonempty list of exact names')
+        for value in values:
+            try:
+                validate(value)
+            except ValueError as exc:
+                raise ValueError(f'Cancel policy {key} requires exact names without wildcards') from exc
+    states = policy['allowed_states']
+    allowed = (*ACTIVE_CANCEL_STATES, 'scheduler_residue')
+    if not isinstance(states, list) or not states or any(value not in allowed for value in states):
+        raise ValueError('Cancel policy allowed_states requires a nonempty list of submitted, running, stalled or scheduler_residue')
+    if not isinstance(policy['quote'], str) or not policy['quote'].strip():
+        raise ValueError('Cancel policy quote must not be empty')
+    expires = None
+    for key in ('set_at', 'expires_at'):
+        if key not in policy:
+            continue
+        value = policy[key]
+        try:
+            parsed = timestamp(value.isoformat() if isinstance(value, datetime) else value)
+        except ValueError as exc:
+            raise ValueError(f'Invalid cancel policy {key}: {exc}') from exc
+        if key == 'expires_at':
+            expires = parsed
+    return expires
+
+
 def validate_approval(cfg):
     """Reject misspelled/unbounded policies before they can authorize a job."""
     if 'approval' not in cfg:
@@ -270,8 +306,8 @@ def validate_approval(cfg):
     try:
         section = cfg['approval']
         if (not isinstance(section, dict) or not section
-                or set(section) - {'policies', 'autonomous_policies'}):
-            raise ValueError('Expected approval.policies or approval.autonomous_policies table')
+                or set(section) - {'policies', 'autonomous_policies', 'cancel_policies'}):
+            raise ValueError('Expected approval.policies, approval.autonomous_policies or approval.cancel_policies table')
         policies = section.get('policies', {})
         if not isinstance(policies, dict):
             raise ValueError('Expected approval.policies table')
@@ -304,6 +340,15 @@ def validate_approval(cfg):
             if not isinstance(policy['quote'], str) or not policy['quote'].strip():
                 raise ValueError('Policy quote must not be empty')
             timestamp(policy['set_at'])
+        cancel_policies = section.get('cancel_policies', {})
+        if not isinstance(cancel_policies, dict):
+            raise ValueError('Expected approval.cancel_policies table')
+        for name, policy in cancel_policies.items():
+            cluster_name(name)
+            try:
+                validate_cancel_policy(policy)
+            except ValueError as exc:
+                raise ValueError(f'approval.cancel_policies.{name}: {exc}') from exc
         if 'autonomous_policies' in section:
             from ag.autonomy_policy import validate_policies
             validate_policies(section['autonomous_policies'])
