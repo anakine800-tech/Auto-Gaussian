@@ -1,6 +1,6 @@
 # 本机运维：更新、监控与恢复
 
-本页提供已获准维护时的通用步骤。v4.8.2 使用同号后端和前端，安装与验收按两仓各自的发布提交核对。[版本说明](../CHANGELOG.md#v482) · [v4.8.2 配对](#v482-pair)
+本页提供已获准维护时的通用步骤。T242 的配对目标为后端 `v4.8.3` 和前端 `v4.8.2`，正式发布后按各自获准的发布提交核对安装与验收。[版本说明](../CHANGELOG.md#v483) · [配对与回退](#v483-pair)
 
 尖括号均为占位符，执行前逐项替换；未替换的示例不能直接执行。`<ENTRY>` 是本机配置里的入口标识，`<UID>` 是 `id -u` 的输出，所有文件位置使用本机核对过的规范路径。命令输出只保存在私有记录中，不贴进公开仓库。这里只操作本机服务，不提交、取消或改动远程计算文件。
 
@@ -34,10 +34,20 @@
    ```
 
    每个仓库的这两个哈希必须相同；不以当时 main 的位置代替 tag。单次获准部署合并提交时，记录并核对获准完整 SHA 与实际 HEAD，不能机械运行上述 tag 示例。记录每步开始、结束和耗时。
-4. 分别按 [后端 README](../README.md#安装) 与 [前端 README](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/blob/v4.8.2/README.md#run-locally) 从获准检出更新各自依赖、构建前端。运行 `'<AG_EXECUTABLE>' --version`；后端与前端分别用各自服务所用 Python 核对实际导入来源、包元数据和运行时 `__version__`，再核对前端网页包版本，均须对应所选目标。部署 v4.8.2 时，上述版本应均为 4.8.2，并须同时记录两仓完整 HEAD。核对 Skills 链接实际指向获准后端的 skills-next，以及前端 --ag 指向该环境。来源或版本不一致时停止核对。
+4. 分别按 [后端 README](../README.md#安装) 与 [前端 README](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/blob/v4.8.2/README.md#run-locally) 核对依赖与构建来源，按本次维护授权更新。运行 `'<AG_EXECUTABLE>' --version`；后端与前端分别用各自服务所用 Python 核对实际导入来源、包元数据和运行时 `__version__`，再核对前端网页包版本，均须对应所选目标。T242 的目标为后端 `4.8.3` 和前端 `4.8.2`，同时记录两仓完整 HEAD。前端沿用已核实来源的 `v4.8.2` 构建，需重建时按本次维护授权执行。核对 Skills 链接实际指向获准后端的 `skills-next`，并核对前端 `--ag` 实际调用该环境。来源或版本不一致时停止核对。
 5. 如需修改配置，先按第 2 节保留原件及变更记录，再按第 6 节设置采样间隔；其他具体配置只依据负责人私用指示。按第 9 节核对两个检出的 hook 和本机词表，全量扫描零命中。
 6. 按第 3 节安装两个 LaunchAgent。先核对 plist 与路径，加载新服务并记录加载时刻；按配置入口逐一执行 `'<AG_EXECUTABLE>' doctor --cluster '<ENTRY>'` 并保存结果，同时开始第 4 节首轮快照计时。出现真实连接错误时停止并报告，不循环重试。
 7. 按第 4 节完成首轮核对；观察时长由负责人在每次部署消息中指定（可以不设），首轮核对与指定的观察期均适用第 5 节停止条件。开发机首轮、指定观察期、原入口回归及私有部署计划中的全部必要验收通过后，负责人再安排无研究写入的研究机维护窗口；研究机也须独立完成 doctor、首轮、观察与前端核对。记录“通过/未通过”，不得把 PR 合并或 tag 创建记为部署完成；新写入格式另按第 11 节启用。
+
+<a id="v483-pair"></a>
+
+### 后端 v4.8.3 与前端 v4.8.2 配对
+
+正式发布后，后端核对 `v4.8.3` tag 及负责人批准的发布合并提交，从完整 Git 检出 editable 安装。前端配套 `v4.8.2`（`aa53c4dea4a736042775c84af22a6732d28fc069`），核对网页构建来源及 `--ag` 指向的后端入口，实测 CLI 应为 `4.8.3`。[发布交接](handoff-v4.md#v483-发布交接)
+
+开发机首轮和指定观察通过后，再安排研究机维护。两台机器各自记录版本、导入、模板、Skills、两层配置及服务证据。客户端审批层核对 `approval_policy`、`approvals_reviewer` 与 `sandbox_mode` 等行为控制项。ag 层按入口核对资源限制、采样间隔、路由、手动提交和取消及自主规则，核对 `approval.cancel_policies` 的启用范围，并离线校验配置。未实测前生产自主规则默认关闭 `reroute`，T239 与 T240 的集群验证在部署后单独授权。服务验收沿用第 4 节的 180 秒首轮和 90 秒心跳要求。[T242 双机核对清单](redesign-tasks/T242-release-v4.8.3-dual-mac-closeout.md#5-双机收尾核对)
+
+回退按第 3 节恢复原服务和相容配置。回退目标为后端 `v4.8.2`（`7d4774b01b038bf7f074ae5b5392e1d7049d2254`）搭配前端 `v4.8.2`。保留已经写入的 Attempt、绑定、预留和研究证据。[v4.8.2 发布交接](handoff-v4.md#v482-发布交接)
 
 <a id="v482-pair"></a>
 
@@ -137,7 +147,7 @@ shasum -a 256 '<RETIRED_BACKUP_FILE>'
 每台电脑保留一个监控 LaunchAgent 和一个操作模式前端 LaunchAgent：
 
 - 监控按 [后端 plist 样例](ops/launchd/local.autogaussian.monitor.plist.example)，直接运行 `ag monitor --watch 30`；旧包装脚本和旧 plist 移入带日期的私有备份目录，不另写包装脚本。
-- 前端按 [前端 plist 样例](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/blob/v4.8.2/docs/ops/launchd/local.autogaussian.frontend.plist.example)，显式启用操作模式，`--ag` 指向获准目标的后端。按样例填写本机 Python、检出、已有 study 根目录与日志位置；只绑定回环地址。其他前端实例先备份启动方式和恢复脚本，再停用。只读模式仍可按需临时使用，不常驻第二个实例。操作模式不代替计算授权：提交按一次性批准/明确长期规则/Mac 点击核对，具体入口的更窄要求仍有效；取消始终由人点击。
+- 前端按 [前端 plist 样例](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/blob/v4.8.2/docs/ops/launchd/local.autogaussian.frontend.plist.example)，显式启用操作模式，`--ag` 指向获准目标的后端。按样例填写本机 Python、检出、已有 study 根目录与日志位置；只绑定回环地址。其他前端实例先备份启动方式和恢复脚本，再停用。只读模式仍可按需临时使用，不常驻第二个实例。前端 `v4.8.2` 发起提交或取消时，负责人在 Mac 系统对话框确认。后端 CLI 的显式授权按各自规则校验，具体入口的更窄要求仍有效。
 
 在临时副本中填写占位符并检查，日志目录事先在本机创建好。日志位置记作 `<MONITOR_STDOUT>`、`<MONITOR_STDERR>`、`<FRONTEND_STDOUT>`、`<FRONTEND_STDERR>`；监控样例虽把 stdout 命名为 jsonl，默认内容是逐行摘要，只有 `--json` 才是完整快照。
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## v4.8.3
+
+本批发布后端 `v4.8.3`，配套前端 `v4.8.2`（`aa53c4dea4a736042775c84af22a6732d28fc069`）。变更覆盖后端 `v4.8.2` 至功能基线 `128013610a70f3e22bc3a78676066d7aeec9c2e5`。正式运行使用发布 tag 的完整 Git 检出和 editable 安装，模板、Skills 与 Git 版本追溯随检出提供。[T242 工单](docs/redesign-tasks/T242-release-v4.8.3-dual-mac-closeout.md) · [配套前端 Release](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/releases/tag/v4.8.2)
+
+### 已合并变更
+
+- **WO02** 恢复过期 SSH mux socket，按操作和失败类别执行有界重试，并合并只读探针。派发结果不确定时保留 UNKNOWN。[#413](https://github.com/anakine800-tech/Auto-Gaussian/pull/413)
+- **T236** 对齐入口的单作业、运行加排队总核数与可选排队核数上限说明。同一调度器和账号的多个入口合并计数，使用共同总上限。[#414](https://github.com/anakine800-tech/Auto-Gaussian/pull/414)
+- **T237** 隔离自主运行中的对象级故障，支持跨唤醒只读核清 UNKNOWN 和 PBS 不完整取回窗口。原 Attempt 的声明与消费仍是核对依据。[#416](https://github.com/anakine800-tech/Auto-Gaussian/pull/416)
+- **T238** 手动 `ag submit --policy` 通过入口对应的 `allowed_nodes` 核验具名目标。放宽输入须由所选规则显式设置 `allow_relaxed = true`，方法口径仍标记为未核验。显式规则无效或不匹配时拒绝提交。[#415](https://github.com/anakine800-tech/Auto-Gaussian/pull/415)
+- **T239** 自主计划和有效规则共同启用轻量排队改投。须核实原作业长期排队且从未启动、无 chk 依赖、授权内目标严格更优并可立即运行。新旧占用叠加核算，新 Attempt 取得确切绑定后才处理旧作业。新派发 UNKNOWN 时只读核清，旧作业取消响应不明时保留 `superseded_cancel_pending`，供后续核对。[#417](https://github.com/anakine800-tech/Auto-Gaussian/pull/417)
+- **T240** 手动 `ag cancel` 默认由负责人在 Mac 点击确认。CLI 可显式选择 `ag approve-cancel` 签发的一次性批准，或独立的 `approval.cancel_policies.<name>`。失效或不匹配的显式授权直接拒绝。取消核对确切作业绑定，永久保留 `.cancel-claim`，结果不明时用 `ag status` 只读核对。[#418](https://github.com/anakine800-tech/Auto-Gaussian/pull/418)
+- **T241** 对齐项目首页、CLI 手册和角色索引。[#419](https://github.com/anakine800-tech/Auto-Gaussian/pull/419)
+
+### 兼容性
+
+已有 Attempt 沿用保存的输入、manifest 与绑定记录。新式绑定交叉核对 manifest、`submission.json` 和状态。历史 PBS Attempt 继续按 `default` 入口及 `status.json` 的确切作业号核验，仍适用手动取消授权。自主动作还须核对本轮计划、有效规则、实际运行版本和归属。切换运行版本前按当前研究的正式记录处理活跃轮次。[CLI 手册](ag/README.md) · [开发手册](docs/DEVELOPING.md#自主运行的实现边界)
+
+前端 `v4.8.2` 沿用本地 study、Attempt 与监控快照的读取，以及已实现的固定 `ag` 命令。网页提交和取消使用 Mac 人工确认。T238 与 T240 的显式授权参数及 T239 的自主改投经后端 CLI 操作。[前端操作接口](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/blob/aa53c4dea4a736042775c84af22a6732d28fc069/README.md#L646)
+
+### 验证与部署
+
+候选的安装与版本、后端和 Skills 测试、wheel/sdist、前端离线配对及敏感扫描结果见 T242 发布 PR。候选 CI 与独立审阅按完整 head 核对。运行机器从获准检出部署，开发机与研究机分别验收两层配置和服务。[运维与回退](docs/OPERATIONS.md#v483-pair) · [发布交接](docs/handoff-v4.md#v483-发布交接)
+
+T237 的 PBS 短窗口取回与落点补查，以及 T238 的具名节点实投仍待各自的获准非研究窗口。T239 与 T240 当前有离线回归和合并 PR 的 CI 证据，两项真实验证经负责人安排在 `v4.8.3` 部署后另行授权执行。**未实测前生产自主规则默认关闭 `reroute`。** [现场验证安排](docs/redesign-tasks/T242-release-v4.8.3-dual-mac-closeout.md#4-正式发布与真实验证时点)
+
 ## v4.8.2
 
 后端 CLI 与前端配套版本均为 4.8.2。本版收入 v4.8.1 之后合并的 T233。后端从固定 tag 的完整 Git 检出以 editable 方式安装，保留同一提交的程序模板、Skills 和计划版本核验所需的 Git 元数据。许可沿用 All Rights Reserved。[后端 Release](https://github.com/anakine800-tech/Auto-Gaussian/releases/tag/v4.8.2) · [前端 Release](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/releases/tag/v4.8.2) · [LICENSE](LICENSE)

@@ -11,7 +11,7 @@ description: 在 ag 新架构中创建、恢复和推进主族闭壳层计算研
 
 自主唤醒从[短卡](references/autonomous-run.md)进入，负责人确认计划时读[字段模板](references/autonomous-plan-template.md)。本轮计划与规则均启用轻量改投时，按短卡巡检并处理已核验的排队作业。其余需要取消时标“需要你看”，简报第一行请负责人按手动取消授权流程处理。已经结束且确认失败的作业可按本轮规则新建 Attempt 补救，同对象同失败最多两次。
 
-v4.8.2 提供绑定计划的 route、prepare、submit 和本地证据写入保护。研究会话开始前要核对本轮授权；发布版本或做完离线演练不产生授权。2026-10-30 的[离线演练记录](references/autonomous-offline-walkthrough.md)和随后 v4.8.0 的[真实验证与监督确认](../../CHANGELOG.md#v480)分别保留。
+v4.8.3 提供绑定计划的 route、prepare、submit 和本地证据写入保护。研究会话开始前要核对本轮授权；发布版本或做完离线演练不产生授权。2026-10-30 的[离线演练记录](references/autonomous-offline-walkthrough.md)和随后 v4.8.0 的[真实验证与监督确认](../../CHANGELOG.md#v480)分别保留。
 
 新建或恢复在 `scnet` 上运行 Gaussian 的研究时，按[研究模板](references/study-md-template.md)的“计算平台与软件许可”填写负责人决定；正式作业前核对正丁烷单点全流程验证记录。
 
