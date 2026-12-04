@@ -20,11 +20,12 @@
 - `autonomy.py`：本地计划/轮次/租约、暂停与恢复、实际提交消费、手动写入登记及最终发布保护。
 - `autonomy_policy.py` / `autonomy_submission.py`：绑定计划的规则/方法核验、全机占用登记与提交/补救证据核对。
 - `_autonomy_store.py`：autonomy 的描述符相对文件操作、短 OS 互斥、追加日志与原子状态；不修复旧日志。
-- `confirm.py`：唯一的 macOS 人工点击确认入口。
+- `confirm.py`：macOS 人工点击确认入口。
+- `approval.py` 分别核验手动提交和手动取消的批准记录及本机规则，独占消费一次性批准。
 - `submit.py`：批次核验、确认、上传、提交及不确定结果处理。
 - `submission.py`：一次性提交绑定及确切作业身份交叉校验。
 - `budget.py`：按入口记录本地 ag 核时预估、预留与结算，保留共享入口未观测核数的核对。
-- `cancel.py`：确认后取消记录中的确切作业，取消声明也只能用一次。
+- `cancel.py`：按手动授权取消确切作业，或在自主排队改投中核验新旧绑定并完成交接。
 - `status.py`：PBS/Slurm 观察、程序完成证据及 unknown 只读核对；保留不完整取回所需的 PBS 首次/最近不活跃观察。
 - `fetch.py`：校验输出大小和哈希，以不覆盖方式发布到本地；显式不完整取回及绑定的独占记录。
 - `monitor.py`：只读采样集群，在本地缓存最新快照和历史。
@@ -32,7 +33,7 @@
 - `capacity.py` / `node_targeting.py`：同节点精确容量判断与 PBS 具名资源切分、绑定及准入。
 - `doctor.py`：只读检查连接、调度器、目录和程序环境。
 - `remote.py`：全部固定远程命令、参数白名单及路径检查；独立的 incomplete_output_observation 在可进入的父目录内区分缺失与无法核实，复用 output_observation 只读操作类别。
-- `transport.py`：SSH/scp、只读传输重试、脱敏及可注入的 Transport 接口。
+- `transport.py`：SSH/scp、只读重试与失效 mux socket 恢复、脱敏及可注入的 Transport 接口。
 - `pbs.py`：PBS 节点与容量解析，供提交和监控共用。
 - `slurm.py`：Slurm 提交、队列和记账输出的严格解析。
 - `render.py`：声明参数校验及 PBS/Slurm 程序脚本渲染。
@@ -82,7 +83,7 @@ SCNet 类末级运行加排队最多 4 个、兜底排队最多 2 个，按全�
 两份半节点位置在重放验证后，再以当前单节点剩余容量核对，避免首份读回导致第二份被误跳过，或外来占用后仍误放行。
 快照未知按实际候选排序阻断：低优先失效不阻已核实的首选，高优先未知不能被跳过；小体系复用非 queue、入口顺序、已有占用、格序的排序，以最靠前的可能占用排名比较。所有原占用、共享账号及全局额度核验保持；评估来源本身的当前节点与比例仍须核实。
 `select_ladder` 的可选 `evaluate_from` 只含 study_key/attempt_id/record_sha256，调用方先核验原 reservation；等价读取/共享别名去重后须唯一匹配原绑定且哈希一致，冲突或多个物理绑定仍拒绝，原 cell/节点/资源/配置由 T186 不可变 recommendation 绑定。不得用 `exclude_ownership` 移除来源占用；仅精确来源豁免同对象快捷拒绝，其他占用及同对象阻断保留。
-评估候选须不同 cell 且按原 main/small 排序严格更优；默认调用及哈希不变。评估结果带 `evaluation_only=True` 和 `evaluate_from`；首个组合不启用取消、停止核验、后继或改投入口，不等待 T187。后续接入评估时，薄适配独立透传参数并在普通 reservation 消费时拒绝此类结果，T187 复用同一算法后另核验立即运行、从未运行且排队六小时、无 chk、归属租约及取消消费等条件。此扩展无新 CLI 参数或警告界面，不执行真实操作。
+评估候选须不同 cell 且按原 main/small 排序严格更优。评估结果带 `evaluation_only=True` 和 `evaluate_from`，仅供判断候选。T239 使用独立核验的改投来源，经标准提交重新核对容量、排序和账号额度。旧 T187 组合只作历史证据。
 路由示例与能力过滤见 [CLI 说明](../ag/README.md#提交阶梯与整节点t185)。2026-10-31 发布的 v4.8.0 记录了 T185/T186 的集成、真实验证及其范围。[发布说明](../CHANGELOG.md#v480)
 
 ### Gaussian 放宽输入的冻结与复核
@@ -143,8 +144,8 @@ Geom=Check/AllCheck、Opt=ReadFC/RCFC 只能使用同 Attempt 的可追溯 chk �
 严格路径原有取向核验保留，不能为减少验证对象而改父 chk 读取或复制机制。
 当前父 chk 机制要求父 Attempt 只有一个程序输入，放宽包含 sidecar，因此放宽 Attempt
 不能作为该机制的父来源；严格父 Attempt 可以被放宽子 Attempt 显式声明。
-旧 `approval.policies` / `--policy` 不绑定本轮计划和方法例外，因此拒绝带放宽标记的 Attempt；
-一次性批准与人工对话框继续使用现有字节核验、摘要和单次提交流程，不添加授权回退。
+手动 `approval.policies.<name>` 须显式配置 `allow_relaxed = true` 才能批准带 `input_validation` 放宽标记的 Attempt。
+手动规则、一次性批准与人工对话框均使用现有字节核验、摘要和单次提交流程。自主放宽输入另核本轮计划与规则。
 T186 放宽接口已接入：计划和有效规则均须允许例外，`verified_files` 重验实际主输入、
 sidecar 与附件；每个 Link1 段仍核验获批收敛下限，方法继续为未核验而非自动匹配。
 Stable 的 relaxed 语法不作本轮扩展；自主 policy 已有的 Stable 拒绝保持原样。
@@ -154,9 +155,9 @@ Stable 的 relaxed 语法不作本轮扩展；自主 policy 已有的 Stable 拒
 
 ## 自主运行的实现边界
 
-[AGENTS 自主运行规则](../AGENTS.md#自主运行)是唯一规则正文；T182 统一文档，T184 实现 `ag autonomy` 的本地计划、租约、暂停、日志和意图计数。手动计算入口仍保留下文流程：`approval.authorize` 的旧长期规则只核对 study、模板、集群、核数和 walltime；`submit.submit` 拒绝具名 PBS 的长期规则；`cancel.cancel` 仍调用 Mac 人工确认。旧 `--policy` 不能据新文档获得自主权限，单独的 autonomy 本地记录也不能授权这些入口。v4.8.2 包含 T186 独立自主参数，调用前须核实本轮显式启用、计划和有效规则。
+[AGENTS 自主运行规则](../AGENTS.md#自主运行)约束每轮的启用与动作。T184 实现本地计划、租约、暂停和日志，T186 接入绑定计划的 prepare、submit 和 route。动作前核对计划与版本、有效期与实际消费、方法口径、节点、路由及唯一运行锁。逐 Attempt 保留提交摘要、授权来源、冻结的输入与上传后的哈希核验。
 
-下节 T186 实现已在动作前核验计划哈希及版本、有效期与实际消费、方法口径、节点与路由选择、唯一运行锁和状态，并保留逐 Attempt 摘要、授权来源、输入字节和上传后哈希核对。具名 PBS 仅放行有效规则中列出的节点；本版关闭自主取消、取消停止证明和改投，取消来源须先显式人工解除；提交批准参数不能用于现有人工 cancel。后端观察发布保护已接入，前端运行中拒绝写操作的接入仍须由对应工单核验。
+T237 接入对象隔离和跨唤醒 UNKNOWN 核清。T239 接入由计划和有效规则共同启用的[轻量排队改投](#t239-轻量排队改投)，自主取消限于该流程中的旧作业交接。T238 手动提交规则和 T240 手动取消授权各有独立入口。后端观察发布保护已接入，前端运行中写入限制的验证须查对应前端记录。
 
 放宽输入的受控例外同样以 [AGENTS](../AGENTS.md#自主运行)为准；T188 组合保存跳过检查及方法口径未核验的事实，仍须逐次提醒。不能把可提交当作科学支持，也不能把本单文档当作启用开关。
 
@@ -170,7 +171,7 @@ Stable 的 relaxed 语法不作本轮扩展；自主 policy 已有的 Stable 拒
 `approval.autonomous_policies.<name>` 与旧 `approval.policies.<name>` 分开。
 自主 prepare/submit 使用 `--autonomous-policy`，并同时要求 `--run`、`--token`、
 `--plan-sha256`、`--object-id`、`--job-class`；缺项或核验失败不回退聊天批准或弹框。
-旧 `--policy` 只选择手动规则，具名 PBS 的手动规则禁令保持不变。一个自主提交调用
+手动 `ag submit --policy` 只读取手动提交规则。一个自主提交调用
 只处理一个 Attempt/对象；连续调用的部分成功仍由每个独立归属和真实消费核对。
 注释示例在 `ag/config.clusters.example.toml`；没有创建或启用真实规则。
 
@@ -225,9 +226,8 @@ prepare 的最终分配、远端建目录、复制父 chk、每次上传、最�
 不可逆边界；暂停不能撤回已发请求。晚到确切响应可补原作业绑定，但不恢复动作资格、
 不倒退已观察到的 running/finished/fetched 状态，也不能重新提交同一 Attempt。
 
-普通 PBS/Slurm 提交和 status/fetch 使用现行正式接口，不依赖 T187、Slurm 版本探针、
-原始实例或绑定提交构造器。旧实验 probe/reroute 归属拒绝用于新动作；UNKNOWN 仍须
-通过确切原作业证据只读找回，或按下述显式人工路径解除；不能自动释放或重提旧 Attempt。
+普通 PBS/Slurm 提交和 status/fetch 使用现行接口。改投只使用 T239 的正式入口和它核实的来源证据。
+UNKNOWN 通过确切原作业证据恢复跟踪，或按本节规则核清。原 Attempt 的声明与消费一直保留。
 
 `start --observe-only` 可观察到期计划，版本/哈希/60 分钟动作及 90 分钟接管限制保留，
 禁止新 prepare/submit/resume/count。status/snapshot/fetch 的观察参数为 `--run`、
@@ -242,7 +242,7 @@ paused 且无有效 lease 方可写。90 分钟接管记录原租约，旧 token
 专属 writer flock 跨实际操作，但不长持全机/study 锁。崩溃登记通过
 `ag autonomy manual-writers --study '<STUDY>'` 查看；只有没有活动 flock 的完整登记
 能由 `release-writer --writer-id '<ID>' --quote '<逐字确认>'` 独占解除。
-这不删除旧记录、不恢复自主、不更改作业/UNKNOWN/预算，不替代人工取消确认。facts 外部 dry-run 不写 study，仍可读取预览。
+旧记录、作业状态与预算均保留。后续启动或取消分别核对各自授权。facts 外部 dry-run 不写 study，仍可读取预览。
 
 同对象同 canonical 失败最多两次补救，必须由前次实际消费及已结束失败证据推导；
 `--failure-class` 只是可选断言，不能省略或改名绕过。TS 正常结束但零虚频或方向不符
@@ -264,7 +264,7 @@ Slurm 的两次提交核数检查也按同一严格证据重新核算：只从�
 匹配 root/study/cluster/account/bundle 的已释放预留，实际核时账本、消费和声明不变。
 当前账号清单中的实际作业仍计核，不把资源释放当作退回核时额度。
 
-取消来源须先由负责人显式执行本地命令：
+将手动已取消的 Attempt 用作自主补救来源，须先由负责人显式执行本地核清命令。符合条件的 UNKNOWN 也可由负责人用此入口核清：
 
 ```sh
 ag autonomy resolve-attempt --study '<STUDY>' --attempt '<ATTEMPT>' --quote '<负责人逐字解除原话>'
@@ -339,24 +339,36 @@ A 失败 → B 豁免 → C 成功 → D 失败时不暂停，成功的非豁免
 实测；科学补救原来源沿不可变链保留，未派发中止不占科学补救额度。未观测 running 不据此改状态，
 普通 fetch 与父 chk 专用复制均不改。本单只做合成回归，不启用自主运行或证明现场通过。
 
-本版不提供自主取消、停止证明或改投入口，也不接受 `--reroute-source`。
-需要这些动作时，对应分支交人处理；唯一 owner 使用现有 `ag autonomy update` 的
-`summary/pending/objects` 记录“需要你看”，保留其他对象，并在 summary 第一行提醒
-负责人在 Mac 上亲手确认取消。自主卡片不调用取消命令。已证明结束失败的新 Attempt
-补救仍按前述两次上限处理；不能把本次删减理解为删除普通失败谱系。
+轻量排队改投之外的取消交给负责人按[手动取消核验顺序](#手动取消核验顺序)处理。唯一 owner 用
+`ag autonomy update` 记录待人处理的分支。已证明结束失败的对象仍按本节的两次上限补救。
 
 `autonomy_submission.audit` 继续只读审计旧手动证据；`autonomy status` 本身不扫描
 全机 reservation，不能把其意图数或未做全局交叉检查的 JSON 当作提交许可。
-跨唤醒快照过期和其他全局运行条件仍按后续入口范围核对。手动 cancel 的每次本地
-声明、journal 和状态发布共用配置锁 → 全机锁 → study 锁；Mac 弹框和网络在短锁外。
-状态观察以最初读取的 status 为发布基线，拒绝慢查询覆盖后来取消/完成状态；
-取消晚到也保留更新的完成或不确定状态。以下为 v4.8.0 发布前的开发验证记录，验证按
+跨唤醒快照过期和其他全局运行条件按现行动作入口核对。状态观察以初始 status 为发布基线，
+避免慢查询覆盖后来取消或完成的状态。以下为 v4.8.0 发布前的开发验证记录，验证按
 [T186 工单](redesign-tasks/T186-plan-bound-submission.md)留存：本地只跑受影响流程，
 全量交 CI，真实验证前对最终组合另跑一次；不做 AST 比对。旧含 T187 组合仅为历史证据。
 首轮审阅回应只交绑定新 head 的增量 diff、逐项答复、红绿证据及修订的未执行真实验证
 草稿，不再重复整份源码包。T188 放宽语法现已补齐 Opt GEDIIS/NoTrust、SCF NoIncFock/NoDIIS、
 IRC GS2/CalcAll、Freq HPModes/SaveNormalModes 八项；最终组合回归与真实验证仍须分别留证，
 语法接入不等于现场通过。监督审阅、真实试点及显式启用完成前不能运行自主计算。
+
+### T239 轻量排队改投
+
+`ag autonomy reroute` 需要本轮有效持有者。确认计划中的 `spec.submission_policy.reroute` 和
+本机 `approval.autonomous_policies.<name>.reroute` 都须配置 `entries`，规则范围可收窄。
+原作业须为本轮已绑定、长期排队且从未启动的作业。新后继采用受支持、严格校验且无 checkpoint 依赖的科学输入，
+保留原模板、方法、时限和谱系，按目标档位重新冻结资源行与脚本。授权名单内的目标须严格更优，并有满足即时运行要求的容量证据。
+新旧作业叠加核算，先按标准流程提交到独立目录，取得新作业的确切绑定后再切换审阅和处理旧作业。
+
+派发前失败时保留旧作业。新派发不确定时用 `ag autonomy reconcile-unknown` 核清；
+已有确切后继、旧作业取消响应不明时保留 `superseded_cancel_pending`。
+后续 `ag autonomy reroute-sweep` 重核新旧绑定及旧实例，按唤醒上限完成交接。
+旧实例已离队时按证据释放并发占用，Slurm 核时继续按终态记账。
+旧计数入口只记录历史意图。长时间停滞类取消仍走[手动入口](#手动取消核验顺序)。
+
+该实现已合并并通过离线测试与 CI，真实集群验证待另行授权。
+[命令、阈值和状态](../ag/README.md#长期排队改投) · [T239 验证边界](redesign-tasks/T239-lightweight-reroute-submit-new-then-cancel-old.md#7-真实环境验证)
 
 ### T216 只读全量核算体检
 
@@ -459,9 +471,11 @@ Slurm 台账在远程写入前预留核数 × walltime，按结束证据结算�
 
 长期规则仅在负责人明确指示后写入本机配置的 `approval.policies.<name>`；study、模板、集群均为明确名单，无通配符。
 使用 `ag submit <ID> ... --policy <name>` 显式选择，核对核数和 walltime 上限；规则不匹配直接拒绝。
-`ag doctor` 的 CLI 输出包含 `approval_policies` 及适用范围。未给 `--approval` 或 `--policy` 时仍走 Mac 对话框，即使配置了匹配的规则也不自动选用。
-两参数互斥，取消不接受它们；`ag cancel` 始终由人点击 Mac 确认。具体配置见 `ag/config.clusters.example.toml`。
-三种提交方式受具体入口与验证对象的更窄要求约束：具名 PBS 不接受长期规则，只接受绑定节点的显式批准或 Mac 对话框；特定验证要求亲手点击时仍须点击。不能用一般提交概述扩大验证授权。
+`ag doctor` 的 CLI 输出包含手动提交的 `approval_policies`。提交的 `--approval` 和 `--policy` 互斥，两者均省略时走 Mac 对话框。
+`allowed_nodes` 按规则中的入口列出精确节点名。有非空名单的入口要求 Attempt 绑定名单中的节点；空名单或省略该入口只允许无定向提交。
+`allow_relaxed` 是手动规则级布尔值，默认 `false`。具名放宽输入同时核对节点和 `allow_relaxed`。
+特定验证对象的更窄授权仍须遵守，包括负责人亲手点击的要求。
+[规则示例](../ag/config.clusters.example.toml) · [手动策略用法](../ag/README.md#具名-pbs-节点与放宽输入的提交授权)
 
 每个实际获授权的提交在 Attempt 中独占保存 `submission-summary.json`（原始摘要、授权来源和 manifest 哈希），journal 追加 `submit_authorization`。
 `submission.json.authorization` 记录 `method`（`approval` / `policy` / `dialog`）、`approval_id` / `policy_name`、`quote`、`rule_sha256`；
@@ -528,6 +542,23 @@ study。符号链接或不符的目录身份会阻断核算。prepare 尚未消�
 `selectable` 表示可申请，`capacity.availability` 表示本次观察到的物理容量。
 作业号和排队状态来自 PBS 接单回执及后续观察，程序开始另查绑定的启动回执。
 
+## 手动取消核验顺序
+
+T240 为 `ag cancel` 提供三条手动授权路径。省略授权选项时由负责人点击 Mac 系统对话框。
+`--approval` 选择 `ag approve-cancel` 生成的最长 24 小时的一次性批准，绑定 study、Attempt、入口和确切作业，
+新式绑定还核对 manifest 哈希。
+`--policy` 选择独立的 `approval.cancel_policies.<name>`，精确匹配 `studies`、`clusters` 和 `allowed_states`，
+并核对 `quote`、`set_at` 和可选的 `expires_at`。显式授权失效或不匹配时直接拒绝。
+
+只读核对确切作业及状态 → 核对授权 → 如适用，独占写取消批准 `.used` → 独占创建永久 `.cancel-claim` → 派发一次。
+`scheduler_residue` 是取消核验使用的状态分类，来自带 `scheduler_residue=true` 的 `finished` 或 `fetched` 记录。
+历史 default PBS 的 `status.json` 作业绑定继续适用。新式绑定仍交叉核对 manifest、submission 与 status。
+本地声明和结果发布遵循配置锁 → 全机锁 → study 锁，人工弹框和调度请求在全机及 study 短锁外。
+取消响应不明时保留声明与审计记录，用 `ag status` 只读核对。迟到的取消回执保留较新的终态或不确定状态。
+
+该实现已合并并通过离线测试与 CI。真实集群验证待后续版本部署并另行授权。
+[CLI 与示例](../ag/README.md#手动取消) · [T240 验证边界](redesign-tasks/T240-manual-cancel-auth.md#7-真实环境验证边界)
+
 ## 状态速查
 
 完整允许迁移见 `state.TRANSITIONS`；状态描述执行证据，不能替代科学审阅。
@@ -543,13 +574,13 @@ study。符号链接或不符的目录身份会阻断核算。prepare 尚未消�
 | interrupted | 无充分完成证据，且作业不活跃或报告异常；PBS 满足入口配置的稳定窗口、不活跃且无回执的两次观察后，可显式 fetch --incomplete。 |
 | finished | 程序退出回执、旧 PBS 完成证据或 Slurm 终态已确认；检查退出码，再 fetch/解析/审阅。 |
 | fetched | 声明输出已取回校验；仍需 facts 和科学审阅。 |
-| cancelled | 已发出经确认的取消；不据此断言程序科学失败或调度记录已经消失。 |
+| cancelled | 调度器已受理经授权的取消请求。作业是否停止仍须独立确认。 |
 | failed_presubmit | 确定未提交成功，如提交前失败或 PBS 明确拒绝；该 Attempt 已消耗，不能再提交。 |
 | unknown | 提交/状态证据不确定；仅只读核对，不能把无记录当作未运行。 |
 
 unknown 经唯一、匹配的作业证据可回到已知状态。唯一名查询没有匹配时，T217B 可从
 同 Attempt 的固定开始回执取得严格 PBS/Slurm 作业号，按冻结提交来源晚到绑定后继续原状态判断；
-多个匹配不使用回执消解歧义。无作业且无回执仍 unknown，交给人按原 resolve-attempt 决定。
+多个匹配不使用回执消解歧义。无作业且无回执时保持 unknown，后续按本节自主核清条件或由负责人核对。
 恢复复用完整 bundle/脚本与入口配置核验、claim/摘要/授权/journal 审计、一次性 submission，
 并用现有固定 metadata 接口逐项复核该目录中冻结输入的大小/SHA-256；本地核验不冒充远端核验。
 该分步读取是当前远端字节观察，不是不可变的历史上传回执或跨文件原子快照。
@@ -629,7 +660,7 @@ Slurm 取回前后均只读核对 squeue 无此作业及 sacct 终态（TIMEOUT�
 暂停由任何会话发布，仅与短操作串行，发布后的新动作检查拒绝；当前持有者仍可在原期限内观察、取回和整理。
 T186 的 submission_guard 在 prepare/submit 边界重查，并按不可变声明/归属核对实际消费；
 本地意图计数不是执行证据。可核验的版本/计划失效会在短事务中记录暂停；
-不能在 `action_guard` 内嵌套调用再次获取锁的 `pause()`。本版自主取消及改投关闭，需要时记录“需要你看”。
+避免在 `action_guard` 内嵌套获取同一把锁。自主取消只走[已绑定改投的交接入口](#t239-轻量排队改投)。
 验证只用临时合成 study、模拟时钟及真实本地子进程；不读取研究数据、不改共享运行环境、不连接集群。
 
 ### T206：study.md 自主摘要发布
@@ -760,7 +791,8 @@ fork 继承保护；子进程引导失败直接退出。边界：这不是 OS �
 也不保证恶意绕过或并发链接替换的安全性。外部命令测试仍须只用临时合成路径；禁止用
 真实用户目录做负向探针。不能因临时 HOME 就声称任意外部程序受保护。
 
-负责人 2026-10-16 决定：开发中只跑相关测试；推送前本地跑一次后端全量 `pytest ag/tests skills-next`，之后以 CI 为准。纯文档改动本地只跑 `skills-next`，其余交给 CI。
+负责人 2026-10-16 决定：开发中只跑相关测试，后端代码变更推送前本地跑一次全量 `pytest ag/tests skills-next`。
+纯文档改动本地跑 `skills-next` 并核对链接和口径。[CI](../.github/workflows/ag-tests.yml)运行公开扫描、`ag/tests` 和 `skills-next` 测试。
 前端首次开 PR 和合并前跑全部浏览器测试；复测只跑受影响部分加构建，前提是 rebase 没有带进其他前端改动。跨页面的完整集成回归只在发版前做一次。测试通过不能代替合并前的真实验证。
 
 ### 本地证据与签字
@@ -843,7 +875,7 @@ git diff --cached --check
 | 涉及 remote、submit、cancel、status、fetch 的代码 | 监督方审阅通过后再合并 | 新增远程命令须写明防的是哪个事故 |
 | 卡片与 Skills 修改 | 监督方审阅 | 卡片一致性测试必须通过 |
 | 真实计算的提交 | 负责人批准；ag 逐项核对 | 手动模式保留一次性批准记录、显式长期规则或 Mac 人工点击；自主模式须满足 [AGENTS](../AGENTS.md#自主运行)启用前提，旧规则不赋权；具体对象的更窄限制仍有效 |
-| 真实计算的取消 | 手动模式由负责人在 Mac 上亲手点击 | 当前 cancel 不接受提交批准参数；未来自主例外仅按 [AGENTS](../AGENTS.md#自主运行)实现并验证，其他取消仍不得代点或绕过 |
+| 真实计算的取消 | 负责人批准，ag 核对绑定和授权 | 手动取消使用点击确认、独立一次性批准或独立本机规则。自主取消限于已授权的轻量改投交接。 |
 | 科学签字（机理假设、结构、代表构象集合、最终结果） | 负责人 | 签字前先生成证据清单 |
 | 计算平台与软件许可的科研用途认定 | 负责人 | 记入 study.md |
 | 创建 tag 和 release | 负责人在 GitHub 网页操作 | 版本号与 CHANGELOG 先经 PR 合并 |
