@@ -1,5 +1,11 @@
 # 当前开发与运维交接
 
+## v4.8.3 发布交接
+
+T242 准备后端 `v4.8.3`，配套已发布的前端 `v4.8.2`（`aa53c4dea4a736042775c84af22a6732d28fc069`）。后端功能基线为 `128013610a70f3e22bc3a78676066d7aeec9c2e5`。发布 PR 保留独立审阅及 CI 对应的完整候选 head。负责人合并后，核对发布目标的树与受测树，再由负责人创建 tag 和 Release，记录实际发布提交及链接。[发布说明](../CHANGELOG.md#v483) · [前端 Release](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/releases/tag/v4.8.2)
+
+两台机器在各自获准窗口核对后端实际导入及前端绑定的 `ag`，分别保存客户端审批、ag 配置与服务证据。开发机完成首轮及指定观察后再安排研究机。回退入口为后端 `v4.8.2` 搭配前端 `v4.8.2`。T239 和 T240 真实验证在部署后另行授权，未实测前生产自主规则默认关闭 `reroute`。[双机核对清单](redesign-tasks/T242-release-v4.8.3-dual-mac-closeout.md#5-双机收尾核对) · [运维步骤](OPERATIONS.md#v483-pair)
+
 ## v4.8.2 发布交接
 
 后端 T234 与前端 T235 同号配对。分别检出各仓的 `v4.8.2` tag。后端从完整 Git 检出以 editable 方式安装，供自主计划核验实际导入的提交与源码状态；模板和 Skills 随检出提供。[后端 Release](https://github.com/anakine800-tech/Auto-Gaussian/releases/tag/v4.8.2) · [前端 Release](https://github.com/anakine800-tech/Auto-Gaussian-Frontend/releases/tag/v4.8.2)
@@ -61,9 +67,9 @@
 
 ## 架构速览
 
-- `ag/`：CLI 与本地工具。远程只执行固定命令；提交核对一次性批准、明确选择的长期规则或 Mac 人工点击，具体入口/验证的更窄要求保留；取消始终由人点击；每个 Attempt 只能提交一次。
+- `ag/`：CLI 与本地工具。远程执行已审阅的固定命令。手动提交与取消各有独立的显式授权入口，默认使用 Mac 人工点击确认。每个 Attempt 只能提交一次，取消绑定确切作业。具体入口与验证的更窄要求仍有效。[手动取消授权](DEVELOPING.md#手动取消核验顺序)
 - `skills-next/`：study 编排、计算卡片，以及结构、文献等 Skill；方法和基组只在 `acceptance-methods.md` 定义。
-- 前端（独立仓库）：省略 `--enable-actions` 时只读查看 study、3D 和监控；标准部署显式启用操作模式，并核对 `--ag` 后端路径。操作模式不代替 ag 授权核对，不推定前端支持每个 CLI 授权参数；取消仍须人点击。字段兼容性核对范围见 [README](../README.md#前端)。
+- 前端（独立仓库）：省略 `--enable-actions` 时只读查看 study、3D 和监控；标准部署显式启用操作模式，并核对 `--ag` 后端路径。前端 `v4.8.2` 通过固定命令发起提交或取消，由 ag 请求 Mac 人工确认。字段兼容性核对范围见 [README](../README.md#前端)。
 - 集群：支持 PBS/Torque 和 Slurm；核数额度和程序环境以本机配置及实际核验为准。
 - study 数据全部在仓库外；工程检查不读取或改写研究证据。
 
