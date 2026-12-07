@@ -139,7 +139,9 @@ def test_cli_fetch_publishes_formchk_zip_and_skips_facts(cfg, parent, monkeypatc
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='PBS program uses GNU realpath and ln')
 @pytest.mark.parametrize('mode', ['success', 'bad-checkpoint', 'converter-error', 'existing-archive'])
 def test_rendered_converter_runs_and_never_overwrites(cfg, parent, mode):
-    if not all(shutil.which(tool) for tool in ('zip', 'unzip', 'sha256sum')):
+    # The CI PATH can contain the real user's bin directories.
+    system_path = os.defpath
+    if not all(shutil.which(tool, path=system_path) for tool in ('zip', 'unzip', 'sha256sum')):
         pytest.skip('ZIP, unzip and sha256sum required for local shell test')
     p, m = prepare_conversion(cfg, parent)
     work = Path(remote.attempt_dir(cfg, m))
@@ -154,7 +156,7 @@ def test_rendered_converter_runs_and_never_overwrites(cfg, parent, mode):
     target = work / 'parent_fchk.zip'
     if mode == 'existing-archive':
         target.write_bytes(b'keep existing')
-    env = dict(os.environ, PBS_O_WORKDIR=str(work), PBS_JOBID='43.fixture')
+    env = dict(os.environ, PATH=system_path, PBS_O_WORKDIR=str(work), PBS_JOBID='43.fixture')
     cmd = ['sh', str(p / 'inputs/job.pbs')]
     result = subprocess.run(cmd, env=env, capture_output=True, check=False)
     assert (work / 'parent.chk').read_bytes() == original
