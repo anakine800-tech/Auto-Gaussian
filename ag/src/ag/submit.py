@@ -727,6 +727,10 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             if 'parent_chk' in m:
                 parent = parent_chk.resolve(cfg, m, jobs)
                 observed = metadata(transport, cfg, parent, m['parent_chk']['source_name'], checkpoint=True)
+                if m['template'] == 'formchk':
+                    from ag.formchk import SHA_PARAMETER
+                    if observed[1] != m['template_params'][SHA_PARAMETER]:
+                        raise ValueError('FormChk source SHA-256 differs from the frozen checkpoint')
                 attachments[path.name] = (parent, observed)
         running, queued = (slurm.core_breakdown(jobs, username) if is_slurm else status.core_breakdown(jobs, username))
         if is_slurm:

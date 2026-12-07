@@ -455,7 +455,7 @@ def validate_cluster(cfg):
         cfg['scheduler'] = {'queue': cfg['queue']}
     allowed = cfg.get('allowed_templates')
     gaussian_only = (isinstance(allowed, list) and bool(allowed)
-                     and all(t in ('gaussian', 'gaussian-cp') for t in allowed))
+                     and all(t in ('gaussian', 'gaussian-cp', 'formchk') for t in allowed))
     has_xtb = 'xtb' in cfg['programs']
     if not has_xtb and not gaussian_only:
         raise ConfigError('programs.xtb.root is required unless allowed_templates contains only Gaussian templates')

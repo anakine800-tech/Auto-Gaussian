@@ -204,6 +204,8 @@ def core_command(args):
                                      add_missing=args.add_missing, incomplete=getattr(args, 'incomplete', False), **options)
                 skip = ('add-missing' if args.add_missing else
                         'no-facts' if getattr(args, 'no_facts', False) else None)
+                if skip is None and attempt.read_manifest(path)['template'] == 'formchk':
+                    skip = 'checkpoint-conversion'
                 result['facts'] = fetch.auto_facts(path, skip=skip, **options)
         else:
             result = cancel.cancel(cfg, attempt.find(cfg, args.id), transport,
@@ -279,8 +281,8 @@ def register(subparsers):
                            help='Confirm authentication or host-key configuration has been repaired')
         elif name == 'prepare':
             p.add_argument('--study', required=True)
-            p.add_argument('--template', choices=('gaussian', 'gaussian-cp', 'xtb', 'crest', 'multiwfn'), required=True)
-            p.add_argument('--input', help='Program input; omit for Multiwfn IGMH')
+            p.add_argument('--template', choices=('gaussian', 'gaussian-cp', 'xtb', 'crest', 'multiwfn', 'formchk'), required=True)
+            p.add_argument('--input', help='Program input; omit for Multiwfn IGMH or FormChk')
             p.add_argument('--relaxed-input', action='store_true',
                            help='Gaussian only: accept controlled advanced syntax; method remains unverified')
             p.add_argument('--include-file', action='append', default=[], metavar='PATH',
@@ -300,7 +302,8 @@ def register(subparsers):
                            metavar='文献先例/本课题既有方案/兜底方法',
                            help='文献先例：DOI 及位置；本课题既有方案：来源，且声明不是文献先例、精度未经验证；兜底方法：明确声明')
             p.add_argument('--parent', action='append', default=[])
-            p.add_argument('--parent-chk', help='Completed parent Attempt ID:checkpoint filename')
+            p.add_argument('--parent-chk', help='Parent Attempt ID:checkpoint filename; '
+                           'FormChk also accepts a verified cancelled parent')
             p.add_argument('--relation', action='append', default=[])
             p.add_argument('--param', action='append', default=[], help='Template option, e.g. --param=--gfn=2 or --param=--quick')
         elif name in ('approve', 'approve-cancel'):

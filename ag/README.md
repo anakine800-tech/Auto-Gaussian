@@ -1129,6 +1129,36 @@ ag asm summary --study '<STUDY_DIR>' --definition analyses/asm-definition.json \
 所有文件限同一 study，输出独占创建。只用电子能，不含零点能、热校正或 BSSE 校正，
 不判断选择性来源。定义、公式及几何哈希的间接证据绑定见 [ag-asm/1](../docs/ag-asm-1.md)。
 
+## 独立转换 Gaussian 检查点
+
+`formchk` 在 PBS 子作业内运行 Gaussian 16 的转换工具，取回包含 `parent.fchk` 的
+`parent_fchk.zip`。该模板是手动后处理入口。集群配置中若有 `allowed_templates`，
+须显式允许 `formchk`。具名 PBS 仍使用 `ag nodes` 核对目标节点、比例和资源档。
+
+先核对本地保全检查点的 SHA-256，再用于准备转换。将下例中的占位符替换为真实值。
+
+```sh
+ag prepare --study STUDY --template formchk --cluster CLUSTER --tier mini \
+  --walltime 00:30:00 --label export-fchk \
+  --parent PARENT --relation checkpoint_export --parent-chk PARENT:source.chk \
+  --param=--source-sha256=SHA256 --method-basis '转换已有 Gaussian 波函数'
+```
+
+具名 PBS 在上述命令另外指定 `--target-node NODE --node-fraction 1/4`，并选择与该选项
+匹配的资源档。父作业必须是同 study、同集群的 Gaussian Attempt，文件名必须匹配冻结输入
+中的 `%chk`。已取消的父作业也可用于转换，提交检查要求确切作业号已离队且实际文件哈希
+与冻结值一致。按照正常确认流程提交后处理 Attempt。
+
+```sh
+ag submit CHILD
+ag status CHILD
+ag fetch CHILD
+```
+
+`ag fetch` 在子 Attempt 的 `outputs/` 保存 ZIP、`formchk.out` 和 `job.pbs.out`，
+并核对传输前后的哈希。解压后按研究需要验证 FCHK 中的能量、轨道系数和密度。转换成功
+只代表已导出文件，尤其是原计算中断时，应独立检查所需字段。
+
 ## Multiwfn 非共价相互作用分析
 
 `ag prepare --template multiwfn --analysis igm|igmh --grid low|medium|high --fragments <CSV>`

@@ -10,7 +10,7 @@ TEMPLATES = Path(__file__).resolve().parents[2] / 'templates'
 
 
 def declaration(name):
-    if name not in ('gaussian', 'gaussian-cp', 'xtb', 'crest', 'multiwfn'):
+    if name not in ('gaussian', 'gaussian-cp', 'xtb', 'crest', 'multiwfn', 'formchk'):
         raise ValueError('Unknown program template')
     with (TEMPLATES / f'{name}.toml').open('rb') as handle:
         return tomllib.load(handle)
@@ -27,6 +27,8 @@ def parameters(name, values):
             valid = value in spec
         elif spec == 'flag':
             valid = value == ''
+        elif spec == 'sha256':
+            valid = isinstance(value, str) and bool(re.fullmatch(r'[0-9a-f]{64}', value))
         elif spec in ('integer', 'nonnegative_integer'):
             valid = bool(re.fullmatch(r'-?\d+', value))
             if valid and spec == 'nonnegative_integer':
@@ -63,13 +65,18 @@ def render(cfg, manifest, input_name):
         p = parameters('crest', {k: v for k, v in m['template_params'].items() if k != '--mdopt'})
     if m['template'] == 'multiwfn' and (m.get('cluster') != 'default' or m.get('scheduler') != 'pbs'):
         raise ValueError('Multiwfn is supported only on default PBS')
+    if m['template'] == 'formchk' and m.get('scheduler') != 'pbs':
+        raise ValueError('FormChk is supported only on PBS')
     work = attempt_dir(cfg, m)
     values = {key: shlex.quote(str(value)) for key, value in dict(
         allowed_root=cfg['remote']['ag_root'], work_dir=work,
         cores=m['cores'], input_name=input_name,
         log_name=Path(input_name).stem + '.log').items()}
-    if m['template'] in ('gaussian', 'gaussian-cp', 'multiwfn'):
+    if m['template'] in ('gaussian', 'gaussian-cp', 'multiwfn', 'formchk'):
         values['g16root'] = shlex.quote(cfg['programs']['gaussian']['g16root'])
+    if m['template'] == 'formchk':
+        from ag.formchk import SHA_PARAMETER
+        values['expected_chk'] = shlex.quote(m['template_params'][SHA_PARAMETER])
     if m['template'] in ('xtb', 'crest'):
         values.update(xtb_bin=shlex.quote(cfg['programs']['xtb']['root'] + '/bin'),
                       xtb_share=shlex.quote(cfg['programs']['xtb']['root'] + '/share/xtb'))

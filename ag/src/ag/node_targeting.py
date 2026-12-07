@@ -15,6 +15,7 @@ from ag.transport import require_ok
 
 # Append the whole node without changing existing option order or the default.
 FRACTIONS = ('1/2', '1/4', '1')
+TARGETED_TEMPLATES = ('gaussian', 'formchk')
 _EMPTY_QUEUE_UNKNOWN = 'Site requires an empty node; target queue waiting requests could not be excluded'
 
 # Reviewed T145 guard: exact nodefile names/count, before ANY executable body.
@@ -443,8 +444,8 @@ def prepare(cfg, cluster, template, tier, target, fraction):
         if target is not None or fraction is not None:
             raise ValueError('Node selection requires an opted-in PBS entry')
         return None
-    if template != 'gaussian':
-        raise ValueError('Node targeting initially supports only Gaussian')
+    if template not in TARGETED_TEMPLATES:
+        raise ValueError('Node targeting supports only Gaussian and FormChk')
     allowed(selected, target)
     fraction = fraction or '1/2'
     rows = candidates(cfg, cluster)['nodes']
@@ -467,7 +468,7 @@ def validate_binding(cfg, m):
             raise ValueError('Explicit target node is required; no generic PBS fallback')
         return
     if (not isinstance(binding, dict) or set(binding) != {'name', 'fraction', 'slots', 'queue'}
-            or m.get('scheduler') != 'pbs' or m['template'] != 'gaussian'):
+            or m.get('scheduler') != 'pbs' or m['template'] not in TARGETED_TEMPLATES):
         raise ValueError('Invalid immutable node binding')
     allowed(cfg, binding['name'])
     if binding['queue'] != cfg['scheduler']['queue']:

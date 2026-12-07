@@ -248,6 +248,9 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
             raise ValueError('Use --analysis and --grid, not custom Multiwfn parameters')
         params = {'--analysis': analysis, '--grid': grid}
         name, data = None, None
+    elif template == 'formchk':
+        if scheduler_kind(cfg) != 'pbs' or parent_chk is None or input_path is not None:
+            raise ValueError('FormChk requires PBS and --parent-chk, without --input')
     else:
         if input_path is None:
             raise ValueError('--input is required for this template')
@@ -292,6 +295,11 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
         science, nci_files = prepare_inputs(cfg, params, input_path, fragments, attachment, cores=resource['cores'])
         name = 'ensemble.xyz' if analysis == 'igm' else 'parent-context.json'
         data = nci_files[name]
+    elif template == 'formchk':
+        from ag import formchk
+        parent = read_manifest(find(cfg, attachment['attempt_id']))
+        name = formchk.INPUT
+        science, data = formchk.inputs(parent, attachment, params)
     elif template == 'gaussian-cp':
         if source.suffix.lower() != '.gjf' or fragments is None:
             raise ValueError('gaussian-cp requires a .gjf input and --fragments CSV')
@@ -492,6 +500,17 @@ def verified_files(cfg, path, manifest):
         if 'parent_chk' in m:
             from ag.parent_chk import resolve
             resolve(cfg, m)
+        return files
+    if m['template'] == 'formchk':
+        from ag import formchk
+        from ag.parent_chk import resolve
+        parent = resolve(cfg, m)
+        science, data = formchk.inputs(parent, m['parent_chk'], m['template_params'])
+        if dict(science, method_basis=m['science']['method_basis']) != m['science']:
+            raise ValueError('FormChk preview differs from the frozen parent')
+        expected = {formchk.INPUT: data, script: render.render(cfg, m, formchk.INPUT).encode()}
+        if files != expected:
+            raise ValueError('FormChk inputs differ from the reviewed template or parent checkpoint')
         return files
     names = set(files) - {script}
     if m['template'] == 'gaussian-cp':
