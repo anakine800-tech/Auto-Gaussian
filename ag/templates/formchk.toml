@@ -1,0 +1,5 @@
+outputs = ["formchk.out", "job.pbs.out", "parent_fchk.zip"]
+completion = "AG_FORMCHK_COMPLETE"
+
+[parameters]
+"--source-sha256" = "sha256"

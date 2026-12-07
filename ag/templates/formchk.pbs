@@ -1,0 +1,21 @@
+export g16root=$g16root
+export GAUSS_EXEDIR="$$g16root"
+export LD_LIBRARY_PATH="$$GAUSS_EXEDIR:$${LD_LIBRARY_PATH:-}"
+expected_chk=$expected_chk
+
+ag_convert_checkpoint() {
+    test ! -L parent.chk && test -f parent.chk && test -s parent.chk || return 44
+    printf '%s  parent.chk\n' "$$expected_chk" | sha256sum --check --status || return 45
+    "$$GAUSS_EXEDIR/formchk" parent.chk "$$scratch/parent.fchk" || return
+    test ! -L "$$scratch/parent.fchk" && test -f "$$scratch/parent.fchk" \
+        && test -s "$$scratch/parent.fchk" || return 44
+    printf '%s  parent.chk\n' "$$expected_chk" | sha256sum --check --status || return 45
+    ( cd -- "$$scratch" && zip -q -9 parent_fchk.zip parent.fchk \
+        && unzip -tqq parent_fchk.zip ) || return
+    ln -T -- "$$scratch/parent_fchk.zip" parent_fchk.zip || return
+    printf '%s\n' AG_FORMCHK_COMPLETE
+}
+
+test ! -e formchk.out && test ! -L formchk.out || exit 44
+test ! -e parent_fchk.zip && test ! -L parent_fchk.zip || exit 44
+ag_run ag_convert_checkpoint > formchk.out 2>&1

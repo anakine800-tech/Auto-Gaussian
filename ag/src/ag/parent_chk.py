@@ -7,13 +7,14 @@ from ag.config import for_manifest
 from ag.gaussian_input import FORCE_CONSTANT_READER
 
 
-def _parent(cfg, parent_id, source_name):
+def _parent(cfg, parent_id, source_name, *, conversion=False):
     path = attempt.find(cfg, parent_id)
     manifest = attempt.read_manifest(path)
     current = state.read(path)
     from ag.fetch import incomplete_record
     incomplete = incomplete_record(path)
     if (current['state'] not in ('finished', 'fetched')
+            and not (conversion and current['state'] == 'cancelled')
             and not (current['state'] == 'interrupted' and incomplete is not None)):
         raise ValueError('Parent chk requires a finished or fetched Attempt')
     if manifest.get('cluster', 'default') != cfg.get('_cluster', 'default'):
@@ -44,12 +45,12 @@ def _parent(cfg, parent_id, source_name):
 
 
 def declare(cfg, study, template, parents, value):
-    if template not in ('gaussian', 'multiwfn'):
-        raise ValueError('--parent-chk requires the gaussian or multiwfn template')
+    if template not in ('gaussian', 'multiwfn', 'formchk'):
+        raise ValueError('--parent-chk requires the gaussian, multiwfn or formchk template')
     parent_id, separator, name = value.partition(':')
     if not separator or parent_id not in [p['attempt_id'] for p in parents]:
         raise ValueError('--parent-chk must also appear in --parent')
-    parent, _ = _parent(cfg, parent_id, name)
+    parent, _ = _parent(cfg, parent_id, name, conversion=template == 'formchk')
     if parent['study_id'] != study.name:
         raise ValueError('Parent must belong to this study')
     return dict(attempt_id=parent_id, source_name=name, target_name='parent.chk',
@@ -112,11 +113,12 @@ def resolve(cfg, child, jobs=None):
     attachment = child['parent_chk']
     if set(attachment) != {'attempt_id', 'source_name', 'target_name', 'cluster'}:
         raise ValueError('Invalid parent chk declaration')
-    if child['template'] not in ('gaussian', 'multiwfn') or attachment['target_name'] != 'parent.chk':
-        raise ValueError('Only Gaussian or Multiwfn parent.chk attachments are supported')
+    if child['template'] not in ('gaussian', 'multiwfn', 'formchk') or attachment['target_name'] != 'parent.chk':
+        raise ValueError('Unsupported parent.chk attachment')
     if attachment['attempt_id'] not in [p['attempt_id'] for p in child['parents']]:
         raise ValueError('Parent chk must also appear in --parent')
-    parent, job = _parent(cfg, attachment['attempt_id'], attachment['source_name'])
+    parent, job = _parent(cfg, attachment['attempt_id'], attachment['source_name'],
+                          conversion=child['template'] == 'formchk')
     if parent['study_id'] != child['study_id'] or parent['attempt_id'] == child['attempt_id']:
         raise ValueError('Expected a distinct parent in the same study')
     if not (parent.get('cluster', 'default') == child.get('cluster', 'default') == attachment['cluster'] == cfg['_cluster']):

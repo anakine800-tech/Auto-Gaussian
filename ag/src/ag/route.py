@@ -13,7 +13,7 @@ from ag.capacity import assess
 from ag.study import identifier
 
 
-TEMPLATES = ('gaussian', 'gaussian-cp', 'multiwfn', 'crest', 'xtb')
+TEMPLATES = ('gaussian', 'gaussian-cp', 'multiwfn', 'crest', 'xtb', 'formchk')
 TIERS = RESOURCE_TIERS
 UNKNOWN = '快照非最新或缺字段'
 READY, FULL, DENIED = '快照下容量足够', '需排队或容量未知', '不允许'
@@ -201,6 +201,8 @@ def _enabled(selected, template):
     programs = selected.get('programs', {})
     if template in ('gaussian', 'gaussian-cp'):
         return bool(programs.get('gaussian', {}).get('g16root'))
+    if template == 'formchk':
+        return scheduler_kind(selected) == 'pbs' and bool(programs.get('gaussian', {}).get('g16root'))
     if template == 'multiwfn':
         # Preserve the existing renderer restriction; advice cannot enable a template.
         return (selected['_cluster'] == 'default' and scheduler_kind(selected) == 'pbs'
@@ -285,17 +287,17 @@ def _suggest(cfg, template, tier, study=None, *, walltime=None, now=None):
                     reasons.append('已有他人排队作业')
             capacity = assess(cfg, name, tier, now=now)
             if 'node_targeting' in selected:
-                from ag.node_targeting import candidates
+                from ag.node_targeting import candidates, TARGETED_TEMPLATES
                 targets = candidates(cfg, name, now=now)
                 row['node_candidates'] = targets
                 row['notes'].append('必须明确选择并确认目标节点；排序不授权自动选择')
                 matches = [(n, o) for n in targets['nodes']
                            if n.get('selectable', n['status'] == 'available')
                            for o in n['options'] if o['tier'] == tier and o.get('selectable', True)]
-                if template != 'gaussian' or not matches:
+                if template not in TARGETED_TEMPLATES or not matches:
                     row['specification_allowed'] = False
                     remaining = selected['node_targeting'].get('occupied_policy', {}).get('remaining_nodes', [])
-                    if template == 'gaussian' and remaining:
+                    if template in TARGETED_TEMPLATES and remaining:
                         reasons.extend(f"{n['name']}: {o['selectable_reason']}" for n in targets['nodes']
                                        if n['name'] in remaining for o in n['options']
                                        if o['cores'] == cores and o['mem_gb'] == memory and not o['selectable'])
