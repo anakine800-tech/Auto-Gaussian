@@ -77,6 +77,7 @@ def render(cfg, manifest, input_name):
     if m['template'] == 'formchk':
         from ag.formchk import SHA_PARAMETER
         values['expected_chk'] = shlex.quote(m['template_params'][SHA_PARAMETER])
+        values['fchk_validator'] = shlex.quote((TEMPLATES / 'formchk_validate.py').read_text())
     if m['template'] in ('xtb', 'crest'):
         values.update(xtb_bin=shlex.quote(cfg['programs']['xtb']['root'] + '/bin'),
                       xtb_share=shlex.quote(cfg['programs']['xtb']['root'] + '/share/xtb'))
