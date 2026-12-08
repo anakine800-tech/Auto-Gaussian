@@ -3,12 +3,13 @@ import argparse
 from contextlib import contextmanager
 from importlib import import_module
 import json
+from pathlib import Path
 import sys
 from ag import __version__
 from ag.config import load_config, select_cluster, for_manifest, RESOURCE_TIERS
 
 
-CONFIG_COMMANDS = ('init', 'prepare', 'approve', 'approve-cancel', 'submit', 'status', 'fetch', 'snapshot',
+CONFIG_COMMANDS = ('pbs-retirement', 'init', 'prepare', 'approve', 'approve-cancel', 'submit', 'status', 'fetch', 'snapshot',
                    'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes')
 
 
@@ -115,6 +116,10 @@ def core_command(args):
     elif command == 'nodes':
         from ag.node_targeting import candidates
         result = candidates(cfg, args.cluster)
+    elif command == 'pbs-retirement':
+        from ag import pbs_retirement
+        assertions = json.loads(Path(args.assertions).read_bytes()) if args.assertions else dict(manual=[], departed=[])
+        result = pbs_retirement.review(cfg, args.group, assertions, seal=args.seal_sha256, quote=args.quote)
     elif command == 'init':
         result = study.init(cfg, args.directory)
     elif command == 'approve':
@@ -242,6 +247,11 @@ def register(subparsers):
             p.add_argument('--plan-sha256', help='Confirmed plan hash; plan expiry alone does not block observation')
         if name in ('prepare', 'doctor', 'nodes'):
             p.add_argument('--cluster', default='default')
+        if name == 'pbs-retirement':
+            p.add_argument('--group', required=True, help='Exact manual writer registration group')
+            p.add_argument('--assertions', help='Local JSON with reviewed external bindings and departed IDs')
+            p.add_argument('--seal-sha256', help='SHA-256 from the reviewed proposal')
+            p.add_argument('--quote', help='Verbatim owner approval of this retirement')
         if name == 'init':
             p.add_argument('directory')
         elif name == 'clusters':

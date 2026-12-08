@@ -1,0 +1,364 @@
+"""Retire a closed manual PBS cohort using original evidence and current account censuses."""
+from datetime import datetime, timezone
+from hashlib import sha256
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+
+from ag import _autonomy_store as disk, _study_directory, approval, attempt, config
+from ag import autonomy_submission as records, node_targeting, pbs, remote, status, study
+from ag.transport import SSHTransport, require_ok
+
+
+REGISTRY = 'pbs-retirements'
+SCHEMA = 'ag-pbs-live-census-retirement/1'
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _hex(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def _tree(path, reads, root=None):
+    """Bind every directory entry to its kernel identity, including later additions."""
+    root = path if root is None else root
+    handle = disk.directory(path)
+    try:
+        reads.directory(path, handle)
+        yield [str(path.relative_to(root)), *records._fingerprint(os.fstat(handle))]
+        for name in sorted(os.listdir(handle)):
+            child = path / name
+            info = os.stat(name, dir_fd=handle, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                yield from _tree(child, reads, root)
+            else:
+                _require(stat.S_ISREG(info.st_mode), 'Retired study contains a link or special file')
+                fingerprint = records._fingerprint(info)
+                reads.remember(child, fingerprint, fingerprint)
+                yield [str(child.relative_to(root)), *fingerprint]
+    finally:
+        os.close(handle)
+
+
+def _scope(path, live, originals, submitted, *, expected_directory=None):
+    reads = records._CAPTURE_READS.get()
+    bucket = Path.home() / '.config/ag/manual-writers' / live['study_key']
+    writers = []
+    with disk.manual_writers(live['study_key']) as store:
+        reads.directory(bucket, store.fd)
+        names = set(os.listdir(store.fd))
+        expected = set()
+        for source, (digest, _) in sorted(originals.items()):
+            _require(source.parent == bucket and source.name.endswith('.claim.json'),
+                     'Retirement requires an original manual writer cohort')
+            relative = source.name.removesuffix('.claim.json')
+            close = relative + '.complete.json'
+            expected.update((source.name, close))
+            claim_bytes = records._read_file(source)
+            completed_bytes = records._read_file(bucket / close)
+            completion = records._json(completed_bytes)
+            _require(sha256(claim_bytes).hexdigest() == digest
+                     and completion.get('writer_id') == relative
+                     and completion.get('claim_sha256') == digest, 'Historical writer pair differs')
+            writers.append(dict(id=relative, claim_sha256=digest,
+                                complete_sha256=sha256(completed_bytes).hexdigest()))
+        _require(writers and names == expected, 'Historical writer cohort is incomplete or has new records')
+
+    fingerprint = approval.digest(list(_tree(path, reads)))
+    _require(expected_directory is None or fingerprint == expected_directory, 'Retired study directory changed')
+    jobs = []
+    for folder in sorted((path / 'attempts').iterdir()):
+        if folder.name.startswith('.') and not folder.is_dir():
+            continue  # Sequence files are included in the directory fingerprint.
+        raw, m = records._manifest_bytes(folder)
+        _, state, job = attempt.local_record(folder)
+        if job is None:
+            _require(state['state'] == 'prepared' and not os.path.lexists(folder / '.submit-claim'),
+                     'Historical study has dispatch without an exact job binding')
+            continue
+        _require(folder.name in submitted and m.get('scheduler') == 'pbs'
+                 and state['state'] in ('finished', 'fetched', 'cancelled', 'failed'),
+                 'Historical study has an unproven or nonterminal dispatch')
+        b = records._read_file(folder / 'submission.json')
+        jobs.append(dict(attempt=folder.name, cluster=m['cluster'], job_id=pbs.full_job_id(job),
+                         job_name=m['pbs_job_name'], manifest_sha256=sha256(raw).hexdigest(),
+                         submission_sha256=sha256(b).hexdigest()))
+    _require(jobs and {item['attempt'] for item in jobs} == submitted
+             and len({(item['cluster'], item['job_id']) for item in jobs}) == len(jobs),
+             'Historical dispatch list does not cover the original submissions exactly')
+    return dict(study_path=str(path), identity=live, directory_sha256=fingerprint, writers=writers, jobs=jobs)
+
+
+def _sites(cfg, scope):
+    result = {}
+    for item in scope['jobs']:
+        name = item['cluster']
+        selected = config.select_cluster(cfg, name)
+        server = item['job_id'].partition('.')[2]
+        _require(config.scheduler_kind(selected) == 'pbs' and pbs.ordinary_server_job(item['job_id'], server),
+                 'Historical job has no exact PBS server binding')
+        allowed = node_targeting.account_servers(selected)
+        _require(not allowed or allowed == {server}, 'Historical PBS server identity has changed')
+        identity = dict(account_sha256=records.account_identity(selected), server=server,
+                        ag_root=selected['remote']['ag_root'])
+        _require(name not in result or result[name] == identity, 'Conflicting historical PBS account bindings')
+        result[name] = identity
+    return result
+
+
+def _path(raw):
+    _require(isinstance(raw, str) and raw, 'PBS path attribution is missing')
+    path = raw if raw.startswith('/') else raw.partition(':')[2]
+    parsed = PurePosixPath(path)
+    _require(parsed.is_absolute() and '..' not in parsed.parts, 'Ambiguous PBS path attribution')
+    return str(parsed)
+
+
+def _projection(row):
+    variables = re.findall(r'(?:^|,)PBS_O_WORKDIR=([^,]+)', row.get('Variable_List', ''))
+    paths = {_path(raw) for raw in [*variables, row.get('init_work_dir')] if raw}
+    _require(len(paths) == 1, 'PBS working-directory attribution is missing or conflicting')
+    return dict(job_id=row['job_id'], job_name=row.get('Job_Name'), workdir=paths.pop(),
+                output=_path(row.get('Output_Path')), queued_at=row.get('qtime'))
+
+
+def _classify(own, site, scope, cluster, manual):
+    ancestor = PurePosixPath(site['ag_root']) / Path(scope['study_path']).name
+    old = [item for item in scope['jobs'] if item['cluster'] == cluster]
+    active = []
+    used = set()
+    for row in sorted(own.values(), key=lambda item: item['job_id']):
+        job = _projection(row)
+        work, output = PurePosixPath(job['workdir']), PurePosixPath(job['output'])
+        _require(not any(job['job_id'] == item['job_id'] or job['job_name'] == item['job_name'] for item in old)
+                 and not any(ancestor.name in path.parts for path in (work, output)),
+                 'Historical study still has a live PBS job or conflicting attribution')
+        binding = (cluster, job['job_id'])
+        external = manual.get(binding)
+        if external is not None:
+            _require(job == external['job'], 'Live PBS job conflicts with signed external attribution')
+            used.add(binding)
+            active.append(dict(job, attribution='reviewed-external', source=external['source']))
+            continue
+        root = PurePosixPath(site['ag_root'])
+        _require(work.is_relative_to(root), 'Live PBS job has no verified attribution')
+        parts = work.relative_to(root).parts
+        _require(len(parts) == 2 and output == work / 'job.pbs.out'
+                 and parts[1].startswith(parts[0] + '-')
+                 and job['job_name'] == 'ag' + sha256(parts[1].encode()).hexdigest()[:12],
+                 'Live PBS job has missing or conflicting ag attribution')
+        study.identifier(parts[0])
+        study.identifier(parts[1])
+        active.append(dict(job, attribution='ag', study=parts[0], attempt=parts[1]))
+    return active, used
+
+
+def _assertions(data, sites):
+    records._fields(data, {'manual', 'departed'}, 'retirement census assertions')
+    _require(all(isinstance(data[key], list) for key in data), 'Retirement assertions must be lists')
+    manual, departed = {}, set()
+    for entry in data['manual']:
+        records._fields(entry, {'cluster', 'job', 'source'}, 'external PBS attribution')
+        records._fields(entry['job'], {'job_id', 'job_name', 'workdir', 'output', 'queued_at'}, 'external PBS job')
+        name, job = entry['cluster'], entry['job']
+        _require(name in sites and pbs.ordinary_server_job(job['job_id'], sites[name]['server'])
+                 and all(isinstance(value, str) and value.strip() for value in (*job.values(), entry['source']))
+                 and (name, job['job_id']) not in manual, 'Invalid or duplicate external PBS attribution')
+        manual[(name, job['job_id'])] = entry
+    for entry in data['departed']:
+        records._fields(entry, {'cluster', 'job_id'}, 'departed PBS job')
+        name, job = entry['cluster'], entry['job_id']
+        _require(name in sites and pbs.ordinary_server_job(job, sites[name]['server'])
+                 and (name, job) not in departed and (name, job) not in manual, 'Invalid departed PBS job')
+        departed.add((name, job))
+    return manual, departed
+
+
+def _observe(cfg, name, site, transport):
+    selected = config.select_cluster(cfg, name)
+    ssh = config.ssh_identity(selected)
+    _require(ssh is not None and records.account_identity(selected) == site['account_sha256'],
+             'Retirement PBS login-account identity changed')
+    response = transport.run(remote.pbs_evidence_server())
+    if response.returncode == 255:
+        require_ok(response, 'PBS server identity')
+    _require(pbs.query_stderr_ok(response), 'PBS server identity is unavailable')
+    server = pbs.parse_evidence_server(response.stdout)
+    _require(server['server'] == site['server'], 'Live PBS server differs from the historical job binding')
+    username, rows, _ = status.inventory(transport)
+    _require(username == ssh[2], 'Retirement PBS login does not match the configured account')
+    response = transport.run(remote.pbs_own_jobs())
+    if response.returncode == 255:
+        require_ok(response, 'PBS login-account query')
+    _require(pbs.query_stderr_ok(response), 'Full login-account PBS query failed')
+    own, _, _, _ = node_targeting._own_cores(response.stdout, rows, username, site['server'])
+    return own
+
+
+def _census(cfg, scope, sites, assertions, transports, *, publishing):
+    manual, departed = _assertions(assertions, sites)
+    first, second, matched = {}, {}, set()
+    for pool in (first, second) if publishing else (first,):
+        for name, site in sorted(sites.items()):
+            own = _observe(cfg, name, site, transports[name])
+            pool[name], used = _classify(own, site, scope, name, manual)
+            _require(not any(cluster == name and job in own for cluster, job in departed),
+                     'A departed job is present in the current account census')
+            matched.update(used)
+    if publishing:
+        _require(first == second, 'Two full PBS account censuses disagree')
+        _require(matched == set(manual), 'Reviewed external attribution has no exact live job')
+    return first
+
+
+def _departed_report(assertions):
+    return [dict(item, observation='absent', historical_attribution='unknown')
+            for item in assertions['departed']]
+
+
+def _check_terminal(item, start, end):
+    _require(isinstance(start, dict) and isinstance(end, dict)
+             and start.get('PBS_JOBID') == end.get('PBS_JOBID') == item['job_id']
+             and type(end.get('returncode')) is int and 0 <= end['returncode'] <= 255,
+             'Missing or mismatched historical PBS terminal receipt')
+    _require(approval.timestamp(start['started_at']) <= approval.timestamp(end['finished_at'])
+             <= datetime.now(timezone.utc), 'Invalid historical PBS terminal receipt chronology')
+
+
+def _terminal_evidence(cfg, scope, transports):
+    path = Path(scope['study_path'])
+    result = []
+    for item in scope['jobs']:
+        _, m = records._manifest_bytes(path / 'attempts' / item['attempt'])
+        site = config.for_manifest(cfg, m)
+        transport = transports[item['cluster']]
+        start, end = [status.read_receipt(site, m, transport, filename, item['job_id'])
+                      for filename in ('ag-start.json', 'ag-exit.json')]
+        _check_terminal(item, start, end)
+        result.append(dict(job=item, start=start, end=end))
+    return result
+
+
+def _transports(cfg, sites):
+    return {name: SSHTransport(config.select_cluster(cfg, name), read_only=True) for name in sites}
+
+
+def _load(key):
+    path = Path.home() / '.config/ag' / REGISTRY / (key + '.json')
+    raw = records._read_file(path)
+    record = records._json(raw)
+    records._fields(record, {'schema', 'proposal', 'proposal_sha256', 'sealed_at', 'quote'}, 'PBS retirement')
+    proposal = record['proposal']
+    records._fields(proposal, {'scope', 'sites', 'assertions', 'site_coverage', 'terminal'}, 'PBS retirement proposal')
+    _require(record['schema'] == SCHEMA and raw == disk.encode(record)
+             and record['proposal_sha256'] == approval.digest(proposal)
+             and isinstance(record['quote'], str) and record['quote'].strip()
+             and approval.timestamp(record['sealed_at']) <= datetime.now(timezone.utc)
+             and proposal['scope']['identity']['study_key'] == key, 'PBS retirement evidence was changed')
+    coverage = proposal['site_coverage']
+    records._fields(coverage, {'mode', 'historical_dispatch', 'active', 'departed'}, 'retirement site coverage')
+    _require(coverage['mode'] == 'live_census' and coverage['historical_dispatch'] == 'unknown'
+             and set(coverage['active']) == set(proposal['sites'])
+             and coverage['departed'] == _departed_report(proposal['assertions']),
+             'Retirement site coverage is incomplete')
+    _require([row['job'] for row in proposal['terminal']] == proposal['scope']['jobs'],
+             'Sealed terminal receipts do not cover the historical job list')
+    for row in proposal['terminal']:
+        _check_terminal(row['job'], row['start'], row['end'])
+    identity = records.study_identity(Path(proposal['scope']['study_path']), apfs=True)
+    _require(identity == proposal['scope']['identity'], 'Retirement study directory identity changed')
+    if identity.get('apfs_directory_sha256'):
+        with records._registry(REGISTRY) as registry:
+            fd = registry.open(key + '.json', os.O_RDONLY)
+            try:
+                _require(_study_directory.matches_binding(fd, raw, identity['apfs_directory_sha256']) is True,
+                         'Historical PBS retirement lost its original file binding')
+            finally:
+                os.close(fd)
+    return record, raw
+
+
+class Verifier:
+    """Retirement only replaces the failed age check for an exact closed cohort."""
+    def __init__(self, cfg, *, offline=False, live=None):
+        self.cfg = cfg
+        self.offline = offline
+        self.live = live or {}
+        self.checked = set()
+
+    def __call__(self, path, identity, originals, submitted):
+        key = identity['study_key']
+        try:
+            record, raw = _load(key)
+        except FileNotFoundError as exc:
+            raise ValueError('Historical PBS directory lacks a sealed retirement') from exc
+        _require(self.offline or self.live.get(key) == sha256(raw).hexdigest(),
+                 'Historical PBS retirement requires a fresh complete live census')
+        scope = _scope(path, identity, originals, submitted,
+                       expected_directory=record['proposal']['scope']['directory_sha256'])
+        _require(record['proposal']['scope'] == scope, 'Retired study or its writer evidence changed')
+        _require(record['proposal']['sites'] == _sites(self.cfg, scope), 'Retirement PBS site bindings changed')
+        self.checked.add(path.name)
+
+
+def live_verifier(cfg):
+    # Gather remote data before the caller acquires the machine mutex.
+    try:
+        with records._registry(REGISTRY) as registry:
+            names = sorted(os.listdir(registry.fd))
+    except FileNotFoundError:
+        return None
+    verified = {}
+    for name in names:
+        key = name.removesuffix('.json')
+        _require(name == key + '.json' and _hex(key), 'Invalid PBS retirement registry entry')
+        record, raw = _load(key)
+        scope = record['proposal']['scope']
+        sites = _sites(cfg, scope)
+        _require(sites == record['proposal']['sites'], 'Retirement PBS site bindings changed')
+        _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False)
+        verified[key] = sha256(raw).hexdigest()
+    return Verifier(cfg, live=verified) if verified else None
+
+
+def review(cfg, key, assertions, *, seal=None, quote=None):
+    """Read-only preview, or publish the same exact reviewed evidence after fresh checks."""
+    _require(_hex(key) and (seal is None) == (quote is None), 'Supply an exact writer group and a paired seal/quote')
+    captured = None
+
+    def candidate(path, identity, originals, submitted):
+        nonlocal captured
+        _require(identity['study_key'] == key, 'Historical writer group differs')
+        captured = _scope(path, identity, originals, submitted)
+
+    bucket = Path.home() / '.config/ag/manual-writers' / key
+    with records._capture_reads() as reads:
+        with disk.manual_writers(key) as writers:
+            path = records._pbs_manual_study(writers, bucket, key, records._PbsDirectories(candidate),
+                                             {}, diagnostic_only=True)
+        _require(captured is not None, 'This group does not require retirement at the historical age check')
+        sites = _sites(cfg, captured)
+        transports = _transports(cfg, sites)
+        terminals = _terminal_evidence(cfg, captured, transports)
+        active = _census(cfg, captured, sites, assertions, transports, publishing=True)
+        proposal = dict(scope=captured, sites=sites, assertions=assertions, terminal=terminals,
+                        site_coverage=dict(mode='live_census', historical_dispatch='unknown', active=active,
+                                           departed=_departed_report(assertions)))
+        digest = approval.digest(proposal)
+    if seal is None:
+        return dict(proposal=proposal, proposal_sha256=digest, sealed=False)
+    _require(seal == digest and isinstance(quote, str) and quote.strip(),
+             'Reviewed retirement digest differs from fresh evidence')
+    value = dict(schema=SCHEMA, proposal=proposal, proposal_sha256=digest, quote=quote,
+                 sealed_at=datetime.now(timezone.utc).isoformat())
+    with records.machine_lock(create=False):
+        reads.verify()
+        with records._registry(REGISTRY, create=True) as registry:
+            records._publish_study_record(registry, key + '.json', disk.encode(value), path,
+                                          records.study_identity(path))
+    return dict(proposal_sha256=digest, sealed=True)
