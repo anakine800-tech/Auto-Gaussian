@@ -413,6 +413,27 @@ study/Attempt。局部损坏会列出拒绝原因并继续后续记录；顶层�
 
 ### 临时验收和 PBS 历史预留维护
 
+终结的手动 PBS 研究如果只卡在 T230 的历史目录时间判据，可用实证退役：
+
+~~~sh
+ag pbs-retirement --group GROUP --json
+ag pbs-retirement --group GROUP --seal-sha256 REVIEWED_SHA --quote '负责人逐字确认' --json
+~~~
+
+预览只读。核对全部原 writer 声明及完成哈希、原始提交和终态回执、研究目录指纹，
+以及每个原 PBS 账号两轮一致的完整活跃清单。必须没有该研究的活动作业。
+现有 ag 作业通过作业名哈希、工作目录和输出路径关联归属。
+可用 `--assertions` 提供本机 JSON 中的 `manual` 与 `departed` 列表。
+`manual` 的每项绑定 `cluster`、`job` 和人工核对依据 `source`。
+`job` 含 `job_id`、`job_name`、`workdir`、`output`、`queued_at`，须与实时观测逐项一致。
+`departed` 每项只填 `cluster`、`job_id`，记录当前离队而历史归属待证的条目。
+历史总派发覆盖率记为未知。离队条目不代替原作业的终态回执。
+
+封存时重新验证，负责人确认的哈希必须与重新生成的提案一致。回执独占写入本机配置区，
+原研究与原登记保留。PBS 只读体检可报告本地回执核对通过，实际准入前仍需重取原站点全账号清单。
+其他项目和手工作业继续照计核数。目录、登记或站点证据有变化，以及任何活动作业归属不清时，
+保持拒绝。现有原件和历史时间检查适用于缺少有效回执的全部研究。
+
 临时副本上的模式导出使用 `ag mode-review ATTEMPT --study STUDY_DIR --pair 1-2 --offline --json`。
 每次产生一个新的本机 `~/.local/state/ag-offline/mode-reviews/` 子目录。以完整
 `registration.json` 和它绑定的三份产物核对导出；中断时可留有未登记的文件。

@@ -162,7 +162,7 @@ def _check_own_allocations(jobs, username, rows):
 
 
 def _unobserved_cores(cfg, own, username, claimed, live_names):
-    from ag import autonomy_submission as records, config, route, status
+    from ag import autonomy_submission as records, config, pbs_retirement, route, status
     identity = config.ssh_identity(cfg)
     if identity is None or identity[2] != username:
         raise ValueError('Local and PBS login-account identities differ')
@@ -171,8 +171,10 @@ def _unobserved_cores(cfg, own, username, claimed, live_names):
     source = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
               if '_cluster_entries' in cfg else cfg)
     peers = shared_clusters(cfg)
+    retirement = pbs_retirement.live_verifier(source)
     with records.machine_lock(create=False):
-        local = records.read_pbs_reservations(source)['placements']
+        options = {'retirement': retirement} if retirement is not None else {}
+        local = records.read_pbs_reservations(source, **options)['placements']
         held = 0
         mapped = []
         for item in local:

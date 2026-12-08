@@ -558,9 +558,10 @@ def _publish_study_record(store, name, raw, path, identity):
 
 class _PbsDirectories:
     """Persistent identities are accepted only by the PBS accounting reader."""
-    def __init__(self):
+    def __init__(self, retirement=None):
         self.observed = {}
         self.legacy = None
+        self.retirement = retirement
 
     def identity(self, path):
         path = Path(path)
@@ -596,7 +597,7 @@ class _PbsDirectories:
                 return False
             if self.legacy is None:
                 from ag._pbs_legacy_directories import LegacyDirectories
-                self.legacy = LegacyDirectories(_CAPTURE_READS.get())
+                self.legacy = LegacyDirectories(_CAPTURE_READS.get(), retirement=self.retirement)
             return self.legacy.matches(Path(path), record, raw, source, live)
         return matches
 
@@ -2343,14 +2344,14 @@ def read_reservations(cfg, *, states=None):
     return _scan_reservations(cfg, states=states)
 
 
-def read_pbs_reservations(cfg):
+def read_pbs_reservations(cfg, *, retirement=None):
     """Include manual studies from other roots, under the caller's machine lock.
 
     A writer's completion closes the operation. Only the Attempt audit can
     release its cores. An old manual claim may have no action or Attempt list.
     """
     with _capture_reads() as reads:
-        return _read_pbs_account(cfg, reads)
+        return _read_pbs_account(cfg, reads, retirement=retirement)
 
 
 def _claimed_study_path(raw):
@@ -2406,9 +2407,9 @@ def _pbs_manual_study(writers, location, key, pbs_dirs, group, *, diagnostic_onl
     return path
 
 
-def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None):
+def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retirement=None):
     studies = set()
-    pbs_dirs = _PbsDirectories()
+    pbs_dirs = _PbsDirectories(retirement)
     if event_index is not None:
         from ag._pbs_legacy_directories import LegacyDirectories
         pbs_dirs.legacy = LegacyDirectories(reads, index_bytes=event_index)
@@ -2586,7 +2587,12 @@ def _audit_pbs_account(cfg, report, diagnostic):
         _read_file(lock)
     with diagnostic.check('pbs_account', cluster=report['cluster'], coverage=True):
         report['account_sha256'] = account_identity(selected)
-    result = _read_pbs_account(cfg, _CAPTURE_READS.get(), diagnostic=diagnostic)
+    from ag.pbs_retirement import Verifier
+    retirement = Verifier(cfg, offline=True)
+    result = _read_pbs_account(cfg, _CAPTURE_READS.get(), diagnostic=diagnostic, retirement=retirement)
+    if retirement.checked:
+        report['retired_studies'] = sorted(retirement.checked)
+        report['retirement_requires_live_census'] = True
     _require(all(result['verified_accounts'][name] == report.get('account_sha256') for name in peers),
              'Configured PBS account identity changed during the reservation audit')
     mapped = []

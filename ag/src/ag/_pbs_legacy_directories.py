@@ -24,7 +24,7 @@ def _hash(raw):
 
 
 class LegacyDirectories:
-    def __init__(self, reads, *, collect=False, index_bytes=None):
+    def __init__(self, reads, *, collect=False, index_bytes=None, retirement=None):
         from ag.autonomy_submission import _json, _read_file
         self.reads = reads
         self.by_study = {}
@@ -33,6 +33,7 @@ class LegacyDirectories:
         self.lookup = None
         self.system = None
         self.collect = collect
+        self.retirement = retirement
         if collect:
             self.lookup = {}
             self.system = _DarwinEvents()
@@ -324,7 +325,14 @@ class LegacyDirectories:
         if bound_ownership:
             _require(status_tied and globals_here)
             deadlines.append(self._published(path, evidence, globals_here))
-        _require(deadlines and leaf.st_ctime_ns <= max(deadlines))
+        if self.retirement is not None and deadlines and leaf.st_ctime_ns > max(deadlines):
+            # Retirement applies only to a closed manual writer cohort whose other
+            # original evidence passed. It cannot release autonomous ownership.
+            _require(not globals_here)
+            submissions = {item.parent.name for item in attributed if item.name == 'submission.json'}
+            self.retirement(path, live, original, submissions)
+        else:
+            _require(deadlines and leaf.st_ctime_ns <= max(deadlines))
         original.update(globals_here)
         return original
 
