@@ -9,7 +9,7 @@ ag_convert_checkpoint() {
     "$$GAUSS_EXEDIR/formchk" parent.chk "$$scratch/parent.fchk" || return
     test ! -L "$$scratch/parent.fchk" && test -f "$$scratch/parent.fchk" \
         && test -s "$$scratch/parent.fchk" || return 44
-    printf '%s  parent.chk\n' "$$expected_chk" | sha256sum --check --status || return 45
+    python3 -I -S -B -c $fchk_validator "$$scratch/parent.fchk" || return 44
     ( cd -- "$$scratch" && zip -q -9 parent_fchk.zip parent.fchk \
         && unzip -tqq parent_fchk.zip ) || return
     ln -T -- "$$scratch/parent_fchk.zip" parent_fchk.zip || return
