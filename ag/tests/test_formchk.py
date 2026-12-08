@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,7 @@ import zipfile
 
 import pytest
 from ag import attempt, cli, confirm, formchk, remote, state, submission, submit
+from ag.render import TEMPLATES
 from ag.transport import Result
 from test_core import Fake, cfg, prepared
 from test_node_targeting import targeted
@@ -136,41 +139,125 @@ def test_cli_fetch_publishes_formchk_zip_and_skips_facts(cfg, parent, monkeypatc
     assert not (p / 'facts.json').exists()
 
 
+def fchk_field(label, descriptor):
+    return f'{label:40s}   {descriptor}\n'
+
+
+FCHK = 'Synthetic water\nSP        RTEST                         TestBasis\n' + ''.join((
+    fchk_field('Number of atoms', 'I                3'),
+    fchk_field('Charge', 'I                0'),
+    fchk_field('Multiplicity', 'I                1'),
+    fchk_field('Atomic numbers', 'I   N=           3'),
+    '  8  1  1\n',
+    fchk_field('Current cartesian coordinates', 'R   N=           9'),
+    '  0.0  0.0  0.0  0.0  0.0\n  1.0  0.0  1.0  0.0\n',
+    fchk_field('SCF Energy', 'R   -7.500000000000000D+01'),
+    fchk_field('Total Energy', 'R   -7.520000000000000E+01'),
+    fchk_field('Alpha Orbital Energies', 'R   N=           3'),
+    '  -2.0  0.1  0.2\n',
+))
+
+
+@pytest.fixture
+def validate_fchk():
+    return runpy.run_path(str(TEMPLATES / 'formchk_validate.py'))['validate']
+
+
+def test_validate_complete_fchk(validate_fchk):
+    validate_fchk(io.StringIO(FCHK))
+
+
+@pytest.mark.parametrize(('fchk', 'error'), [
+    ('placeholder\n', 'header'),
+    (FCHK.replace(fchk_field('SCF Energy', 'R   -7.500000000000000D+01'), ''), 'missing.*SCF Energy'),
+    (FCHK.replace('-7.520000000000000E+01', 'Infinity'), 'Total Energy'),
+    (FCHK.replace('-7.500000000000000D+01', 'NaN'), 'SCF Energy'),
+    (FCHK + fchk_field('Charge', 'I                0'), 'repeated.*Charge'),
+    (FCHK.replace(fchk_field('Multiplicity', 'I                1'),
+                  fchk_field('Multiplicity', 'R                1')), 'Multiplicity'),
+    (FCHK.replace(fchk_field('Number of atoms', 'I                3'),
+                  fchk_field('Number of atoms', 'I                2')), 'counts disagree'),
+    (FCHK.replace('  1.0  0.0  1.0  0.0\n', '  1.0  0.0  1.0\n'), 'Current cartesian coordinates'),
+    (FCHK.replace('  -2.0  0.1  0.2\n', '  -2.0  0.1\n'), 'Alpha Orbital Energies'),
+])
+def test_reject_invalid_fchk(validate_fchk, fchk, error):
+    with pytest.raises(ValueError, match=error):
+        validate_fchk(io.StringIO(fchk))
+
+
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='PBS program uses GNU realpath and ln')
-@pytest.mark.parametrize('mode', ['success', 'bad-checkpoint', 'converter-error', 'existing-archive'])
-def test_rendered_converter_runs_and_never_overwrites(cfg, parent, mode):
+@pytest.mark.parametrize(('mode', 'expected_code'), [
+    ('success', 0), ('rewrites-private-copy', 0), ('bad-checkpoint', 45),
+    ('converter-error', 19), ('bad-fchk', 44), ('bad-archive', None), ('existing-archive', 44),
+])
+def test_rendered_converter_runs_and_never_overwrites(cfg, parent, tmp_path, mode, expected_code):
     # The CI PATH can contain the real user's bin directories.
     system_path = os.defpath
-    if not all(shutil.which(tool, path=system_path) for tool in ('zip', 'unzip', 'sha256sum')):
-        pytest.skip('ZIP, unzip and sha256sum required for local shell test')
+    if not all(shutil.which(tool, path=system_path) for tool in ('python3', 'zip', 'unzip', 'sha256sum')):
+        pytest.skip('python3, ZIP, unzip and sha256sum required for local shell test')
     p, m = prepare_conversion(cfg, parent)
     work = Path(remote.attempt_dir(cfg, m))
     work.mkdir(parents=True)
+    source = CheckpointFake(cfg, parent[1])
+    copied = source.run(remote.copy_parent_chk(cfg, parent[1], m))
+    assert copied.returncode == 0
+    private = work / 'parent.chk'
+    assert private.read_bytes() == source.source.read_bytes() == CHECKPOINT
+    assert not private.samefile(source.source)
+
+    generated_fchk = 'incomplete FCHK' if mode == 'bad-fchk' else FCHK
+    converter = tmp_path / 'fake-converter.fchk'
+    converter.write_text(generated_fchk)
+    fake = '#!/bin/sh\n'
+    if mode == 'converter-error':
+        fake += 'exit 19\n'
+    if mode == 'rewrites-private-copy':
+        fake += 'printf "%s" "rewritten checkpoint" > "$1" || exit\n'
+    fake += f'cat {shlex.quote(str(converter))} > "$2"\n'
     exe = Path(cfg['programs']['gaussian']['g16root']) / 'formchk'
     exe.parent.mkdir()
-    exe.write_text('#!/bin/sh\n' + ('exit 19\n' if mode == 'converter-error'
-                                   else "printf 'formatted fixture' > \"$2\"\n"))
+    exe.write_text(fake)
     exe.chmod(0o700)
-    original = b'wrong checkpoint' if mode == 'bad-checkpoint' else CHECKPOINT
-    (work / 'parent.chk').write_bytes(original)
+    expected_copy = CHECKPOINT
+    if mode == 'rewrites-private-copy':
+        expected_copy = b'rewritten checkpoint'
+    if mode == 'bad-checkpoint':
+        expected_copy = b'wrong checkpoint'
+        private.write_bytes(expected_copy)
+    if mode == 'bad-archive':
+        bin_dir = tmp_path / 'fake-bin'
+        bin_dir.mkdir()
+        bad_zip = bin_dir / 'zip'
+        bad_zip.write_text('#!/bin/sh\nprintf invalid > "$3"\n')
+        bad_zip.chmod(0o700)
+        system_path = str(bin_dir) + os.pathsep + system_path
     target = work / 'parent_fchk.zip'
     if mode == 'existing-archive':
         target.write_bytes(b'keep existing')
+
     env = dict(os.environ, PATH=system_path, PBS_O_WORKDIR=str(work), PBS_JOBID='43.fixture')
     cmd = ['sh', str(p / 'inputs/job.pbs')]
     result = subprocess.run(cmd, env=env, capture_output=True, check=False)
-    assert (work / 'parent.chk').read_bytes() == original
+    assert source.source.read_bytes() == CHECKPOINT
+    assert private.read_bytes() == expected_copy
     if mode == 'existing-archive':
-        assert result.returncode == 44 and target.read_bytes() == b'keep existing'
+        assert result.returncode == expected_code and target.read_bytes() == b'keep existing'
         return
     receipt = json.loads((work / 'ag-exit.json').read_bytes())
-    assert result.returncode == receipt['returncode'] == {'success': 0, 'bad-checkpoint': 45, 'converter-error': 19}[mode]
-    if mode == 'success':
+    detail = (work / 'formchk.out').read_text()
+    assert result.returncode == receipt['returncode'], detail
+    if expected_code is None:
+        assert result.returncode != 0, detail
+    else:
+        assert result.returncode == expected_code, detail
+    if expected_code == 0:
+        assert 'AG_FORMCHK_COMPLETE' in detail
         with zipfile.ZipFile(target) as archive:
             assert archive.namelist() == ['parent.fchk']
-            assert archive.read('parent.fchk') == b'formatted fixture'
+            assert archive.read('parent.fchk') == FCHK.encode()
         before = target.read_bytes()
         assert subprocess.run(cmd, env=env, capture_output=True, check=False).returncode != 0
         assert target.read_bytes() == before
     else:
+        assert 'AG_FORMCHK_COMPLETE' not in detail
         assert not target.exists()
