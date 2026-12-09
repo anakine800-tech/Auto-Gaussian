@@ -571,13 +571,13 @@ def capacity(cfg):
     return committed_cap(cfg)
 
 
-def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap):
+def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap, *, shared_manual=False):
     """The pre-dialog inventory has visible job details, but no independent owner list yet."""
     own = [j for j in jobs if j['Job_Owner'].partition('@')[0] == username]
     active = {j['job_id']: j for j in own if j['job_state'] != 'C'}
     held = None
     ids = {j['job_id'] for j in own}
-    if sum(j['job_id'] in ids for j in jobs) == len(ids):
+    if not shared_manual and sum(j['job_id'] in ids for j in jobs) == len(ids):
         try:
             held = node_targeting._unobserved_cores(cfg, active, username, None, [j.get('Job_Name') for j in own])
         except (ValueError, OSError):
@@ -598,10 +598,10 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
     return text
 
 
-def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False):
+def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False, manual=False):
     phase = 'after upload, before qsub' if claimed else 'after confirmation'
     try:
-        node_targeting.fresh_check(cfg, manifest, transport, username, claimed)
+        node_targeting.fresh_check(cfg, manifest, transport, username, claimed, manual=manual)
     except ValueError as exc:
         if queue_handoff and str(exc).startswith(('Target capacity changed', 'Target node unavailable:', 'PBS shared-account core limit',
                                                   'PBS shared-account queued core limit')):
@@ -763,6 +763,10 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         shared_text = shared_cap_summary(cfg)
         if shared_text:
             text += '\n' + shared_text
+        shared_manual = (autonomous_run is None and prepared[0][1].get('node_target', {}).get('name')
+                         in node_targeting.manual_account_nodes(cfg))
+        if shared_manual:
+            text += '\nPBS 手动准入使用完整共享账号清单与本机预留。'
         for path, m, files in prepared:
             text += '\n' + path.name + '\n' + attempt.resource_summary(cfg, m) + node_targeting.summary(m)
             if 'input_validation' in m:
@@ -771,7 +775,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 text += '\n' + path.name + ' | ' + parent_chk.summary(m['parent_chk'], attachments[path.name][1])
         pbs_account_summary = not is_slurm and ('node_target' in prepared[0][1] or node_targeting.account_servers(cfg))
         if pbs_account_summary:
-            text += _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap)
+            text += _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap,
+                                            shared_manual=shared_manual)
         else:
             text += (f'\n当前占用 {used} 核（运行 {running}、排队 {queued}；按集群上本人全部作业统计，含其他电脑和非 ag 提交的作业），'
                      f'\n提交后合计 {used + requested} / 上限 {cap} 核。'
@@ -798,7 +803,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 raise ValueError('Inputs changed during confirmation')
         # Re-query after human confirmation, before authorization/Claim consumption.
         for _, m, _ in prepared:
-            _fresh_target_check(cfg, m, transport, username, claimed=False, queue_handoff=queue_handoff)
+            _fresh_target_check(cfg, m, transport, username, claimed=False, queue_handoff=queue_handoff,
+                                manual=autonomous_run is None)
         if autonomous_run is None:
             approval.consume(cfg, prepared, authorization)
         results = []
@@ -894,7 +900,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                         if (size, digest) != (len(data), sha256(data).hexdigest()):
                             raise ValueError('Uploaded file hash mismatch; stop')
                 # Upload can take time: do not admit using the earlier observation.
-                _fresh_target_check(cfg, m, transport, username, claimed=True, queue_handoff=queue_handoff)
+                _fresh_target_check(cfg, m, transport, username, claimed=True, queue_handoff=queue_handoff,
+                                    manual=autonomous_run is None)
                 dispatch_command = remote.slurm_submit(cfg, m) if is_slurm else remote.submit(cfg, m)
                 if autonomous_run is not None:
                     live_user, live_jobs, _ = status.inventory(transport, cfg)

@@ -25,6 +25,29 @@ def autonomous_args(args):
     return dict(values, failure_class=failure)
 
 
+def _invocation_pbs_policy(args, cfg):
+    from ag import attempt, node_targeting
+    if autonomous_args(args) is not None:
+        raise ValueError('Manual PBS node policy is unavailable to autonomous actions')
+    if args.command == 'submit':
+        if len(args.ids) != 1:
+            raise ValueError('Manual PBS node policy requires exactly one prepared Attempt')
+        manifest = attempt.read_manifest(attempt.find(cfg, args.ids[0]))
+        cluster = manifest.get('cluster', 'default')
+        target = manifest.get('node_target', {}).get('name')
+    else:
+        cluster = args.cluster
+        target = getattr(args, 'target_node', None)
+    policy = json.loads(args.pbs_node_policy.read_bytes())
+    effective = node_targeting.with_manual_account_policy(cfg, cluster, policy)
+    if args.command == 'nodes':
+        if not args.live:
+            raise ValueError('Manual PBS node policy discovery requires --live')
+    elif target not in policy['manual_account_nodes']:
+        raise ValueError('Target is outside the explicit manual PBS node policy')
+    return effective
+
+
 @contextmanager
 def observation_context(args, path, *, action):
     """Validate an observation lease without holding state locks over IO.
@@ -115,7 +138,7 @@ def core_command(args):
         result = describe(cfg, verify_studies_root=args.verify_studies_root)
     elif command == 'nodes':
         from ag.node_targeting import candidates
-        result = candidates(cfg, args.cluster)
+        result = candidates(cfg, args.cluster, live=args.live)
     elif command == 'pbs-retirement':
         from ag import pbs_retirement
         assertions = json.loads(Path(args.assertions).read_bytes()) if args.assertions else dict(manual=[], departed=[])
@@ -247,6 +270,11 @@ def register(subparsers):
             p.add_argument('--plan-sha256', help='Confirmed plan hash; plan expiry alone does not block observation')
         if name in ('prepare', 'doctor', 'nodes'):
             p.add_argument('--cluster', default='default')
+        if name == 'nodes':
+            p.add_argument('--live', action='store_true', help='Query configured manual PBS account nodes directly')
+        if name in ('nodes', 'prepare', 'submit'):
+            p.add_argument('--pbs-node-policy', type=Path, metavar='FILE',
+                           help='Use a private manual PBS node policy for this invocation')
         if name == 'pbs-retirement':
             p.add_argument('--group', required=True, help='Exact manual writer registration group')
             p.add_argument('--assertions', help='Local JSON with reviewed external bindings and departed IDs')
@@ -400,6 +428,8 @@ def main(argv=None):
             raise ValueError('--track requires --retry and --json')
         if args.command == 'autonomy' or (args.command in CONFIG_COMMANDS and not (args.command == 'review' and args.action == 'manifest')):
             args.config = load_config(local_only=True) if args.command in ('review', 'approve', 'approve-cancel', 'autonomy') else load_config()
+            if getattr(args, 'pbs_node_policy', None) is not None:
+                args.config = _invocation_pbs_policy(args, args.config)
         return args.func(args)
     except UnknownSubmission as exc:
         code = 3

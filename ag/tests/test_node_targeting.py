@@ -716,9 +716,9 @@ def test_new_occupation_during_submit_runs_both_checks_once(targeted, monkeypatc
     immutable = {p: p.read_bytes() for p in [path/'manifest.json', *(path/'inputs').iterdir()]}
     checks = []
     original_check, original_upload = nt.fresh_check, fake.upload
-    def check(*args):
+    def check(*args, **kwargs):
         checks.append((len(fake.calls), (path/'.submit-claim').exists()))
-        return original_check(*args)
+        return original_check(*args, **kwargs)
     def occupy():
         raw, jobs = shared_observation(used=used, memory=memory)
         fake.node_text, fake.qstat = raw, Result(stdout=jobs)
@@ -1104,7 +1104,8 @@ def test_own_job_appearing_during_submission_rechecks_shared_caps(targeted, monk
     assert 'submit' not in fake.operations()
 
 
-def test_hidden_queue_counts_other_entry_unobserved_reservation(targeted, monkeypatch):
+@pytest.mark.parametrize('manual', [False, True])
+def test_hidden_queue_counts_other_entry_unobserved_reservation(targeted, monkeypatch, manual):
     from ag import remote
     cfg, args = targeted
     # Create a real local synthetic binding under a second entry, on the same
@@ -1119,17 +1120,141 @@ def test_hidden_queue_counts_other_entry_unobserved_reservation(targeted, monkey
     submit.submit(combined, [peer['attempt_id']], Fake(combined))
     entry['node_targeting'] = policy()
     queue_site(entry)
+    if manual:
+        entry['node_targeting']['occupied_policy'].update(queue_nodes=[], remaining_nodes=['compute-a'],
+                                                          manual_account_nodes=['compute-a'])
     combined['clusters']['peer']['resources']['max_committed_cores'] = 48
     selected = config.select_cluster(combined)
     monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
     fake = OwnListFake(selected)
-    result = monitor.observation(selected, fake, 'fixture')
-    occupied = result['cluster']['nodes'][0]
+    if manual:
+        rows, _, _ = nt._live_account_rows(selected, fake, 'fixture', shared_account=True)
+    else:
+        rows = monitor.observation(selected, fake, 'fixture')['cluster']['nodes']
+    occupied = rows[0]
     assert occupied['occupied_queue_account']['committed'] == 4 + 24
     assert occupied['occupied_queue_account']['queued'] == 24
     assert fake.calls.count(remote.pbs_own_jobs()) == 1
     assert not nt.admission(occupied, 24, 48, selected)['selectable']
     assert nt.admission(occupied, 12, 24, selected)['selectable']
+
+
+@pytest.mark.parametrize('problem', ['denied', 'restricted', 'outside-remaining', 'duplicate'])
+def test_manual_account_policy_rejects_bad_scope(targeted, problem):
+    cfg, _ = targeted
+    queue_site(cfg)
+    policy = cfg['node_targeting']
+    policy['denied_nodes'].append('compute-last')
+    site = policy['occupied_policy']
+    site.update(remaining_nodes=['compute-c', 'compute-fast', 'compute-last'], manual_account_nodes={
+        'denied': ['compute-last'], 'restricted': ['compute-fast'], 'outside-remaining': ['compute-a'],
+        'duplicate': ['compute-c', 'compute-c'],
+    }[problem])
+    with pytest.raises(ValueError, match='Manual PBS account policy'):
+        nt.validate_policy(cfg)
+
+
+@pytest.mark.parametrize(('change', 'message'), [
+    ('none', None),
+    ('over-cap', 'core limit exceeded'),
+    ('missing-account-row', 'job list differs'),
+    ('too-few-slots', 'requires 16'),
+    ('powered-off', 'state is unavailable'),
+])
+def test_manual_account_nodes_require_live_evidence_and_preserve_both_submit_checks(
+        targeted, monkeypatch, capsys, change, message):
+    from ag import autonomy_submission, cli, pbs_retirement, remote
+    cfg, args = targeted
+    queue_site(cfg)
+    cfg['node_targeting']['occupied_policy'].update(queue_nodes=[], remaining_nodes=['compute-a'],
+                                                   manual_account_nodes=['compute-a'])
+    cfg['node_targeting']['denied_nodes'].append('compute-last')
+    cfg['resources'].update(max_committed_cores=1000, max_queued_cores=1000)
+    changed_input = args['input_path'].read_text().replace('%nprocshared=24', '%nprocshared=16').replace('%mem=40GB', '%mem=20GB')
+    args['input_path'].write_text(changed_input)
+    args.update(tier='simple', node_fraction='1/4')
+    monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+    with autonomy_submission.machine_lock():
+        pass
+    fake = OwnListFake(cfg)
+    fake.node_text = fake.node_text.replace('np = 48', 'np = 64') + nodes().replace('compute-a', 'compute-last')
+    monkeypatch.setattr(nt, 'SSHTransport', lambda selected, *, read_only: fake)
+    calls = []
+
+    def verifier(source, *, observed_account=None):
+        calls.append(observed_account)
+
+    monkeypatch.setattr(pbs_retirement, 'live_verifier', verifier)
+    monkeypatch.setattr(cli, 'load_config', lambda: cfg)
+    policy_file = args['input_path'].with_name('policy.json')
+    policy_file.write_text(json.dumps(dict(cluster='default', manual_account_nodes=['compute-a'],
+                                           denied_nodes=['compute-last'])))
+    assert cli.main(['nodes', '--live', '--json', '--pbs-node-policy', str(policy_file)]) == 0
+    live = json.loads(capsys.readouterr().out)
+    assert live['account_mode'] == 'shared-pbs'
+    displayed = {node['name']: node for node in live['nodes']}
+    assert displayed['compute-a']['selectable']
+    assert displayed['compute-last']['status'] == 'forbidden'
+    assert not displayed['compute-b']['selectable']
+    with pytest.raises(ValueError, match='Target node is not allowed'):
+        attempt.prepare(cfg, **(args | dict(target_node='compute-last')))
+
+    manifest = attempt.prepare(cfg, **args)
+    assert manifest['node_target']['name'] == 'compute-a' and manifest['cores'] == 16
+    nt.fresh_check(config.select_cluster(cfg), manifest, fake, 'fixture')
+    assert calls[-1] is None  # strict caller with the same site configuration
+    fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n    job_state = Q\n")
+    monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+    original_upload = fake.upload
+
+    def upload(*args):
+        original_upload(*args)
+        if change == 'over-cap' and '835.fixture' not in fake.qstat.stdout:
+            fake.qstat = Result(stdout=fake.qstat.stdout + (
+                'Job Id: 835.fixture\n    Job_Owner = fixture@fixture\n    Job_Name = external\n'
+                '    job_state = Q\n    Resource_List.nodes = 1:ppn=989\n'))
+            fake.account = Result(stdout='AG_OWNER fixture\n833.fixture\n835.fixture\nAG_END\n')
+        elif change == 'missing-account-row':
+            fake.account = Result(stdout='AG_OWNER fixture\nAG_END\n')
+        elif change == 'too-few-slots':
+            fake.node_text = fake.node_text.replace('4-11/834.fixture', '4-49/834.fixture')
+        elif change == 'powered-off':
+            fake.node_text = fake.node_text.replace('state = free', 'state = down')
+
+    fake.upload = upload
+    if message is None:
+        submit.submit(cfg, [manifest['attempt_id']], fake)
+        assert fake.operations().count('submit') == 1
+    else:
+        with pytest.raises(ValueError, match='after upload, before qsub.*' + message):
+            submit.submit(cfg, [manifest['attempt_id']], fake)
+        assert fake.operations().count('submit') == 0
+    assert fake.calls.count(remote.pbs_own_jobs()) == 5
+    assert calls[0][1] == 'fixture' and list(calls[0][2]) == ['833.fixture']
+    assert calls[1] is not None and calls[2] is None and calls[3] is not None
+    assert len(calls) == (4 if change == 'missing-account-row' else 5)
+
+
+def test_invocation_policy_keeps_other_site_settings_and_can_only_add_denials(targeted):
+    cfg, _ = targeted
+    queue_site(cfg)
+    cfg['node_targeting']['occupied_policy'].update(queue_nodes=[], remaining_nodes=['compute-a'])
+    settings = {key: value for key, value in cfg.items() if key not in ('local', '_config_dir')}
+    configured = dict(local=cfg['local'], _config_dir=cfg['_config_dir'],
+                      clusters={'default': settings, 'second': deepcopy(settings)})
+    before = deepcopy(configured)
+    policy = dict(cluster='default', manual_account_nodes=['compute-a'], denied_nodes=['compute-last'])
+    effective = nt.with_manual_account_policy(configured, 'default', policy)
+    assert effective['clusters']['second'] == before['clusters']['second']
+    selected = config.select_cluster(effective)
+    assert selected['resources'] == settings['resources'] and selected['ssh'] == settings['ssh']
+    assert selected['node_targeting']['denied_nodes'] == ['compute-last', 'login-a']
+    assert nt.manual_account_nodes(selected) == ['compute-a']
+    assert configured == before
+    with pytest.raises(ValueError, match='must name'):
+        nt.with_manual_account_policy(configured, 'second', policy)
+    with pytest.raises(ValueError, match='must name'):
+        nt.with_manual_account_policy(configured, 'default', policy | {'max_committed_cores': 2000})
 
 
 @pytest.mark.parametrize('issue', ['missing-detail', 'requested-vs-allocated', 'another-node'])

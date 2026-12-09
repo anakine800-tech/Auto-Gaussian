@@ -217,7 +217,6 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
     from ag import node_targeting
     cfg = select_cluster(cfg, cluster)
     tier = resolve_tier(cfg, tier)
-    binding = node_targeting.prepare(cfg, cluster, template, tier, target_node, node_fraction)
     if 'allowed_templates' in cfg and template not in cfg['allowed_templates']:
         allowed = ', '.join(cfg['allowed_templates']) or '(none)'
         raise ValueError(f'Cluster {cluster}: template {template} is not allowed; allowed_templates: {allowed}')
@@ -226,6 +225,8 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
     if not (s / 'study.md').is_file() or not (s / 'attempts').is_dir():
         raise ValueError('Initialize the study first')
     study.identifier(label)
+    binding = node_targeting.prepare(cfg, cluster, template, tier, target_node, node_fraction,
+                                     manual=publication is None)
     resource = cfg['resources']['tiers'][tier]
     if type(relaxed_input) is not bool:
         raise ValueError('relaxed_input must be an explicit boolean')

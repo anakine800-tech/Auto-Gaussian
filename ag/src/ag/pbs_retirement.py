@@ -200,11 +200,16 @@ def _observe(cfg, name, site, transport):
     return own
 
 
-def _census(cfg, scope, sites, assertions, transports, *, publishing):
+def _census(cfg, scope, sites, assertions, transports, *, publishing, observed_account=None):
     manual, departed = _assertions(assertions, sites)
     first, second, matched = {}, {}, set()
     for pool in (first, second) if publishing else (first,):
         for name, site in sorted(sites.items()):
+            if (not publishing and observed_account is not None
+                    and (site['account_sha256'], site['server']) == observed_account[:2]):
+                _check_shared_account_absence(scope, name, departed, observed_account[2])
+                pool[name] = []
+                continue
             own = _observe(cfg, name, site, transports[name])
             pool[name], used = _classify(own, site, scope, name, manual)
             _require(not any(cluster == name and job in own for cluster, job in departed),
@@ -306,7 +311,23 @@ class Verifier:
         self.checked.add(path.name)
 
 
-def live_verifier(cfg):
+def _check_shared_account_absence(scope, cluster, departed, own):
+    # Matching qstat and qselect inventories supply the same login's jobs.
+    # Unrelated jobs can lack workdir evidence. A visible reference to the
+    # retired study or a known departed job still blocks use of the receipt.
+    retired = [item for item in scope['jobs'] if item['cluster'] == cluster]
+    excluded_ids = {item['job_id'] for item in retired} | {job for name, job in departed if name == cluster}
+    excluded_names = {item['job_name'] for item in retired}
+    retired_study = Path(scope['study_path']).name
+    for job_id, row in own.items():
+        workdirs = re.findall(r'(?:^|,)PBS_O_WORKDIR=([^,]+)', row.get('Variable_List', ''))
+        paths = [*workdirs, row.get('init_work_dir', ''), row.get('Output_Path', '')]
+        _require(job_id not in excluded_ids and row.get('Job_Name') not in excluded_names
+                 and all(retired_study not in PurePosixPath(path).parts for path in paths),
+                 'Historical study or a departed job is present in the shared PBS account')
+
+
+def live_verifier(cfg, *, observed_account=None):
     # Gather remote data before the caller acquires the machine mutex.
     try:
         with records._registry(REGISTRY) as registry:
@@ -321,7 +342,8 @@ def live_verifier(cfg):
         scope = record['proposal']['scope']
         sites = _sites(cfg, scope)
         _require(sites == record['proposal']['sites'], 'Retirement PBS site bindings changed')
-        _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False)
+        _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False,
+                observed_account=observed_account)
         verified[key] = sha256(raw).hexdigest()
     return Verifier(cfg, live=verified) if verified else None
 

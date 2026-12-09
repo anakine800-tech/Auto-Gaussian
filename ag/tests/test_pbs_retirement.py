@@ -220,6 +220,93 @@ def test_seal_fails_closed_after_changes(cfg, historical, damage):
         accounting.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg))
 
 
+def test_shared_account_uses_current_inventory_without_full_attribution(cfg, historical):
+    root, key, _, account, seal = historical
+    digest = retire.review(cfg, key, EMPTY)['proposal_sha256']
+    retire.review(cfg, key, EMPTY, seal=digest, quote='Synthetic approval')
+    before = seal.read_bytes()
+    account.active[0]['init_work_dir'] = '/fixture/unbound'
+    active = {row['job_id']: row for row in account.active}
+    for identity in [None, ('0' * 64, 'fixture', active), (accounting.account_identity(cfg), 'other', active)]:
+        with pytest.raises(ValueError, match='no verified attribution'):
+            retire.live_verifier(cfg, observed_account=identity)
+    observed = (accounting.account_identity(cfg), 'fixture', active)
+    verifier = retire.live_verifier(cfg, observed_account=observed)
+    assert accounting.read_pbs_reservations(cfg, retirement=verifier)['placements'] == []
+    assert verifier.checked == {root.name} and seal.read_bytes() == before
+
+
+@pytest.mark.parametrize('conflict', ['old-id', 'old-name', 'old-directory', 'departed', 'new-attempt', 'seal'])
+def test_shared_account_still_verifies_retirement(cfg, historical, conflict):
+    root, key, _, account, seal = historical
+    assertions = dict(manual=[], departed=[dict(cluster='default', job_id='303.fixture')])
+    preview = retire.review(cfg, key, assertions)
+    retire.review(cfg, key, assertions, seal=preview['proposal_sha256'], quote='Synthetic approval')
+    job = account.active[0]
+    if conflict == 'old-id':
+        job['job_id'] = '123.fixture'
+    elif conflict == 'old-name':
+        job['Job_Name'] = preview['proposal']['scope']['jobs'][0]['job_name']
+    elif conflict == 'old-directory':
+        job['Variable_List'] = 'PBS_O_WORKDIR=' + cfg['remote']['ag_root'] + '/' + root.name
+    elif conflict == 'departed':
+        job['job_id'] = '303.fixture'
+    elif conflict == 'new-attempt':
+        (root / 'attempts' / 'old-water-009-sp').mkdir()
+    else:
+        seal.write_bytes(seal.read_bytes() + b'\n')
+    observed = (accounting.account_identity(cfg), 'fixture', {job['job_id']: job})
+    with pytest.raises(ValueError, match='Historical study|changed|binding'):
+        accounting.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg, observed_account=observed))
+
+
+@pytest.mark.parametrize('problem', ['none', 'shared-retired', 'peer-departed', 'peer-incomplete'])
+def test_mixed_retirement_uses_shared_inventory_only_for_matching_login(cfg, monkeypatch, problem):
+    # Distinct PBS logins with an identical server suffix occur in one receipt.
+    entry = {key: value for key, value in cfg.items() if key not in ('local', '_config_dir')}
+    peer = deepcopy(entry)
+    peer['ssh']['host'] = 'fixture-peer'
+    configured = dict(local=cfg['local'], _config_dir=cfg['_config_dir'], clusters=dict(default=entry, peer=peer))
+    monkeypatch.setattr(config, 'ssh_identity', lambda selected: ('fixture', 22, selected['ssh']['host']))
+    scope = dict(study_path='/fixture/retired-study', jobs=[
+        dict(cluster='default', job_id='123.fixture', job_name='old-default'),
+        dict(cluster='peer', job_id='777.fixture', job_name='old-peer'),
+    ])
+    sites = retire._sites(configured, scope)
+    assert sites['default']['server'] == sites['peer']['server']
+    assert sites['default']['account_sha256'] != sites['peer']['account_sha256']
+    assertions = dict(manual=[], departed=[dict(cluster='peer', job_id='303.fixture')])
+    record = dict(proposal=dict(scope=scope, sites=sites, assertions=assertions))
+    registry = Path.home() / '.config/ag' / retire.REGISTRY
+    registry.mkdir(parents=True)
+    key = '3' * 64
+    raw = b'fixture PBS retirement'
+    (registry / (key + '.json')).write_bytes(raw)
+    monkeypatch.setattr(retire, '_load', lambda name: (record, raw))
+    monkeypatch.setattr(retire, '_transports', lambda cfg, sites: dict.fromkeys(sites))
+    checked_sites = []
+
+    def observe(cfg, name, site, transport):
+        checked_sites.append(name)
+        assert name == 'peer'
+        if problem == 'peer-incomplete':
+            raise ValueError('Incomplete peer PBS account evidence')
+        row = foreign_job(peer, job='303.fixture' if problem == 'peer-departed' else '414.fixture')
+        return {row['job_id']: row}
+
+    monkeypatch.setattr(retire, '_observe', observe)
+    shared_job = foreign_job(entry, job='123.fixture' if problem == 'shared-retired' else '777.fixture',
+                             Job_Name='external', init_work_dir='/fixture/external')
+    observation = (sites['default']['account_sha256'], 'fixture', {shared_job['job_id']: shared_job})
+    if problem == 'none':
+        verifier = retire.live_verifier(configured, observed_account=observation)
+        assert verifier.live == {key: sha256(raw).hexdigest()}
+    else:
+        with pytest.raises(ValueError, match='Historical study|A departed job|Incomplete peer'):
+            retire.live_verifier(configured, observed_account=observation)
+    assert checked_sites == ([] if problem == 'shared-retired' else ['peer'])
+
+
 def test_two_sites_deduplicate_nothing_and_require_exact_external_binding(cfg, monkeypatch):
     primary = dict(server='fixture', ag_root=cfg['remote']['ag_root'])
     sites = dict(one=primary, two=primary)
@@ -227,13 +314,19 @@ def test_two_sites_deduplicate_nothing_and_require_exact_external_binding(cfg, m
     ag = foreign_job(cfg)
     external = foreign_job(cfg, Job_Name='manual-sp', init_work_dir='/fixture/manual',
                            Output_Path='fixture:/fixture/manual/out.log')
-    monkeypatch.setattr(retire, '_observe', lambda cfg, name, site, transport:
-                        {ag['job_id']: ag} if name == 'one' else {external['job_id']: external})
+    observed = []
+
+    def observe(cfg, name, site, transport):
+        observed.append(name)
+        return {ag['job_id']: ag} if name == 'one' else {external['job_id']: external}
+
+    monkeypatch.setattr(retire, '_observe', observe)
     binding = dict(cluster='two', job=retire._projection(external), source='Synthetic author attribution')
     assertions = dict(manual=[binding], departed=[])
     accepted = retire._census(cfg, scope, sites, assertions, dict(one=None, two=None), publishing=True)
     assert accepted['one'][0]['attribution'] == 'ag'
     assert accepted['two'][0]['attribution'] == 'reviewed-external'
+    assert observed == ['one', 'two', 'one', 'two']
     changed = deepcopy(assertions)
     changed['manual'][0]['job']['queued_at'] = 'Different time'
     with pytest.raises(ValueError, match='conflicts with signed external attribution'):
