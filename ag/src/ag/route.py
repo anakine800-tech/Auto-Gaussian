@@ -423,8 +423,11 @@ def _placement_records(cfg, placements):
         elif item['round_id'] is not None:
             raise ValueError('Round placement requires a wakeup identity')
         if item.get('target_node') is not None:
-            from ag.node_targeting import allowed
-            allowed(entry, item['target_node'])
+            from ag.node_targeting import node_name
+            if scheduler_kind(entry) != 'pbs':
+                raise ValueError('Only PBS reservations can have a named target')
+            # An existing reservation retains its target when admission policy changes.
+            node_name(item['target_node'])
         if (item['state'] not in ('reserved', 'unknown', 'queued', 'running', 'finished')
                 or type(item['cores']) is not int or item['cores'] < 1
                 or type(item['mem_gb']) is not int or item['mem_gb'] < 1):
