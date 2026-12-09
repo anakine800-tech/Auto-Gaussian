@@ -220,6 +220,46 @@ def test_seal_fails_closed_after_changes(cfg, historical, damage):
         accounting.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg))
 
 
+def test_shared_account_uses_current_inventory_without_full_attribution(cfg, historical):
+    root, key, _, account, seal = historical
+    digest = retire.review(cfg, key, EMPTY)['proposal_sha256']
+    retire.review(cfg, key, EMPTY, seal=digest, quote='Synthetic approval')
+    before = seal.read_bytes()
+    account.active[0]['init_work_dir'] = '/fixture/unbound'
+    active = {row['job_id']: row for row in account.active}
+    for identity in [None, ('0' * 64, 'fixture', active), (accounting.account_identity(cfg), 'other', active)]:
+        with pytest.raises(ValueError, match='no verified attribution'):
+            retire.live_verifier(cfg, observed_account=identity)
+    observed = (accounting.account_identity(cfg), 'fixture', active)
+    verifier = retire.live_verifier(cfg, observed_account=observed)
+    assert accounting.read_pbs_reservations(cfg, retirement=verifier)['placements'] == []
+    assert verifier.checked == {root.name} and seal.read_bytes() == before
+
+
+@pytest.mark.parametrize('conflict', ['old-id', 'old-name', 'old-directory', 'departed', 'new-attempt', 'seal'])
+def test_shared_account_still_verifies_retirement(cfg, historical, conflict):
+    root, key, _, account, seal = historical
+    assertions = dict(manual=[], departed=[dict(cluster='default', job_id='303.fixture')])
+    preview = retire.review(cfg, key, assertions)
+    retire.review(cfg, key, assertions, seal=preview['proposal_sha256'], quote='Synthetic approval')
+    job = account.active[0]
+    if conflict == 'old-id':
+        job['job_id'] = '123.fixture'
+    elif conflict == 'old-name':
+        job['Job_Name'] = preview['proposal']['scope']['jobs'][0]['job_name']
+    elif conflict == 'old-directory':
+        job['Variable_List'] = 'PBS_O_WORKDIR=' + cfg['remote']['ag_root'] + '/' + root.name
+    elif conflict == 'departed':
+        job['job_id'] = '303.fixture'
+    elif conflict == 'new-attempt':
+        (root / 'attempts' / 'old-water-009-sp').mkdir()
+    else:
+        seal.write_bytes(seal.read_bytes() + b'\n')
+    observed = (accounting.account_identity(cfg), 'fixture', {job['job_id']: job})
+    with pytest.raises(ValueError, match='Historical study|changed|binding'):
+        accounting.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg, observed_account=observed))
+
+
 def test_two_sites_deduplicate_nothing_and_require_exact_external_binding(cfg, monkeypatch):
     primary = dict(server='fixture', ag_root=cfg['remote']['ag_root'])
     sites = dict(one=primary, two=primary)

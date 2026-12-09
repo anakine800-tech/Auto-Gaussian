@@ -563,6 +563,21 @@ study。符号链接或不符的目录身份会阻断核算。prepare 尚未消�
 `selectable` 表示可申请，`capacity.availability` 表示本次观察到的物理容量。
 作业号和排队状态来自 PBS 接单回执及后续观察，程序开始另查绑定的启动回执。
 
+### 手动共享账号准入
+
+共享登录账号可以在同一站点策略显式填写 `manual_account_nodes`。它是 `remaining_nodes`
+的子集，排除拒绝及特殊限制节点。具名手动准备与提交使用当前 `qstat` 和 `qselect`
+一致的完整账号清单计入运行、挂起、排队及外部作业。账号、节点核位、档位和本机未回显预留继续逐项核验。
+同一账号和 PBS 服务端的有效封存回执可以复用这份实时清单检查归档作业已离队，省去对共享账号所有活动作业的本机研究归属匹配。
+目录、登记、回执和站点绑定仍须核对，其他账号和自主流程沿用完整归属核验。
+
+`ag nodes --cluster ENTRY --live --json` 直接用正式 PBS 查询显示获准手动候选。普通节点查询和路由仍用常驻监控缓存。
+独立 CLI 可以给 `nodes --live`、`prepare`、`submit` 加 `--pbs-node-policy FILE`，
+让节点策略只作用于当前调用。私有 JSON 包含 `cluster`、`manual_account_nodes` 和 `denied_nodes`。
+例如 `{"cluster":"fixture","manual_account_nodes":["compute-a"],"denied_nodes":["compute-last"]}`。
+文件仅指定有效站点中的手动名单及追加拒绝节点。原配置保有账号、核数上限、授权和资源口径。
+具名提交继续绑定冻结包，且在批准消费前和上传后各作一次正式复查。
+
 ## 手动取消核验顺序
 
 T240 为 `ag cancel` 提供三条手动授权路径。省略授权选项时由负责人点击 Mac 系统对话框。

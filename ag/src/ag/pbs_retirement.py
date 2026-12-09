@@ -306,7 +306,23 @@ class Verifier:
         self.checked.add(path.name)
 
 
-def live_verifier(cfg):
+def _check_shared_account_absence(scope, sites, assertions, own):
+    # Matching qstat and qselect inventories supply the same login's jobs.
+    # Unrelated jobs can lack workdir evidence. A visible reference to the
+    # retired study or a known departed job still blocks use of the receipt.
+    _, departed = _assertions(assertions, sites)
+    excluded_ids = {item['job_id'] for item in scope['jobs']} | {job for _, job in departed}
+    excluded_names = {item['job_name'] for item in scope['jobs']}
+    retired_study = Path(scope['study_path']).name
+    for job_id, row in own.items():
+        workdirs = re.findall(r'(?:^|,)PBS_O_WORKDIR=([^,]+)', row.get('Variable_List', ''))
+        paths = [*workdirs, row.get('init_work_dir', ''), row.get('Output_Path', '')]
+        _require(job_id not in excluded_ids and row.get('Job_Name') not in excluded_names
+                 and all(retired_study not in PurePosixPath(path).parts for path in paths),
+                 'Historical study or a departed job is present in the shared PBS account')
+
+
+def live_verifier(cfg, *, observed_account=None):
     # Gather remote data before the caller acquires the machine mutex.
     try:
         with records._registry(REGISTRY) as registry:
@@ -321,7 +337,12 @@ def live_verifier(cfg):
         scope = record['proposal']['scope']
         sites = _sites(cfg, scope)
         _require(sites == record['proposal']['sites'], 'Retirement PBS site bindings changed')
-        _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False)
+        assertions = record['proposal']['assertions']
+        if observed_account is not None and all(
+                (site['account_sha256'], site['server']) == observed_account[:2] for site in sites.values()):
+            _check_shared_account_absence(scope, sites, assertions, observed_account[2])
+        else:
+            _census(cfg, scope, sites, assertions, _transports(cfg, sites), publishing=False)
         verified[key] = sha256(raw).hexdigest()
     return Verifier(cfg, live=verified) if verified else None
 

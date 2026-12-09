@@ -11,7 +11,7 @@ from string import Template
 from ag import capacity, pbs, remote
 from ag.config import (RESOURCE_TIERS, committed_cap, optional_resource_caps, scheduler_kind,
                        select_cluster, shared_clusters)
-from ag.transport import require_ok
+from ag.transport import SSHTransport, require_ok
 
 # Append the whole node without changing existing option order or the default.
 FRACTIONS = ('1/2', '1/4', '1')
@@ -52,7 +52,8 @@ def validate_policy(cfg):
     if 'occupied_policy' in p:
         site = p['occupied_policy']
         queue = cfg.get('queue') if cfg.get('scheduler') == 'pbs' else cfg['scheduler']['queue']
-        if (not isinstance(site, dict) or set(site) - {'remaining_nodes'} != {'server', 'queue', 'queue_nodes', 'empty_only'}
+        optional = {'remaining_nodes', 'manual_account_nodes'}
+        if (not isinstance(site, dict) or set(site) - optional != {'server', 'queue', 'queue_nodes', 'empty_only'}
                 or not isinstance(site['server'], str)
                 or not re.fullmatch(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*', site['server'])
                 or site['queue'] != queue):
@@ -66,6 +67,37 @@ def validate_policy(cfg):
             if classified.intersection(names):
                 raise ValueError('Conflicting occupied-node policy')
             classified.update(names)
+        names = site.get('manual_account_nodes', [])
+        eligible = set(site.get('remaining_nodes', [])) - set(p['denied_nodes']) - set(p['restricted_nodes'])
+        if (not isinstance(names, list) or any(node_name(n) != n for n in names)
+                or len(set(names)) != len(names) or not set(names) <= eligible):
+            raise ValueError('Manual PBS account policy requires explicit remaining, non-denied nodes')
+
+
+def manual_account_nodes(cfg):
+    return cfg.get('node_targeting', {}).get('occupied_policy', {}).get('manual_account_nodes', [])
+
+
+def with_manual_account_policy(cfg, cluster, policy):
+    """Narrow one invocation while retaining the installed account and limits."""
+    selected = select_cluster(cfg, cluster)
+    targeting = selected.get('node_targeting', {})
+    site = targeting.get('occupied_policy')
+    if (site is None or not isinstance(policy, dict)
+            or set(policy) != {'cluster', 'manual_account_nodes', 'denied_nodes'} or policy['cluster'] != cluster):
+        raise ValueError('Manual PBS node policy must name the configured occupied PBS entry')
+    denied, names = policy['denied_nodes'], policy['manual_account_nodes']
+    if not isinstance(denied, list) or not isinstance(names, list) or not names:
+        raise ValueError('Manual PBS node policy requires node lists and at least one manual node')
+    denied = sorted(set(targeting['denied_nodes']).union(node_name(name) for name in denied))
+    site = dict(site, manual_account_nodes=names)
+    targeting = dict(targeting, denied_nodes=denied, occupied_policy=site)
+    validate_policy(dict(selected, node_targeting=targeting))
+    if 'clusters' not in cfg:
+        return dict(cfg, node_targeting=targeting)
+    entries = dict(cfg['clusters'])
+    entries[cluster] = dict(entries[cluster], node_targeting=targeting)
+    return dict(cfg, clusters=entries)
 
 
 def allowed(cfg, name):
@@ -161,7 +193,7 @@ def _check_own_allocations(jobs, username, rows):
         raise ValueError('PBS login-account node allocation could not be reconciled')
 
 
-def _unobserved_cores(cfg, own, username, claimed, live_names):
+def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account_server=None):
     from ag import autonomy_submission as records, config, pbs_retirement, route, status
     identity = config.ssh_identity(cfg)
     if identity is None or identity[2] != username:
@@ -171,7 +203,10 @@ def _unobserved_cores(cfg, own, username, claimed, live_names):
     source = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
               if '_cluster_entries' in cfg else cfg)
     peers = shared_clusters(cfg)
-    retirement = pbs_retirement.live_verifier(source)
+    options = {}
+    if shared_account_server is not None:
+        options['observed_account'] = (records.account_identity(cfg), shared_account_server, own)
+    retirement = pbs_retirement.live_verifier(source, **options)
     with records.machine_lock(create=False):
         options = {'retirement': retirement} if retirement is not None else {}
         local = records.read_pbs_reservations(source, **options)['placements']
@@ -211,7 +246,7 @@ def _unobserved_cores(cfg, own, username, claimed, live_names):
     return held
 
 
-def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None):
+def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None, *, shared_account=False):
     servers = account_servers(cfg)
     if not servers:
         result = {}
@@ -237,7 +272,8 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None)
         notice = bool(response.stderr)
         _check_own_allocations(jobs, username, rows)
         try:
-            held = _unobserved_cores(cfg, own, username, claimed, live_names)
+            held = _unobserved_cores(cfg, own, username, claimed, live_names,
+                                     shared_account_server=server if shared_account else None)
         except (ValueError, OSError) as exc:
             raise ValueError('Shared-account local reservations could not be verified') from exc
         result = dict(occupied_queue_account=dict(server=server, committed=running + queued + held,
@@ -381,17 +417,33 @@ def admission(row, cores, mem_gb, cfg=None):
                 capacity=assessment)
 
 
-def candidates(cfg, cluster='default', *, now=None):
+def candidates(cfg, cluster='default', *, now=None, live=False):
     from ag.route import _snapshot
     selected = select_cluster(cfg, cluster)
     if 'node_targeting' not in selected:
         raise ValueError('Node targeting is not enabled for this entry')
     validate_policy(selected)
-    source_cfg = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
-                  if '_cluster_entries' in cfg else cfg)
-    snapshot = _snapshot(source_cfg, cluster, now or datetime.now(timezone.utc))
-    data = snapshot['data']
-    rows = data['cluster'].get('nodes', []) if snapshot['fresh'] else []
+    scoped_nodes = manual_account_nodes(selected)
+    if live:
+        from ag.config import ssh_identity
+        if not scoped_nodes:
+            raise ValueError('Live manual PBS discovery requires configured manual_account_nodes')
+        identity = ssh_identity(selected)
+        if identity is None:
+            raise ValueError('Cannot identify local SSH scheduler account')
+        transport = SSHTransport(selected, read_only=True)
+        rows, _, _ = _live_account_rows(selected, transport, identity[2], shared_account=True)
+        rows = [row for row in rows if row['name'] in scoped_nodes]
+        sampled_at, fresh, valid_until = datetime.now(timezone.utc).isoformat(), True, None
+    else:
+        source_cfg = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
+                      if '_cluster_entries' in cfg else cfg)
+        snapshot = _snapshot(source_cfg, cluster, now or datetime.now(timezone.utc))
+        data = snapshot['data']
+        sampled_at, fresh = snapshot['sampled_at'], snapshot['fresh']
+        rows = data['cluster'].get('nodes', []) if fresh else []
+        valid_until = ((datetime.fromisoformat(sampled_at) + timedelta(seconds=3 * data['interval_seconds'])).isoformat()
+                       if fresh else None)
     if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
         rows = []
     policy = selected['node_targeting']
@@ -407,7 +459,9 @@ def candidates(cfg, cluster='default', *, now=None):
             status, reason = 'forbidden', 'Submission to this node is forbidden'
         elif name in policy['restricted_nodes']:
             status, reason = 'restricted', 'Special CPU mapping/allocation remains unverified'
-        elif not snapshot['fresh']:
+        elif live and name not in scoped_nodes:
+            status, reason = 'restricted', 'Node is outside the manual PBS account policy'
+        elif not fresh:
             status, reason = 'stale', 'Monitor snapshot is unavailable, failed or stale'
         else:
             status, reason = idle(row)
@@ -433,14 +487,14 @@ def candidates(cfg, cluster='default', *, now=None):
         result.append(dict(name=name, priority_group=groups.get(name), order=i + 1,
                            priority=i + 1, status=status, reason=reason, options=opts,
                            selectable=selectable, selectable_reason=selectable_reason))
-    valid_until = ((datetime.fromisoformat(snapshot['sampled_at']) +
-                    timedelta(seconds=3 * data['interval_seconds'])).isoformat()
-                   if snapshot['fresh'] else None)
-    return dict(schema='ag-node-targets/1', cluster=cluster, fresh=snapshot['fresh'],
-                sampled_at=snapshot['sampled_at'], valid_until=valid_until, nodes=result)
+    result = dict(schema='ag-node-targets/1', cluster=cluster, fresh=fresh,
+                  sampled_at=sampled_at, valid_until=valid_until, nodes=result)
+    if live:
+        result['account_mode'] = 'shared-pbs'
+    return result
 
 
-def prepare(cfg, cluster, template, tier, target, fraction):
+def prepare(cfg, cluster, template, tier, target, fraction, *, manual=False):
     selected = select_cluster(cfg, cluster)
     if 'node_targeting' not in selected:
         if target is not None or fraction is not None:
@@ -450,7 +504,7 @@ def prepare(cfg, cluster, template, tier, target, fraction):
         raise ValueError('Node targeting supports only Gaussian and FormChk')
     allowed(selected, target)
     fraction = fraction or '1/2'
-    rows = candidates(cfg, cluster)['nodes']
+    rows = candidates(cfg, cluster, live=manual and target in manual_account_nodes(selected))['nodes']
     row = next(r for r in rows if r['name'] == target)
     option = next((o for o in row['options'] if o['fraction'] == fraction), None)
     if not row['selectable']:
@@ -480,18 +534,26 @@ def validate_binding(cfg, m):
         raise ValueError('Bound node resources differ from the configured tier')
 
 
-def fresh_check(cfg, m, transport, username=None, claimed=False):
+def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False):
     from ag.status import parse_jobs
-    validate_binding(cfg, m)
     servers = account_servers(cfg)
-    if 'node_target' not in m and not servers:
-        return
     jobs = parse_jobs(require_ok(transport.run(remote.jobs()), 'target qstat'))
     text = require_ok(transport.run(remote.nodes()), 'target pbsnodes')
     rows = strict_nodes(text, jobs, next(iter(servers), None), username)
-    account = observe_occupied_account(cfg, rows, jobs, username, transport, m if claimed else None)
+    account = observe_occupied_account(cfg, rows, jobs, username, transport, claimed,
+                                       shared_account=shared_account)
     if account.get('occupied_queue_notice'):
         print(account['occupied_queue_notice'], file=sys.stderr)
+    return rows, account, jobs
+
+
+def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False):
+    validate_binding(cfg, m)
+    if 'node_target' not in m and not account_servers(cfg):
+        return
+    shared_account = manual and m.get('node_target', {}).get('name') in manual_account_nodes(cfg)
+    rows, account, jobs = _live_account_rows(cfg, transport, username, claimed=m if claimed else None,
+                                             shared_account=shared_account)
     if 'node_target' not in m:
         refusal = account_refusal(cfg, account, m['cores'])
         if refusal:
