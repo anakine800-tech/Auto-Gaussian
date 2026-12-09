@@ -200,11 +200,16 @@ def _observe(cfg, name, site, transport):
     return own
 
 
-def _census(cfg, scope, sites, assertions, transports, *, publishing):
+def _census(cfg, scope, sites, assertions, transports, *, publishing, observed_account=None):
     manual, departed = _assertions(assertions, sites)
     first, second, matched = {}, {}, set()
     for pool in (first, second) if publishing else (first,):
         for name, site in sorted(sites.items()):
+            if (not publishing and observed_account is not None
+                    and (site['account_sha256'], site['server']) == observed_account[:2]):
+                _check_shared_account_absence(scope, name, departed, observed_account[2])
+                pool[name] = []
+                continue
             own = _observe(cfg, name, site, transports[name])
             pool[name], used = _classify(own, site, scope, name, manual)
             _require(not any(cluster == name and job in own for cluster, job in departed),
@@ -306,13 +311,13 @@ class Verifier:
         self.checked.add(path.name)
 
 
-def _check_shared_account_absence(scope, sites, assertions, own):
+def _check_shared_account_absence(scope, cluster, departed, own):
     # Matching qstat and qselect inventories supply the same login's jobs.
     # Unrelated jobs can lack workdir evidence. A visible reference to the
     # retired study or a known departed job still blocks use of the receipt.
-    _, departed = _assertions(assertions, sites)
-    excluded_ids = {item['job_id'] for item in scope['jobs']} | {job for _, job in departed}
-    excluded_names = {item['job_name'] for item in scope['jobs']}
+    retired = [item for item in scope['jobs'] if item['cluster'] == cluster]
+    excluded_ids = {item['job_id'] for item in retired} | {job for name, job in departed if name == cluster}
+    excluded_names = {item['job_name'] for item in retired}
     retired_study = Path(scope['study_path']).name
     for job_id, row in own.items():
         workdirs = re.findall(r'(?:^|,)PBS_O_WORKDIR=([^,]+)', row.get('Variable_List', ''))
@@ -337,12 +342,8 @@ def live_verifier(cfg, *, observed_account=None):
         scope = record['proposal']['scope']
         sites = _sites(cfg, scope)
         _require(sites == record['proposal']['sites'], 'Retirement PBS site bindings changed')
-        assertions = record['proposal']['assertions']
-        if observed_account is not None and all(
-                (site['account_sha256'], site['server']) == observed_account[:2] for site in sites.values()):
-            _check_shared_account_absence(scope, sites, assertions, observed_account[2])
-        else:
-            _census(cfg, scope, sites, assertions, _transports(cfg, sites), publishing=False)
+        _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False,
+                observed_account=observed_account)
         verified[key] = sha256(raw).hexdigest()
     return Verifier(cfg, live=verified) if verified else None
 
