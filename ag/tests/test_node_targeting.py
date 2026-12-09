@@ -1139,6 +1139,51 @@ def test_hidden_queue_counts_other_entry_unobserved_reservation(targeted, monkey
     assert nt.admission(occupied, 12, 24, selected)['selectable']
 
 
+@pytest.mark.parametrize('scheduler_visible', [False, True])
+def test_manual_denial_keeps_existing_named_reservation(targeted, monkeypatch, capsys, scheduler_visible):
+    from ag import cli
+
+    cfg, args = targeted
+    old_node = nodes().replace('compute-a', 'compute-last')
+    snapshot(cfg, nt.strict_nodes(old_node, []))
+    monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+    monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+    manifest = attempt.prepare(cfg, **(args | dict(target_node='compute-last')))
+    accepted = TargetFake(cfg)
+    accepted.node_text = old_node
+    accepted.qsub = Result(stdout='835.fixture\n')
+    accepted.job = Result(stdout=f"Job Id: 835.fixture\n    Job_Name = {manifest['pbs_job_name']}\n    job_state = Q\n")
+    submit.submit(cfg, [manifest['attempt_id']], accepted)
+
+    queue_site(cfg)
+    cfg['node_targeting']['occupied_policy'].update(queue_nodes=[], remaining_nodes=['compute-a'])
+    policy_file = args['input_path'].with_name('node-policy.json')
+    policy_file.write_text(json.dumps(dict(cluster='default', manual_account_nodes=['compute-a'],
+                                           denied_nodes=['compute-last'])))
+    fake = OwnListFake(cfg)
+    fake.node_text = fake.node_text.replace('np = 48', 'np = 64')
+    if scheduler_visible:
+        fake.node_text += old_node + '    jobs = 0-23/835.fixture\n'
+        fake.qstat = Result(stdout=fake.qstat.stdout + (
+            f"Job Id: 835.fixture\n    Job_Owner = fixture@fixture\n    Job_Name = {manifest['pbs_job_name']}\n"
+            '    job_state = R\n    Resource_List.nodes = compute-last:ppn=24\n    exec_host = compute-last/0-23\n'))
+        fake.account = Result(stdout='AG_OWNER fixture\n833.fixture\n835.fixture\nAG_END\n')
+    monkeypatch.setattr(nt, 'SSHTransport', lambda selected, *, read_only: fake)
+    monkeypatch.setattr(cli, 'load_config', lambda: cfg)
+
+    def discover(cap):
+        cfg['resources']['max_committed_cores'] = cap
+        assert cli.main(['nodes', '--live', '--json', '--pbs-node-policy', str(policy_file)]) == 0
+        return {row['name']: row for row in json.loads(capsys.readouterr().out)['nodes']}
+
+    # The visible 4 cores, old 24-core reservation and new 16-core request sum to 44.
+    rows = discover(44)
+    assert rows['compute-last']['status'] == 'forbidden'
+    candidate = next(option for option in rows['compute-a']['options'] if option['cores'] == 16)
+    assert candidate['selectable'], candidate['selectable_reason']
+    assert 'core limit exceeded' in discover(43)['compute-a']['selectable_reason']
+
+
 @pytest.mark.parametrize('problem', ['denied', 'restricted', 'outside-remaining', 'duplicate'])
 def test_manual_account_policy_rejects_bad_scope(targeted, problem):
     cfg, _ = targeted
