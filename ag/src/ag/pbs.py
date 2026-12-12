@@ -436,10 +436,15 @@ def job_fields(job, sampled_at, tz=None, *, time_sources=None):
     """Display facts; optional time_sources stays internal to this observation."""
     running = job['job_state'] in ('R', 'E')
     cores = None
+    nodes = None
     if running:
         hosts = job.get('exec_host', '').split('+')
         if all('/' in host for host in hosts):
             cores = sum(slot_count(host.split('/', 1)[1]) for host in hosts)
+            names = dict.fromkeys(host.partition('/')[0] for host in hosts)
+            names.pop('', None)
+            if not any(re.search(r'\s', name) for name in names):
+                nodes = list(names) or None
     elif job.get('Resource_List.nodes'):
         # Same node/ppn arithmetic as status.occupied; other users' arrays must
         # not change that function's stricter admission policy for our account.
@@ -466,7 +471,7 @@ def job_fields(job, sampled_at, tz=None, *, time_sources=None):
         elapsed = duration_seconds(job.get('resources_used.walltime'))
         if elapsed is not None:
             source = 'walltime_used'
-    return dict(cores=cores, cores_kind='allocated' if running else 'requested',
+    return dict(cores=cores, cores_kind='allocated' if running else 'requested', nodes=nodes,
                 mem_gb=memory_gb(job.get('Resource_List.mem')), start_time=start,
                 qtime=queued, elapsed_seconds=elapsed, elapsed_source=source,
                 walltime_limit_seconds=duration_seconds(job.get('Resource_List.walltime')))

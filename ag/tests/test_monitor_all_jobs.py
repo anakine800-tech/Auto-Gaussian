@@ -43,6 +43,7 @@ def test_all_jobs_association_allocated_requested_and_completed(cfg):
     assert [(r['cores'], r['cores_kind']) for r in rows] == [(6, 'allocated')] * 4 + [(8, 'requested')] * 2
     assert result['own']['cores_in_use'] == 8  # Admission accounting is unchanged.
     assert result['own']['jobs'] == [rows[0]]
+    assert [r['nodes'] for r in rows] == [['node-a', 'node-b']] * 4 + [None] * 2
     assert all(r['mem_source'] == 'scheduler' for r in rows)
     assert result['cluster']['job_summary_error'] is None
     assert result['own']['mem_running_gb'] == 12.0
@@ -50,6 +51,39 @@ def test_all_jobs_association_allocated_requested_and_completed(cfg):
     assert result['cluster']['job_summary'] == dict(running_jobs=4, running_cores=24,
         queued_jobs=2, queued_cores=16, others_running_jobs=3, others_running_cores=18,
         others_queued_jobs=2, others_queued_cores=16)
+
+
+@pytest.mark.parametrize(('state', 'exec_host', 'expected'), [
+    ('R', 'node-a/0-7+node-a/8-15', ['node-a']),
+    ('R', 'node-b/0-3+node-a/0-3+node-b/4-7', ['node-b', 'node-a']),
+    ('E', '/0+node-a/0*2', ['node-a']),
+    ('Q', 'node-a/0-3', None),
+    ('H', 'node-a/0-3', None),
+    ('S', 'node-a/0-3', None),
+    ('R', None, None),
+    ('R', '', None),
+    ('R', 'node-a', None),
+    ('R', 'node-a/0+node-b', None),
+    ('R', '/0', None),
+])
+def test_pbs_job_fields_allocated_nodes(state, exec_host, expected):
+    record = {'job_state': state, 'Resource_List.nodes': 'compute-1:ppn=8'}
+    if exec_host is not None:
+        record['exec_host'] = exec_host
+    assert pbs.job_fields(record, NOW)['nodes'] == expected
+
+
+@pytest.mark.parametrize(('exec_host', 'cores'), [
+    ('compute a/0', 1),
+    ('node-a/0+node-b\t/0', 2),
+])
+def test_pbs_job_with_whitespace_in_exec_host_has_unknown_nodes(cfg, exec_host, cores):
+    raw = job(owner='userA', extra=f'    exec_host = {exec_host}\n')
+    result = monitor.observation(cfg, PBSFake(jobs=raw), 'userA', sampled_at=NOW)
+    own = result['own']['jobs']
+    assert own == result['cluster']['jobs']
+    assert own[0]['nodes'] is None
+    assert own[0]['cores'] == cores
 
 
 def test_unknown_mem_is_not_partial_sum(cfg):
@@ -412,6 +446,7 @@ def test_slurm_partition_totals_own_account_and_identified_node_rows(multi):
     assert [(n['name'], n['partition']) for n in result['cluster']['nodes']] == [('node-a', 'fixture')]
     assert result['cluster']['jobs'] == result['own']['jobs']
     assert all(r['mine'] and r['user'] == 'userA' for r in result['cluster']['jobs'])
+    assert all(r['nodes'] is None for r in result['cluster']['jobs'])
     assert result['own']['mem_running_gb'] is None
     assert all(r['mem_gb'] is None and r['mem_source'] is None for r in result['own']['jobs'])
     assert result['cluster']['job_summary_error'] is None
