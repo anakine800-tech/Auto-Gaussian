@@ -1,12 +1,17 @@
 """Authorized cancellation of a recorded exact job ID."""
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
+import fcntl
+import json
+import math
 import os
 import re
+import stat
+import time
 
-from ag import approval, attempt, autonomy, confirm, journal, remote, state, submission
+from ag import approval, attempt, autonomy, confirm, journal, remote, state, study, submission
 from ag.config import for_manifest, scheduler_kind
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
@@ -14,12 +19,142 @@ from ag.submit import UserCancelled
 from ag.transport import require_ok
 
 
-CANCEL_CLAIMED = 'Exact-job cancellation already attempted; no retry'
+CANCEL_CLAIMED = 'Exact-job cancellation already attempted; no retry without a fresh active ag status observation'
+_PBS_ACTIVE = frozenset('EQHRTWBS')
 
 
-def _require_unclaimed(path):
-    if os.path.lexists(path / '.cancel-claim'):
+@contextmanager
+def _cancel_lock(path):
+    target = study.local_path(path.parent.parent, path)
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # All configurations share the Attempt inode. Acquiring this mutex
+        # leaves historical Attempt directories untouched before authorization.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), target.lstat()):
+            raise ValueError('Invalid cancellation lock')
+        yield
+    finally:
+        os.close(fd)
+
+
+def _last_claim(path):
+    first = path / '.cancel-claim'
+    retries = {}
+    for file in path.glob('.cancel-claim-*'):
+        number = re.fullmatch(r'\.cancel-claim-([1-9][0-9]{0,15})', file.name)
+        if not number or not stat.S_ISREG(file.lstat().st_mode):
+            raise ValueError('Invalid cancellation retry claim')
+        retries[int(number[1])] = file
+    if not os.path.lexists(first) and not retries:
+        return None
+    if (not os.path.lexists(first) or not stat.S_ISREG(first.lstat().st_mode)
+            or (retries and max(retries) != len(retries))):
+        raise ValueError('Incomplete cancellation claim history')
+    return retries[len(retries)] if retries else first
+
+
+def _retry_observation(path, current, binding, last_claim, scheduler):
+    proof = None
+    last_outcome = 0
+    log = study.local_path(path.parent.parent, path.parent.parent / 'journal.jsonl')
+    with log.open() as handle:
+        for row in map(json.loads, handle):
+            if row['attempt_id'] != path.name:
+                continue
+            if row['action'] == 'cancel' and row['result'] in ('succeeded', 'failed_or_unknown'):
+                last_outcome = approval.timestamp(row['ts']).timestamp()
+                proof = None
+            if row['action'] == 'cancel_status':
+                proof = row['detail'] if row['result'] == 'active' else None
+    if (not isinstance(proof, dict) or proof.get('claim') != last_claim.name
+            or proof.get('binding') != binding or proof.get('scheduler') != scheduler
+            or type(proof.get('query_started_at')) is not float
+            or not math.isfinite(proof['query_started_at'])
+            or proof['query_started_at'] <= max(last_claim.stat().st_mtime, last_outcome)
+            or type(proof.get('scheduler_observed_at')) not in (int, float)
+            or not math.isfinite(proof['scheduler_observed_at'])
+            or proof['scheduler_observed_at'] < proof['query_started_at']
+            or proof.get('scheduler_observed_at') != current.get('scheduler_observed_at')
+            or not isinstance(proof.get('scheduler_state'), str)
+            or proof.get('scheduler_state') != current.get('scheduler_state')):
         raise ValueError(CANCEL_CLAIMED)
+    from ag.slurm import ACTIVE
+    if proof['scheduler_state'] not in (ACTIVE if scheduler == 'slurm' else _PBS_ACTIVE):
+        raise ValueError(CANCEL_CLAIMED)
+    return proof
+
+
+class _QueueObservation:
+    """Retain live squeue evidence; active sacct data alone cannot prove queue presence."""
+
+    def __init__(self, transport, job, manifest, partition):
+        self.transport = transport
+        self.command = remote.slurm_jobs(job)
+        self.job, self.name, self.partition = job, manifest['attempt_id'], partition
+        self.scheduler_state = None
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+    def for_cluster(self, cfg):
+        self.transport = bound_transport(self.transport, cfg)
+        return self
+
+    def run(self, command):
+        from ag import slurm
+
+        result = self.transport.run(command)
+        if command == self.command:
+            self.scheduler_state = None
+            rows = slurm.parse_queue(result.stdout) if result.returncode == 0 else []
+            if len(rows) == 1:
+                row = rows[0]
+                if ((row['job_id'], row['name']) == (self.job, self.name)
+                        and (self.partition is None or row['partition'] == self.partition)
+                        and row['state'] in slurm.ACTIVE):
+                    self.scheduler_state = row['state']
+        return result
+
+
+def observe_status(cfg, path, transport, **options):
+    """Attach retry evidence only to an upgraded, completed CLI status query."""
+    from ag import status
+
+    if not os.path.lexists(path / '.cancel-claim'):
+        return status.check(cfg, path, transport, **options)
+    publication = options.get('publication') or nullcontext
+    with _cancel_lock(path):
+        last = _last_claim(path)
+        if last is None:
+            raise ValueError('Cancellation claim changed before status query')
+        with publication():
+            # Invalidate earlier evidence before any IO, including when the
+            # transport fails or leaves a previously active status unchanged.
+            journal.append(path.parent.parent, 'cancel_status', path.name, 'started')
+        current = state.read(path)
+        manifest = attempt.read_manifest(path)
+        job, binding = _job_binding(path, manifest, current)
+        started = time.time()
+        slurm = scheduler_kind(cfg) == 'slurm'
+        if slurm:
+            transport = _QueueObservation(transport, job, manifest, cfg.get('partition'))
+        result = status.check(cfg, path, transport, **options)
+        scheduler_state = result.get('scheduler_state')
+        observed_at = result.get('scheduler_observed_at')
+        exact_active = (transport.scheduler_state is not None and transport.scheduler_state == scheduler_state
+                        if slurm else scheduler_state in _PBS_ACTIVE
+                        and (result.get('observation') or {}).get('job_id') == job)
+        if (exact_active and type(observed_at) in (int, float) and math.isfinite(observed_at)
+                and observed_at >= started and _job_binding(path, manifest, result) == (job, binding)):
+            with publication():
+                if state.read(path) != result:
+                    raise ValueError('Attempt state changed during observation; refresh required')
+                journal.append(path.parent.parent, 'cancel_status', path.name, 'active', dict(
+                    claim=last.name, binding=binding, query_started_at=started,
+                    scheduler='slurm' if slurm else 'pbs', scheduler_state=scheduler_state,
+                    scheduler_observed_at=observed_at))
+        return result
 
 
 def _job_binding(path, manifest, current):
@@ -40,16 +175,19 @@ def _job_binding(path, manifest, current):
 
 
 def cancellation_target(path, manifest, current):
-    _require_unclaimed(path)
-    status = current['state']
-    if status in ('finished', 'fetched') and current.get('scheduler_residue') is True:
-        status = 'scheduler_residue'
-    elif status not in approval.ACTIVE_CANCEL_STATES:
+    last_claim = _last_claim(path)
+    lifecycle = current['state']
+    terminal = lifecycle in ('finished', 'fetched', 'cancelled')
+    residue = (lifecycle in ('finished', 'fetched') and current.get('scheduler_residue') is True
+               or terminal and last_claim is not None)
+    if lifecycle not in approval.ACTIVE_CANCEL_STATES and not residue:
         raise ValueError('Cancellation requires an active job or scheduler residue and recorded job ID')
     if current.get('queue_handoff') == 'departed' or not current.get('job_id'):
         raise ValueError('Cancellation requires an active job or scheduler residue and recorded job ID')
     job, binding = _job_binding(path, manifest, current)
-    return job, binding, status
+    proof = (_retry_observation(path, current, binding, last_claim, manifest.get('scheduler', 'pbs'))
+             if last_claim else None)
+    return job, binding, 'scheduler_residue' if residue else lifecycle, proof
 
 
 def cancel(cfg, path, transport, *, approval_id=None, policy_name=None):
@@ -71,12 +209,13 @@ def cancel(cfg, path, transport, *, approval_id=None, policy_name=None):
             raise ValueError('Submission binding changed during cancellation')
         return current
 
-    with submission_lock(cfg):
+    with _cancel_lock(path), submission_lock(cfg):
         with publication():
             current = state.read(path)
             if attempt.read_manifest(path) != m:
                 raise ValueError('Submission binding changed before cancellation')
-            job, binding, canonical_state = cancellation_target(path, m, current)
+            target = cancellation_target(path, m, current)
+            job, binding, canonical_state, proof = target
         command = remote.slurm_cancel(job) if is_slurm else remote.cancel(job)
         if approval_id is None and policy_name is None:
             text = (f"{path.name}\nCluster: {cfg['_cluster']}\nJob: {current['job_id']}\n{m['template']} | {m['tier']} {m['cores']} cores | "
@@ -91,16 +230,24 @@ def cancel(cfg, path, transport, *, approval_id=None, policy_name=None):
         with publication():
             if bound_status() != current:
                 raise ValueError('Status changed during confirmation or authorization; no cancellation issued')
-            _require_unclaimed(path)
-            authorization = approval.authorize_cancel(cfg, root, binding, canonical_state,
+            if cancellation_target(path, m, current) != target:
+                raise ValueError('Cancellation evidence changed; no cancellation issued')
+            scope = dict(binding, retry_after=proof['claim']) if proof else binding
+            authorization = approval.authorize_cancel(cfg, root, scope, canonical_state,
                                                      approval_id=approval_id, policy_name=policy_name)
-            audit = dict(binding, job_id=current['job_id'], canonical_state=canonical_state,
+            audit = dict(scope, job_id=current['job_id'], canonical_state=canonical_state,
                          authorization=authorization)
-            approval.consume_cancel(root, binding, authorization)
+            approval.consume_cancel(root, scope, authorization)
             # qdel may succeed before SSH drops. Serialize the permanent claim
             # with owner observations, but release short locks before dispatch.
             try:
-                claim(path / '.cancel-claim')
+                if proof is None:
+                    claim(path / '.cancel-claim')
+                else:
+                    number = int(proof['claim'].removeprefix('.cancel-claim-')) if proof['claim'] != '.cancel-claim' else 0
+                    audit['cancel_claim'] = f'.cancel-claim-{number + 1}'
+                    approval.exclusive_write(root, path / audit['cancel_claim'], approval.json_bytes(dict(
+                        audit, schema='ag-cancel-claim/1', previous_observation=proof, claimed_at=journal.now())))
             except FileExistsError as exc:
                 raise ValueError(CANCEL_CLAIMED) from exc
         try:

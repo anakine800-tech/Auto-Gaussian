@@ -63,20 +63,23 @@ ag prepare --study '<STUDY_ID>' --cluster '<CLUSTER>' \
   --template gaussian --input '<INPUT_GJF>' --card opt-freq \
   --tier simple --walltime 01:00:00 --label optfreq \
   --method-basis '<方法依据>'
-ag approve --study '<STUDY_ID>' --attempt '<ATTEMPT_ID>' --quote '<负责人逐字原话>'
+ag approve --range --study '<STUDY_ID>' --quote '<负责人逐字原话>' \
+  --cluster '<CLUSTER>' --template gaussian --max-cores-per-job 8 \
+  --max-walltime 01:00:00 --max-attempts 2 --hours 4
 ag submit '<ATTEMPT_ID>' --approval '<批准ID>'
 ```
 
 `prepare` 要求 `--method-basis`。填写文献 DOI 与位置、已有方案及来源（注明没有文献先例且精度未经验证）、或兜底方法声明。
-展示结构、立体警告、电荷和多重度、完整 route、方法依据、资源、远程目录及哈希后再取得授权。
+在负责人明确授权的计算范围内可直接提交。完整结构、立体警告、电荷和多重度、route、方法依据、资源、目录和哈希保存在 `submission-summary.json`。负责人要求预览或需要越出批准范围时先展示摘要。
 普通严格 Gaussian 和 Gaussian CP 输入缺少 `%nprocshared` 时可按档位补齐。缺少 `%mem` 时可填入
 `min(核数 × 2, floor(档位内存 × 0.85))` GB。显式资源仍须匹配档位及内存上限。授权使用补齐后冻结的字节。
 同 study、同集群的父 checkpoint 复用须声明 `--parent-chk`，并核对因来源和取向而异的科学限制。
 [父力常数检查](#严格-gaussian-输入读取父力常数) · [父 checkpoint 报告](../docs/parent-chk-report.md)
 
-`approve` 记录最长 24 小时的一次性提交批准，可重复 `--attempt` 形成批次。
-提交可用 `--approval`、显式选择 `--policy`，或在两者均省略时请负责人点击 Mac 对话框。
-具名节点及放宽输入须在手动提交规则内明确允许。详见[手动提交核验顺序](../docs/DEVELOPING.md#提交流程规范顺序)
+`ag approve --range` 记录最长 24 小时的范围批准。可重复 `--cluster` 与 `--template`，在名单、时限和余额内可换入口或创建后继 Attempt。每次提交独占消费一个名额。具名节点需 `--allowed-node CLUSTER:NODE`，该入口须绑定获准节点；未列出节点的入口仅允许无定向提交。放宽输入需 `--allow-relaxed`。
+
+`ag approve --study <STUDY> --attempt <ID> --quote '<负责人逐字原话>'` 仍生成原一次性批准，可重复 `--attempt` 形成批次。提交可用 `--approval` 或显式选择 `--policy`，两者均省略时请负责人点击 Mac 对话框。
+详见[手动提交核验顺序](../docs/DEVELOPING.md#提交流程规范顺序)
 与[按节点及输入类型的授权](#具名-pbs-节点与放宽输入的提交授权)。
 
 ## 手动取消
@@ -105,11 +108,15 @@ set_at = "<含时区的 ISO 时间>"
 `studies`、`clusters` 和 `allowed_states` 是精确名单。可选 `expires_at` 须有效。
 允许的状态为 `submitted`、`running`、`stalled`，以及有调度器残留证据时的 `scheduler_residue`。
 显式选用的批准或规则校验失败即拒绝。`--approval` 与 `--policy` 互斥，提交批准与自主规则不授予手动取消权限。
-核对确切绑定、状态与授权后，先消费一次性批准的 `.used`（如适用），再独占创建永久 `.cancel-claim`。
-响应不明须保留声明并用 `ag status` 核对。取消回执须和调度器结束证据分别判断。
-[T240 已合并实现及验证范围](../docs/DEVELOPING.md#手动取消核验顺序)
+核对确切绑定、状态与授权后，先消费一次性批准的 `.used`（如适用），再独占创建本次取消声明。
+再次取消前用升级后的 `ag status <ATTEMPT_ID>` 查询，须在上次取消结果后成功确认同一作业仍活跃或在队。随后用新的取消批准、重新核验的显式取消策略或 Mac 点击派发一次。失败、缺席或旧字段不能充作活跃证据。原 `.cancel-claim` 与逐次声明均保留。
+[手动取消核验顺序](../docs/DEVELOPING.md#手动取消核验顺序)
 
 ## 监控与容量快照
+
+`ag overview --json` 汇总所有配置入口的现有监控缓存、本机 study 的运行状态与锁，以及当前 ag 可执行路径、Python 解释器、导入位置、版本、可识别的 Git 提交和 Skills 链接。以模块方式运行时，`ag_executable` 为 null，解释器仍可核对。用 `--study <STUDY>` 缩小 study 范围。只读取本地，不发起 SSH 或重新采样。
+
+`ag nodes --cluster '<ENTRY>' --json` 从缓存读取具名节点，入口未启用时返回 `disabled`，无新鲜快照时返回 `cache_unavailable`，均可用于持久批查。实际具名提交另核对节点准入。
 
 `ag monitor --watch 30` 在前台只读采样并保存 `ag-monitor/1`。间隔为 30–600 秒，单入口可配置
 `monitor_interval_seconds`。省略该字段时 PBS 用 watch 间隔，Slurm 至少 60 秒。

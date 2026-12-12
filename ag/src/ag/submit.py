@@ -818,10 +818,25 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                          in node_targeting.manual_account_nodes(cfg))
         if shared_manual:
             text += '\nPBS 手动准入使用完整共享账号清单与本机预留。'
+        manual_details = {}
+        relaxed_details = []
         for path, m, files in prepared:
             text += '\n' + path.name + '\n' + attempt.resource_summary(cfg, m, include_references=False) + node_targeting.summary(m)
-            if 'input_validation' in m:
-                text += '\n' + attempt.summary(cfg, m, files=files, include_resource_references=False)
+            relaxed = 'input_validation' in m
+            if autonomous_run is None or relaxed:
+                detail = attempt.summary(cfg, m, files=files, include_resource_references=False)
+                if autonomous_run is None:
+                    manual_details[path.name] = detail
+                elif relaxed:
+                    text += '\n' + detail
+            if relaxed and autonomous_run is None:
+                if dialog:
+                    # Keep the exact advanced input visible for explicit
+                    # confirmation, without archiving other members' bytes.
+                    relaxed_details.append(manual_details[path.name])
+                else:
+                    skipped = ', '.join(m['input_validation']['skipped_checks'])
+                    text += f'\n受控放宽输入，方法口径未核验。跳过检查：{skipped}'
             if path.name in attachments:
                 text += '\n' + path.name + ' | ' + parent_chk.summary(m['parent_chk'], attachments[path.name][1])
         if target_probes:
@@ -840,9 +855,10 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                      '由调度器执行，ag 未核实；必须由管理员实施，ag 未设置或验证该限制。')
         if budget_text:
             text += '\n' + budget_text
+        prompt = '\n'.join([text, *relaxed_details])
         # Keep stdout machine-readable for ag submit --json.
-        print(text, file=sys.stderr, flush=True)
-        if dialog and not confirm.confirm(text):
+        print(prompt, file=sys.stderr, flush=True)
+        if dialog and not confirm.confirm(prompt):
             for path, m, _ in prepared:
                 journal.append(path.parent.parent, 'submit', path.name, 'user_cancelled')
             raise UserCancelled('Submission cancelled; Attempts remain prepared')
@@ -856,8 +872,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         # mismatch in any member stops before authorization or remote writes.
         for path, m, files in prepared:
             attempt.recheck_submission(cfg, path, m, files, after_dialog=dialog)
-        if autonomous_run is None:
-            approval.consume(cfg, prepared, authorization)
+        range_approval = autonomous_run is None and approval.consume(cfg, prepared, authorization)
         results = []
         submitted = {}
         for path, m, files in prepared:
@@ -866,6 +881,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 # Approval consumption or earlier batch members can take
                 # time. Keep the resource and byte checks before each claim.
                 attempt.recheck_submission(cfg, path, m, files)
+                if range_approval:
+                    approval.consume_range((path, m, files), authorization)
                 claim(path / '.submit-claim')
             else:
                 # Full per-Attempt science/resource/input summary is frozen
@@ -882,7 +899,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 # Archive only claimed members; an interrupted batch must leave
                 # later prepared members free to submit with fresh authorization.
                 if autonomous_run is None:
-                    approval.archive(path, authorization, text)
+                    approval.archive(path, authorization, text + '\n' + manual_details[path.name])
                 # Other scheduler clients can submit during the confirmation window.
                 if is_slurm:
                     jobs = slurm.parse_queue(require_ok(transport.run(remote.slurm_jobs(user=username)), 'squeue'))
