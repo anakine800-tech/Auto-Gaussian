@@ -1,4 +1,6 @@
 """Machine-local configuration. Never copy this configuration into a study."""
+from hashlib import sha256
+import os
 from pathlib import Path, PurePosixPath
 import re
 import math
@@ -658,27 +660,30 @@ _SSH_IDENTITIES = {}
 _DYNAMIC_SSH_CONFIG = re.compile(rb'^\s*(?:include|match|canonicalizehostname)(?=[\s=]|$)', re.I | re.M)
 
 
-def _ssh_config_stamp(path):
-    info = path.stat()
+def _ssh_config_stamp(info):
     if not stat.S_ISREG(info.st_mode):
         raise OSError('SSH config must be a regular file')
     return info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino
 
 
+def _ssh_config_snapshot(path):
+    resolved = path.resolve(strict=True)
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        stamp = _ssh_config_stamp(os.fstat(fd))
+        data = handle.read()
+        if _ssh_config_stamp(os.fstat(fd)) != stamp:
+            raise OSError('SSH config changed during read')
+    cacheable = not _DYNAMIC_SSH_CONFIG.search(data)
+    return resolved, (*stamp, sha256(data).digest()), cacheable
+
+
 def ssh_identity(cfg):
-    """Compare local SSH expansion, never scheduler kind alone or remote probes."""
+    """Re-expand the local SSH identity for each independent account observation."""
     try:
         config_file = Path(cfg['ssh']['config_file']).expanduser()
-        resolved = config_file.resolve(strict=True)
         host = cfg['ssh']['host']
-        key = resolved, host
-        stamp = _ssh_config_stamp(resolved)
-        cached = _SSH_IDENTITIES.get(key)
-        if cached is not None and cached[0] == stamp:
-            return cached[1]
-        # Includes and conditional expansions can change without changing the
-        # top-level file. Continue resolving them on each call.
-        cacheable = not _DYNAMIC_SSH_CONFIG.search(resolved.read_bytes())
+        snapshot = _ssh_config_snapshot(config_file)
         result = subprocess.run(
             ['ssh', '-G', '-F', str(config_file), host],
             capture_output=True, text=True, timeout=15)
@@ -696,14 +701,32 @@ def ssh_identity(cfg):
         port = int(fields['port'])
         if not 1 <= port <= 65535:
             return None
-        identity = fields['hostname'].lower(), port, fields['user']
-        if config_file.resolve(strict=True) != resolved or _ssh_config_stamp(resolved) != stamp:
+        if _ssh_config_snapshot(config_file) != snapshot:
             return None
-        if cacheable:
-            _SSH_IDENTITIES[key] = stamp, identity
-        return identity
+        return fields['hostname'].lower(), port, fields['user']
     except (OSError, RuntimeError, subprocess.TimeoutExpired, UnicodeError, KeyError, TypeError):
         return None
+
+
+def cached_ssh_identity(cfg):
+    """Reuse static SSH expansion for repeated admission lookups during submit."""
+    try:
+        config_file = Path(cfg['ssh']['config_file']).expanduser()
+        resolved, fingerprint, cacheable = _ssh_config_snapshot(config_file)
+        key = resolved, cfg['ssh']['host']
+        if not cacheable:
+            # Include, Match and canonicalization can depend on external state.
+            return ssh_identity(cfg)
+        cached = _SSH_IDENTITIES.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        identity = ssh_identity(cfg)
+        if identity is not None and _ssh_config_snapshot(config_file) == (resolved, fingerprint, cacheable):
+            _SSH_IDENTITIES[key] = fingerprint, identity
+            return identity
+    except (OSError, RuntimeError, KeyError, TypeError):
+        pass
+    return None
 
 
 def for_manifest(cfg, manifest):

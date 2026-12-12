@@ -195,7 +195,7 @@ def _check_own_allocations(jobs, username, rows):
 
 def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account_server=None):
     from ag import autonomy_submission as records, config, pbs_retirement, route, status
-    identity = config.ssh_identity(cfg)
+    identity = config.cached_ssh_identity(cfg)
     if identity is None or identity[2] != username:
         raise ValueError('Local and PBS login-account identities differ')
     # The normal submission writer already has its configuration lock.

@@ -229,10 +229,16 @@ def test_batch_reads_and_transfer_writes_remain_distinct(cfg, prepared, monkeypa
         dry.upload(Path('unused'), manifest, files)
 
 
-def test_ssh_identity_caches_static_config_until_changed(cfg, monkeypatch):
+@pytest.mark.parametrize('same_metadata', [False, True])
+def test_ssh_identity_caches_static_config_until_changed(cfg, monkeypatch, same_metadata):
     config_file = Path(cfg['ssh']['config_file'])
     config_file.write_text('Host fixture\n  User fixture\n')
     calls = []
+    original = config_file.stat()
+    if same_metadata:
+        # Model a same-length rewrite on a filesystem with coarse mtime/ctime.
+        stamp = config._ssh_config_stamp(original)
+        monkeypatch.setattr(config, '_ssh_config_stamp', lambda _: stamp)
 
     def run(argv, **_):
         calls.append(argv)
@@ -240,14 +246,43 @@ def test_ssh_identity_caches_static_config_until_changed(cfg, monkeypatch):
         return Result(stdout=f'hostname SYNTHETIC\nport 22\nuser {username}\n')
 
     monkeypatch.setattr(subprocess, 'run', run)
-    assert config.ssh_identity(cfg) == ('synthetic', 22, 'fixture')
-    assert config.ssh_identity(cfg) == ('synthetic', 22, 'fixture') and len(calls) == 1
-    original = config_file.stat()
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture') and len(calls) == 1
     config_file.write_text('Host fixture\n  User changed\n')
-    os.utime(config_file, ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000))
+    mtime = original.st_mtime_ns + (0 if same_metadata else 1_000_000)
+    os.utime(config_file, ns=(original.st_atime_ns, mtime))
     assert config_file.stat().st_size == original.st_size
-    assert config.ssh_identity(cfg) == ('synthetic', 22, 'changed')
-    assert config.ssh_identity(cfg) == ('synthetic', 22, 'changed') and len(calls) == 2
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'changed')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'changed') and len(calls) == 2
+
+
+def test_ssh_identity_rejects_config_rewrite_during_expansion(cfg, monkeypatch):
+    config_file = Path(cfg['ssh']['config_file'])
+    config_file.write_text('Host fixture\n  User fixture\n')
+    stamp = config._ssh_config_stamp(config_file.stat())
+    monkeypatch.setattr(config, '_ssh_config_stamp', lambda _: stamp)
+
+    def run(argv, **_):
+        config_file.write_text('Host fixture\n  User changed\n')
+        return Result(stdout='hostname synthetic\nport 22\nuser fixture\n')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert config.cached_ssh_identity(cfg) is None
+
+
+def test_unknown_account_rechecks_expansion_even_with_warm_cache(cfg, prepared, monkeypatch):
+    _, manifest = prepared
+    replies = iter(['first-fixture', 'first-fixture', 'other-fixture'])
+
+    def run(argv, **_):
+        assert argv[:2] == ['ssh', '-G']
+        return Result(stdout=f'hostname {next(replies)}\nport 22\nuser fixture\n')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    first = config.cached_ssh_identity(cfg)
+    assert first == status._unknown_account(cfg) == ('first-fixture', 22, 'fixture')
+    with pytest.raises(ValueError, match='account changed during query'):
+        status._unknown_absence(cfg, manifest, [], 'fixture', first, None)
 
 
 @pytest.mark.parametrize('directive', ['Include=extra', 'Match all', 'CanonicalizeHostname yes'])
@@ -256,8 +291,8 @@ def test_ssh_identity_does_not_cache_an_external_dependency(cfg, monkeypatch, di
     answers = iter(['fixture', 'changed'])
     monkeypatch.setattr(subprocess, 'run', lambda *_a, **_k:
                         Result(stdout=f'hostname synthetic\nport 22\nuser {next(answers)}\n'))
-    assert config.ssh_identity(cfg) == ('synthetic', 22, 'fixture')
-    assert config.ssh_identity(cfg) == ('synthetic', 22, 'changed')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'changed')
 
 
 @pytest.mark.parametrize('step,label', [('queues', 'scheduler queues'), ('root_check', 'allowed root'),

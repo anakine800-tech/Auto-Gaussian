@@ -245,6 +245,7 @@ def _collect_unknown_absence(path):
 
 def _unknown_account(cfg):
     from ag.config import ssh_identity
+    # Independently expand the identity on both sides of the observation.
     identity = ssh_identity(cfg)
     if identity is None:
         raise ValueError('Cannot identify UNKNOWN observation scheduler/account')
@@ -465,11 +466,11 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
                            **details)
     pair = details['incomplete_observations']
     window = incomplete_observe_interval(cfg)
-    if pair and now - pair[0]['at'] < window:
-        details.update(wait_seconds=now - pair[0]['at'], next_observation_at=pair[0]['at'] + window)
     if current['state'] == 'cancelled':
         # Cancellation acceptance is not proof the writer has stopped. Reuse
         # the inactive observations without rewinding lifecycle.
+        if pair and now - pair[0]['at'] < window:
+            details.update(wait_seconds=now - pair[0]['at'], next_observation_at=pair[0]['at'] + window)
         note = f'Cancelled; stable incomplete-fetch observation window: {window} seconds'
         return save_observation('cancelled', exit_status=current.get('exit_status'), note=note, **details)
     same = (previous.get('outputs') == observed and previous.get('session_id') == session
@@ -482,13 +483,15 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
     note = 'No exit receipt; awaiting program evidence'
     scheduler_failed = (scheduler == 'C' and
                         job.get('Exit_status', job.get('exit_status')) not in (None, '0'))
+    eligible_after = (PBS_SHORT_OBSERVATION_SECONDS if m['template'] in ('gaussian', 'gaussian-cp')
+                      and m.get('completion_receipts') else window)
     if scheduler in (None, 'C'):
         note = 'No exit receipt; job absent from active scheduler (interrupted)'
-        eligible_after = (PBS_SHORT_OBSERVATION_SECONDS if m['template'] in ('gaussian', 'gaussian-cp')
-                          and m.get('completion_receipts') else window)
         eligible = len(pair) == 2 and pair[-1]['at'] - pair[0]['at'] >= eligible_after
         if not stable and not scheduler_failed and not eligible:
             target = 'awaiting_second_observation'
+            first_at = pair[0]['at']
+            details.update(wait_seconds=now - first_at, next_observation_at=first_at + min(eligible_after, 60))
             note = '等待第二次观察；输出必须保持稳定'
         elif scheduler_failed:
             note = 'Scheduler reports nonzero exit status; program exit receipt unavailable (interrupted)'
@@ -520,12 +523,13 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
                 return save_observation('finished', note='Legacy completion evidence verified' +
                                    ('; 调度器残留 (PBS R)' if scheduler == 'R' else ''),
                                    completion_source=source, **details)
-            details.update(observation={'at': time.time(), 'outputs': after,
+            changed_at = time.time()
+            details.update(observation={'at': changed_at, 'outputs': after,
                                         'session_id': session, 'job_id': job_id},
-                           unchanged_since=time.time(), outputs_unchanged_60s=False)
+                           unchanged_since=changed_at, outputs_unchanged_60s=False)
             target = 'running' if scheduler == 'R' else 'awaiting_second_observation'
             if target == 'awaiting_second_observation':
-                details.update(wait_seconds=0, next_observation_at=details['unchanged_since'] + 60)
+                details.update(wait_seconds=0, next_observation_at=changed_at + min(eligible_after, 60))
             note = 'Outputs changed during legacy completion check; 等待第二次观察，completion unverified'
     return save_observation(target, note=note, **details)
 

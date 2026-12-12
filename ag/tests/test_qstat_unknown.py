@@ -100,3 +100,4 @@ def test_output_drift_after_marker_cannot_finish_absent_legacy(cfg, prepared, mo
     fake.run = run
     result = status.check(cfg, p, fake)
     assert result['state'] == 'awaiting_second_observation' and not result['outputs_unchanged_60s']
+    assert result['wait_seconds'] == 0 and result['next_observation_at'] == 1075

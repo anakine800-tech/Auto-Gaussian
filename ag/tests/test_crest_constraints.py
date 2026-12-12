@@ -115,7 +115,9 @@ def test_constraints_bundle_summary_and_upload(cfg, inputs, monkeypatch):
     assert result[0]['state'] == 'submitted'
     assert m['bundle_sha256'][:12] in dialogs[0]
     assert fake.files == files
-    assert fake.operations().count('metadata') == 3
+    assert fake.operations().count('upload') == 1
+    probe, = [command for command in fake.calls if command.operation == 'upload_metadata']
+    assert probe.steps == ('file_0', 'file_1', 'file_2')
 
 
 def test_no_constraints_preserves_existing_behavior(cfg, inputs):

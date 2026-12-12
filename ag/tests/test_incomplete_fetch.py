@@ -114,8 +114,10 @@ def interrupted(cfg, prepared, monkeypatch):
     seed_submission(path)
     fake = IncompleteFake(manifest)
     first = observe(cfg, path, fake, monkeypatch, 1000)
-    assert first['state'] == 'awaiting_second_observation' and first['next_observation_at'] == 1015
-    assert observe(cfg, path, fake, monkeypatch, 1015)['state'] == 'interrupted'
+    assert first['state'] == 'awaiting_second_observation' and first['next_observation_at'] == 1010
+    second = observe(cfg, path, fake, monkeypatch, 1015)
+    assert second['state'] == 'interrupted'
+    assert second['wait_seconds'] is second['next_observation_at'] is None
     return path, manifest, fake
 
 
@@ -657,8 +659,10 @@ def cancelled(request, cfg, multi, prepared, tmp_path, monkeypatch):
     if kind == 'pbs':
         first = observe(selected, path, fake, monkeypatch, 1000)
         assert first['state'] == 'cancelled' and first['next_observation_at'] == 1015
+        assert first['wait_seconds'] == 0
         second = observe(selected, path, fake, monkeypatch, 1015)
-        assert second['state'] == 'cancelled' and second['next_observation_at'] is None
+        assert second['state'] == 'cancelled'
+        assert second['wait_seconds'] is second['next_observation_at'] is None
     fake.calls.clear()
     return selected, path, manifest, fake
 
@@ -784,16 +788,20 @@ def test_cancelled_pbs_requires_two_stable_observations(cancelled, failure):
 
 def test_cancelled_pbs_status_resets_evidence_and_keeps_lifecycle(cancelled, monkeypatch):
     cfg, path, manifest, fake = cancelled
+    cfg['incomplete_observe_interval_sec'] = 120
     fake.files['water.log'] += b'new'
     changed = observe(cfg, path, fake, monkeypatch, 1400)
     assert changed['state'] == 'cancelled' and len(changed['incomplete_observations']) == 1
+    assert changed['wait_seconds'] == 0 and changed['next_observation_at'] == 1520
     fake.queue = Result(stdout=job_text(manifest, state_='R'))
     active = observe(cfg, path, fake, monkeypatch, 1500)
     assert active['state'] == 'cancelled' and active['incomplete_observations'] == []
+    assert active['wait_seconds'] is active['next_observation_at'] is None
     fake.queue = Result(stdout=job_text(manifest, state_='C'))
     observe(cfg, path, fake, monkeypatch, 1600)
     stable = observe(cfg, path, fake, monkeypatch, 1900)
     assert stable['state'] == 'cancelled' and len(stable['incomplete_observations']) == 2
+    assert stable['wait_seconds'] is stable['next_observation_at'] is None
     assert fetch.fetch(cfg, path, fake, incomplete=True)['state'] == 'cancelled'
 
 
@@ -813,11 +821,17 @@ def test_short_terminal_window_requires_stable_final_log(cfg, prepared, monkeypa
     fake = IncompleteFake(manifest)
     state.write(path, 'submitting')
     seed_submission(path)
-    observe(cfg, path, fake, monkeypatch, 1000)
+    first = observe(cfg, path, fake, monkeypatch, 1000)
+    assert first['state'] == 'awaiting_second_observation'
+    assert first['wait_seconds'] == 0 and first['next_observation_at'] == 1010
     fake.files['water.log'] += marker + b'\n'
     assert len(observe(cfg, path, fake, monkeypatch, 1030)['incomplete_observations']) == 1
-    assert observe(cfg, path, fake, monkeypatch, 1039)['state'] == 'awaiting_second_observation'
-    assert observe(cfg, path, fake, monkeypatch, 1040)['state'] == 'interrupted'
+    waiting = observe(cfg, path, fake, monkeypatch, 1039)
+    assert waiting['state'] == 'awaiting_second_observation'
+    assert waiting['wait_seconds'] == 9 and waiting['next_observation_at'] == 1040
+    interrupted = observe(cfg, path, fake, monkeypatch, 1040)
+    assert interrupted['state'] == 'interrupted'
+    assert interrupted['wait_seconds'] is interrupted['next_observation_at'] is None
     fetch.fetch(cfg, path, fake, incomplete=True)
     end = fetch.incomplete_record(path)[1]['end_evidence']
     assert end['terminal_tail'] and end['observe_interval_sec'] == 120
@@ -856,7 +870,7 @@ def test_exact_pbs_window_without_terminal_tail(cfg, prepared, monkeypatch, conf
     state.write(path, 'submitting')
     seed_submission(path)
     first = observe(cfg, path, fake, monkeypatch, 1000)
-    assert first['next_observation_at'] == 1000 + interval
+    assert first['next_observation_at'] == 1010
     observe(cfg, path, fake, monkeypatch, 999 + interval)
     with pytest.raises(ValueError, match='inactive observations|interrupted|of stability'):
         fetch.fetch(cfg, path, fake, incomplete=True)
