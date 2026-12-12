@@ -1563,11 +1563,12 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
             local['resources']['tiers']['simple']['mem_gb'] = 16
             local['routing']['ladder'][0].update(nodes=['compute-a'], node_fraction='1/2')
             node_opts = dict(target_node='compute-a', node_fraction='1/2')
-            candidates = node_targeting.candidates
-            def fixed_time(*args, **kwargs):
-                kwargs.setdefault('now', datetime.fromtimestamp(at[0], timezone.utc))
-                return candidates(*args, **kwargs)
-            monkeypatch.setattr(node_targeting, 'candidates', fixed_time)
+            read_node_rows = node_targeting._cached_node_rows
+
+            def read_at_fixture_time(selected, cluster, now=None):
+                return read_node_rows(selected, cluster, now or datetime.fromtimestamp(at[0], timezone.utc))
+
+            monkeypatch.setattr(node_targeting, '_cached_node_rows', read_at_fixture_time)
         config_path = directory / 'config.toml'
         config_path.write_text('Synthetic config parsed by a fixed local test loader\n')
         local['_config_path'] = str(config_path)

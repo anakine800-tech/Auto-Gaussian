@@ -215,7 +215,7 @@ def core_command(args):
         elif command == 'submit':
             result = submit.submit(cfg, args.ids, transport, approval_id=args.approval,
                                    policy_name=args.policy, autonomous=autonomous_args(args),
-                                   wait_reason=args.wait_reason)
+                                   wait_reason=getattr(args, 'wait_reason', None))
         elif command == 'status':
             if args.id and args.study:
                 raise ValueError('Use an Attempt ID or --study, not both')
