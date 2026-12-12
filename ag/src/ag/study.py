@@ -14,6 +14,15 @@ def identifier(value):
     return value
 
 
+def attempt_order(study_id, attempt_id):
+    # Keep byte order for historical IDs. Extended IDs sort numerically
+    # just after this study's 999-* names ('.' follows '-' in ASCII).
+    match = re.fullmatch(rf'{re.escape(study_id)}-([1-9][0-9]{{3,}})-[a-z0-9][a-z0-9-]*', attempt_id)
+    if match is not None:
+        return f'{study_id}-999.', int(match[1]), attempt_id
+    return attempt_id, 0, attempt_id
+
+
 def local_path(root, path):
     root, path = Path(root).absolute(), Path(path).absolute()
     if not path.is_relative_to(root) or '..' in path.parts:

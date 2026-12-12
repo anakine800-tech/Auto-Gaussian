@@ -4,13 +4,16 @@ import json
 from pathlib import Path
 import sys
 
+from ag.study import attempt_order
+
 
 def read_graph(study):
     attempts = Path(study) / "attempts"
     if not attempts.is_dir():
         raise ValueError("Study has no attempts directory")
     nodes, edges = {}, []
-    for path in sorted(attempts.glob("*/manifest.json")):
+    for path in sorted(attempts.glob("*/manifest.json"),
+                       key=lambda path: attempt_order(attempts.parent.name, path.parent.name)):
         manifest = json.loads(path.read_text())
         identity = manifest["attempt_id"]
         if identity in nodes:

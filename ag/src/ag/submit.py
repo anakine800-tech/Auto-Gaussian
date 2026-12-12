@@ -8,10 +8,10 @@ import tempfile
 import sys
 from ag import node_targeting, approval, attempt, cards, confirm, journal, parent_chk, remote, state, status, slurm, submission, budget
 from ag.config import (for_manifest, scheduler_kind, committed_cap, shared_cap_summary,
-                       optional_resource_caps, validate_walltime)
+                       optional_resource_caps, validate_job_resources, validate_walltime)
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
-from ag.transport import require_ok, run_probes, TransportError, SSHConnectionError, error_class
+from ag.transport import require_ok, run_probes, TransportError, SSHConnectionError, error_class, redact_stderr
 
 
 class UnknownSubmission(RuntimeError):
@@ -180,7 +180,7 @@ def match_selection(manifest, selection):
 class AutonomousSubmission:
     """One Attempt's action boundaries; no cached value is an action permit."""
 
-    def __init__(self, cfg, path, context):
+    def __init__(self, cfg, path, context, *, wait_reason='unknown'):
         self.cfg, self.path = cfg, path
         self.context = autonomy_context(context, path.parent.parent.name)
         self.queue_source = self.context.get('reroute_source')
@@ -191,6 +191,8 @@ class AutonomousSubmission:
         self.dispatch_started = False
         self.live = None
         self.prepared_remedy = None
+        self.wait_reason = wait_reason
+        self.authorized_at = None
 
     def guard(self):
         from ag import autonomy
@@ -210,6 +212,8 @@ class AutonomousSubmission:
         self.rule_sha256 = digest
         verified = autonomy_policy.check_attempt(cfg, self.path, policy)
         manifest = attempt.read_manifest(self.path)
+        if manifest['tier'] == 'custom' or manifest.get('node_target', {}).get('allow_queue'):
+            raise ValueError('Custom resources and explicit queue requests require manual submission')
         guard.check_link(cfg, cluster=manifest['cluster'])
         snapshot = guard.snapshot
         excluded = self.path.name if consumed else None
@@ -375,6 +379,7 @@ class AutonomousSubmission:
             # Global audits read status together with its journal. Publish both
             # while the same machine transaction still owns the reservation.
             state.write(self.path, 'submitting')
+            self.authorized_at = journal.now()
             return saved['authorization']
 
     def boundary(self, stage):
@@ -382,8 +387,9 @@ class AutonomousSubmission:
             self.queue_source.refresh()
         self.refresh_remedy()
         with autonomous_transaction(self.cfg), self.guard() as guard:
-            self.checked(guard, consumed=True)
+            _, _, manifest, _, _ = self.checked(guard, consumed=True)
             if stage == 'dispatch':
+                _record_dispatch_wait(self.path, manifest, self.wait_reason, self.authorized_at)
                 # Linearization point: pause can run during the subsequent
                 # remote call, but cannot undo an already started dispatch.
                 guard.dispatch_started(self.path.name)
@@ -464,6 +470,9 @@ class AutonomousSubmission:
 def prepare_autonomous(cfg, *, study_name, context, options):
     """Prepare with current ownership and trusted selection, never a JSON receipt."""
     from ag import autonomy, autonomy_submission, route
+    if (options.get('cores') is not None or options.get('mem_gb') is not None
+            or options.get('allow_queue', False) is not False):
+        raise autonomy.ObjectRefused('Custom resources and explicit queue requests require manual preparation')
     c = autonomy_context(context, study_name)
     parent_cluster = None
     if options.get('parent_chk'):
@@ -658,13 +667,23 @@ def preflight(cfg, ids):
     if any('node_target' in m for m in manifests) and len(ids) != 1:
         raise ValueError('Submit exactly one targeted Attempt per confirmation')
     for m in manifests:
+        validate_job_resources(cfg, m['cores'], m['mem_gb'])
         node_targeting.validate_binding(cfg, m)
         validate_walltime(cfg, m['walltime'])
     return cfg
 
 
-def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomous=None):
+def _record_dispatch_wait(path, manifest, reason, authorized_at):
+    journal.append(path.parent.parent, 'submit_wait', path.name,
+                   detail=dict(reason=reason, prepared_at=manifest.get('created_at'),
+                               authorization_verified_at=authorized_at))
+
+
+def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomous=None, wait_reason=None):
     from ag import autonomy, autonomy_submission
+    if wait_reason is not None and not isinstance(wait_reason, str):
+        raise ValueError('wait_reason must be text')
+    wait_reason = (wait_reason or '').strip() or 'unknown'
     if autonomous is not None and (approval_id is not None or policy_name is not None):
         raise ValueError('Autonomous authorization cannot fall back to manual approval')
     if autonomous is not None:
@@ -673,7 +692,7 @@ def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomou
             for id_ in ids:
                 name = attempt.find(cfg, id_).parent.parent.name
                 check_autonomous_retry(cfg, name, autonomous)
-            return _submit(cfg, ids, transport, autonomous=autonomous)
+            return _submit(cfg, ids, transport, autonomous=autonomous, wait_reason=wait_reason)
         except (WaitingForRoute, autonomy.PresubmitDeferred):
             raise
         except autonomy.ObjectRefused as exc:
@@ -712,10 +731,10 @@ def submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomou
             members = [id_ for id_ in ids if attempt.find(cfg, id_).parent.parent.name == name]
             writers.enter_context(autonomy.manual_write_guard(cfg, name, action='submit', attempt_ids=members))
         return _submit(cfg, ids, transport, approval_id=approval_id,
-                       policy_name=policy_name, autonomous=autonomous)
+                       policy_name=policy_name, autonomous=autonomous, wait_reason=wait_reason)
 
 
-def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomous=None):
+def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomous=None, wait_reason='unknown'):
     root_cfg = cfg
     cfg = preflight(cfg, ids)
     transport = bound_transport(transport, cfg)
@@ -738,8 +757,6 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     from ag.autonomy import ObjectRefused
                     raise ObjectRefused('Attempt already consumed or not prepared; submission refused locally')
                 raise ValueError('Attempt already consumed or not prepared; submission refused locally')
-            if m['cores'] > cfg['resources']['max_cores']:
-                raise ValueError('Single job exceeds max_cores')
             files = attempt.verified_files(cfg, path, m)
             prepared.append((path, m, files))
         # Batch confirmation is for a single template and scientific method/card.
@@ -749,7 +766,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         if autonomous is not None:
             if len(prepared) != 1:
                 raise ValueError('Each autonomous call binds exactly one object and Attempt')
-            autonomous_run = AutonomousSubmission(root_cfg, prepared[0][0], autonomous)
+            autonomous_run = AutonomousSubmission(root_cfg, prepared[0][0], autonomous, wait_reason=wait_reason)
             autonomous_run.validate()
             authorization = None
         else:
@@ -889,12 +906,14 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 # before the permanent claim and before any remote mutation.
                 summary = attempt.summary(cfg, m, files=files, include_resource_references=False)
                 authorization = autonomous_run.consume(summary + '\n\n' + text, m)
+            authorized_at = journal.now()
             if is_slurm and autonomous_run is None:
                 budget.reserve(cfg, m, budget_ledger)
             if autonomous_run is None:
                 state.write(path, 'submitting')
             qsub_started = False
             binding_started = False
+            rejection = None
             try:
                 # Archive only claimed members; an interrupted batch must leave
                 # later prepared members free to submit with fresh authorization.
@@ -972,6 +991,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     if compact_pbs and path.name in attachments:
                         if parent_chk.resolve(cfg, m, live_jobs) != parent:
                             raise ValueError('Parent manifest changed during upload')
+                if is_slurm:
+                    attempt.recheck_submission(cfg, path, m, files)
                 dispatch = remote.slurm_submit if is_slurm else remote.submit
                 dispatch_command = dispatch(cfg, m, uploaded=names)
                 if autonomous_run is not None:
@@ -981,6 +1002,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                         live_user, live_jobs, _ = status.inventory(transport, cfg)
                     autonomous_run.live = (live_user, live_jobs)
                     autonomous_run.boundary('dispatch')
+                else:
+                    _record_dispatch_wait(path, m, wait_reason, authorized_at)
                 qsub_started = True
                 result = transport.run(dispatch_command)
                 if result.returncode:
@@ -991,6 +1014,9 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     if (autonomous_run is None and not is_slurm and result.returncode != 255
                             and result.stderr.lstrip().startswith('qsub:')):
                         qsub_started = False  # scheduler explicitly rejected the request
+                        if 'node_target' in m:
+                            rejection = dict(node=m['node_target']['name'], returncode=result.returncode,
+                                             reason=redact_stderr(result.stderr, cfg).strip())
                         raise ValueError(f'{scheduler_command} explicitly rejected submission; do not resubmit this Attempt')
                     # A diagnostic prefix is not proof that the scheduler never
                     # accepted the request. Autonomous dispatch failures retain
@@ -1030,11 +1056,14 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                             'object' if isinstance(exc, (autonomy.ObjectRefused, autonomy.PresubmitDeferred)) else 'global')
                     autonomous_run.failed(target, note, failure_kind=kind)
                 else:
-                    state.write(path, target, note=note)
+                    fields = {'node_rejection': rejection} if rejection else {}
+                    state.write(path, target, note=note, **fields)
+                    if rejection:
+                        journal.append(path.parent.parent, 'submit_rejection', path.name, target, rejection)
                 if qsub_started:
                     raise UnknownSubmission(f'{scheduler_command} outcome unknown; no further remote writes') from exc
                 raise
-            if 'node_target' in m:
+            if not is_slurm and 'node_target' in m:
                 # Acceptance is already durably bound. A placement-query failure
                 # must not turn a known job into an ambiguous qsub outcome.
                 observed = (autonomous_run.observe_placement(cfg, m, job, transport)

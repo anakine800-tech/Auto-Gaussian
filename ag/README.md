@@ -42,11 +42,11 @@ ln -s '<REPO_ROOT>/skills-next/<SKILL_NAME>' "$HOME/.codex/skills/<SKILL_NAME>"
 
 - 入口的 `ssh.connect_timeout_seconds` 接受 15–60 的整数，默认 15。比默认值多出的秒数也加到命令总超时、上传超时和下载无进展阈值。慢链路可参照[采样与连接说明](../docs/OPERATIONS.md#6-采样间隔建议)。
 - PBS 与 Slurm 的 `resources.max_cores` 限制单作业。`max_committed_cores` 约束运行加排队，缺省取单作业上限。同组入口共享最小总上限及最小已配置 `max_queued_cores`，本人非 ag 作业、挂起及适用的本地预留也计入。`scheduler_max_running_cores` 记录由调度器执行的运行上限。`budget_core_hours` 仅供旧配置兼容，已有 Slurm 台账随配置一起迁移。
-- `resources.tiers` 配置 `mini`、`simple`、`general`、`complex`，可增补 `max` 和 `ultra`。新 `prepare` 可用所选入口的 `resources.default_tier`，显式 `--tier` 优先。入口可设 `resources.max_walltime`，prepare 和 submit 均核对。PBS 的 `resources.pbs_max_mem_gb` 缺省 120，显式取 120–200 的整数。
+- `resources.tiers` 配置 `mini`、`simple`、`general`、`complex`，可增补 `max` 和 `ultra`。新 `prepare` 可用所选入口的 `resources.default_tier`，显式 `--tier` 优先。入口可设 `resources.max_walltime`，prepare 和 submit 均核对。PBS 的 `resources.pbs_max_mem_gb` 缺省 120 GiB，可配置任意正整数作为单作业内存上限。
 - 入口的 `allowed_templates` 省略时允许全部，空列表禁止新 prepare。仅列 `gaussian` 或 `gaussian-cp` 时可省略 `programs.xtb`；仍须配置真实 `programs.gaussian.g16root`。独立安装的 CREST 可用 `programs.crest.executable`，此时 prepare 建立 Attempt 前会只读核验远端路径。
   [资源规则](../docs/DEVELOPING.md#提交流程规范顺序) · [资源档位与回退](../CHANGELOG.md#v461) · [独立 CREST 与台账迁移](../CHANGELOG.md#v440)
 
-路由建议读取本机正式 monitor 快照，结合入口配置、用户额度和同一节点的容量。有效快照须成功且在采样间隔的三倍内。可在 `routing.studies."<study>"` 按 study 覆盖配置顺序。省略 `--walltime` 的建议不核对请求时长。选择后用 `prepare --cluster` 固定入口，`ag cluster` 用于本地构象聚类。
+路由建议读取本机正式 monitor 快照，结合入口配置、用户额度和同一节点的容量。有效快照须成功且在采样间隔的三倍内。可在 `routing.studies."<study>"` 按 study 覆盖配置顺序。自主路由共用 `routing.max_queued_jobs` 限制全机兜底排队作业数，缺省为 2，设为 0 时关闭兜底排队。省略 `--walltime` 的建议不核对请求时长。选择后用 `prepare --cluster` 固定入口，`ag cluster` 用于本地构象聚类。
 
 ```bash
 ag clusters --json --verify-studies-root '<STUDIES_ROOT>'
@@ -71,8 +71,24 @@ ag submit '<ATTEMPT_ID>' --approval '<批准ID>'
 
 `prepare` 要求 `--method-basis`。填写文献 DOI 与位置、已有方案及来源（注明没有文献先例且精度未经验证）、或兜底方法声明。
 在负责人明确授权的计算范围内可直接提交。完整结构、立体警告、电荷和多重度、route、方法依据、资源、目录和哈希保存在 `submission-summary.json`。负责人要求预览或需要越出批准范围时先展示摘要。
-普通严格 Gaussian 和 Gaussian CP 输入缺少 `%nprocshared` 时可按档位补齐。缺少 `%mem` 时可填入
-`min(核数 × 2, floor(档位内存 × 0.85))` GB。显式资源仍须匹配档位及内存上限。授权使用补齐后冻结的字节。
+手动 `prepare` 可用 `--cores N` 和 `--mem-gb M` 指定单作业的核数与 GiB 内存。
+只给一项时，另一项取显式 `--tier` 或所选入口的 `resources.default_tier`。两项都给时可省略档位。
+定制申请在 manifest 记为 `tier: "custom"`，实际核数、内存、时限与输入字节随包冻结。
+普通严格 Gaussian 和 Gaussian CP 缺少 `%nprocshared` 时按最终核数补齐。缺少 `%mem` 时按 R1 填入
+`min(核数 × 2, floor(申请内存 × 0.85))` GB。输入中已有的资源值须符合最终申请。
+
+`--target-node NODE` 接受一个确切 PBS 或 Slurm 节点。PBS 启动守卫核对节点及核位，
+Slurm 脚本使用 `--nodelist`。具名 prepare 先核对节点总规格、禁投清单与作业上限，
+节点被占用时仍可生成准备包。PBS 在消费授权前和上传后核对实时准入。
+准备时给出 `--allow-queue`，可在站点策略支持的 PBS 节点申请排队，即使余量为零。
+站点只准空节点的限制、节点总规格、核位证据及全账号额度仍适用。无具名策略的 PBS 手动选择须有正式监控快照中的确切规格。
+Slurm 入口可设 `denied_nodes = ["<NODE>"]`，禁投节点不能点名，无定向脚本以 `--exclude` 排除。
+自定义资源与 PBS 显式排队使用手动提交授权。
+
+同一 study 内 Attempt 的序号显示为 001 至 999，随后为 1000、1001 等。
+替代准备包可用 `--replacement-of '<ATTEMPT_ID>'`，让 manifest 和 journal 记录同 study 的被替代 Attempt。
+替代包走独立编号与授权。提交时可用 `--wait-reason '<已知原因>'` 记录准备、授权核验和派发之间的等待原因。
+缺少原因时 journal 记为 `unknown`。已明确拒单的具名 PBS 作业在本机状态和 journal 中保存目标节点与脱敏后的诊断。
 同 study、同集群的父 checkpoint 复用须声明 `--parent-chk`，并核对因来源和取向而异的科学限制。
 [父力常数检查](#严格-gaussian-输入读取父力常数) · [父 checkpoint 报告](../docs/parent-chk-report.md)
 
@@ -193,10 +209,11 @@ request 包含 study_key、study_id、template、job_class、walltime、round_id
 逐格核验后，只有排序可能优于最佳合格候选的未知快照才阻止推荐；低优先格失效保留诊断，不阻断已核实的首选。小体系沿用非 queue、入口顺序、已占用节点、格序的排序，未知占用仅按最靠前的可能排序作比较，不作为容量证据。评估原作业自身的当前定位仍须核实。
 CPU 和精确内存必须在同一节点满足；全部本人作业、共享入口最小额度、单作业上限和时限限制继续生效。
 父 chk 候选仅限父入口，无合规空位时只能在该入口限额内排队。小体系在配置入口顺序内优先使用已有占用且有容量的节点。
-主体系仅支持 Gaussian；gaussian-cp、multiwfn 排除具名节点入口，multiwfn 仍仅支持 default PBS；CREST/xTB 沿用旧建议模式。
+主体系仅支持 Gaussian。自主阶梯的具名入口仍使用 Gaussian 计划，CREST/xTB 沿用原自主建议模式。
+手动 Multiwfn 可选配置了程序且允许模板的 PBS 入口。
 
-具名 Gaussian 的 `prepare --node-fraction 1` 使用整节点，核数等于注册 slots，内存为每核 2 GB，
-仍须精确匹配档位、max_cores 与节点总规格。默认 `1/2`、可选 `1/4` 和旧脚本/bundle 字节保持不变。
+具名 PBS 的 `prepare --node-fraction 1` 绑定整节点的 CPU slots，`1/2` 和 `1/4` 分别绑定一半和四分之一。
+内存按档位或手动申请核对。旧档位默认 `1/2`，脚本与 bundle 仍按原字节核验。
 选择必须先于 prepare；prepare 后入口、节点与资源不可变，路由建议不授权提交。
 `ag nodes` 可列出整节点；`ag clusters` 比例元数据复用 `node_targeting.FRACTIONS`，依次返回 `1/2`、`1/4`、`1`，默认仍为 `1/2`。本单不扩展前端工作。
 T185 的开发期待办、v4.8.0 先合并后验证的经过和监督确认，见[该版发布说明](../CHANGELOG.md#v480)。
@@ -1171,7 +1188,7 @@ ag fetch CHILD
 ## Multiwfn 非共价相互作用分析
 
 `ag prepare --template multiwfn --analysis igm|igmh --grid low|medium|high --fragments <CSV>`
-在 default PBS 运行固定版本 Multiwfn 2026.10.1。IGM 接收最多 50 帧 XYZ；IGMH 复用正常结束
+在已配置 `programs.multiwfn` 且允许该模板的 PBS 入口运行固定版本 Multiwfn 2026.10.1。IGM 接收最多 50 帧 XYZ；IGMH 复用正常结束
 Gaussian 父 Attempt 的 chk，作业内 formchk，fchk 留远程。片段 2–4 个，由人确认。
 `ag fetch <Attempt> --no-facts` 后用 `ag nci-report <Attempt> --out analyses/<new>.json`，
 输出原子/原子对贡献、片段汇总、版本与输入输出哈希；不代表相互作用能量分解。

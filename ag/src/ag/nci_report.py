@@ -163,8 +163,8 @@ def _inputs(params, raw, fragment_data, *, cores):
 
 def prepare_inputs(cfg, params, input_path, fragments, attachment, *, cores):
     from ag.config import multiwfn_executable, scheduler_kind
-    if cfg.get('_cluster') != 'default' or scheduler_kind(cfg) != 'pbs':
-        raise ValueError('Multiwfn is supported only on default PBS')
+    if scheduler_kind(cfg) != 'pbs':
+        raise ValueError('Multiwfn is supported only on PBS')
     multiwfn_executable(cfg['programs'])
     if fragments is None:
         raise ValueError('--fragments is required')

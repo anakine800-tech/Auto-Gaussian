@@ -102,8 +102,8 @@ def pbs_step_count(fake, step):
                                                 (64,'1/4',16),(96,'1/2',48),(96,'1/4',24),
                                                 (48,'1',48),(64,'1',64),(96,'1',96)])
 def test_fraction(slots, fraction, cores):
-    assert nt.resource(slots, fraction) == dict(cores=cores, mem_gb=cores*2)
-    assert nt.resource(slots) == nt.resource(slots, '1/2')
+    assert nt.fraction_cores(slots, fraction) == cores
+    assert nt.fraction_cores(slots) == nt.fraction_cores(slots, '1/2')
 
 
 @pytest.mark.parametrize('name', ['login-a','not-listed','compute-fast','compute-a:ppn=8','1',
@@ -194,7 +194,7 @@ def test_duplicate_node_identity_invalidates_hardware_and_fails_closed(targeted)
         nt.strict_nodes(fake.node_text, [])
 
 
-def test_memory_alias_does_not_relax_exact_targeting_identity(targeted):
+def test_memory_alias_does_not_relax_exact_targeting_identity(targeted, monkeypatch):
     cfg, args = targeted
     fake = TargetFake(cfg)
     fake.node_text = nodes(extra='    jobs = 0-3/901.fixture\n')
@@ -206,9 +206,10 @@ def test_memory_alias_does_not_relax_exact_targeting_identity(targeted):
     assert rows[0]['targeting_consistent'] is False
     snapshot(cfg, rows)
     assert nt.candidates(cfg)['nodes'][1]['status'] == 'unknown'
+    manifest = attempt.prepare(cfg, **args)
+    monkeypatch.setattr(nt, '_live_account_rows', lambda *a, **kw: (rows, {}, jobs, 'fixture'))
     with pytest.raises(ValueError, match='unavailable'):
-        attempt.prepare(cfg, **args)
-    assert not list(Path(cfg['local']['studies_root']).rglob('manifest.json'))
+        nt.fresh_check(config.select_cluster(cfg), manifest, fake)
 
 
 @pytest.mark.parametrize('age,ok', [(181,True),(0,False),(-5,True)])
@@ -416,8 +417,10 @@ def test_policy_validation_and_opt_out(cfg):
     bad=deepcopy(cfg);bad['scheduler']='slurm'
     with pytest.raises(ValueError): nt.validate_policy(bad)
     del cfg['node_targeting']
-    assert nt.prepare(cfg,'default','gaussian','simple',None,None) is None
-    with pytest.raises(ValueError): nt.prepare(cfg,'default','gaussian','simple','compute-a',None)
+    resource = cfg['resources']['tiers']['simple']
+    assert nt.prepare(cfg, 'default', 'simple', resource, None, None) is None
+    with pytest.raises(ValueError):
+        nt.prepare(cfg, 'default', 'simple', resource, 'compute-a', None)
 
 
 def test_second_live_check_before_qsub_stops_after_upload(targeted,monkeypatch):
@@ -513,7 +516,7 @@ def test_whole_node_never_bypasses_resource_or_time_limits(targeted, failure):
         cfg['resources']['max_cores'] = 44
         assert nt.options(cfg, 48)[-1]['tier'] is None
     elif failure == 'tier':
-        cfg['resources']['tiers']['max']['mem_gb'] = 95
+        cfg['resources']['tiers']['max']['cores'] = 47
         assert nt.options(cfg, 48)[-1]['tier'] is None
     elif failure == 'memory':
         snapshot(cfg, nt.strict_nodes(nodes(memory='98303mb'), []))
@@ -638,17 +641,24 @@ def test_bad_or_unsupported_states_never_admit(targeted, node_state):
     dict(mem_total_bytes=None), dict(mem_total_bytes=48*1024**3-1),
     dict(mem_assigned_bytes=129*1024**3), dict(mem_assigned_bytes=-1),
     dict(mem_assigned_bytes=True), dict(capacity_error='Synthetic conflicting evidence')])
-def test_occupied_node_conflicts_and_missing_totals_do_not_admit(targeted, change):
+def test_occupied_node_conflicts_and_missing_totals_do_not_admit(targeted, monkeypatch, change):
     cfg, args = targeted
     raw, qstat = shared_observation()
     row = nt.strict_nodes(raw, status.parse_jobs(qstat))[0] | change
     snapshot(cfg, [row])
     candidate = nt.candidates(cfg)['nodes'][1]
     assert not candidate['options'][0]['selectable']
-    # The quarter may still fit a genuinely smaller total; it cannot silently
-    # replace the requested half-node allocation.
-    with pytest.raises(ValueError):
-        attempt.prepare(cfg, **args)
+    # Static defects stop the requested half-node bundle from being created.
+    if change.keys() & {'mem_total_bytes', 'capacity_error'}:
+        with pytest.raises(ValueError):
+            attempt.prepare(cfg, **args)
+        return
+    # Runtime contradictions are still rejected by live submit admission.
+    manifest = attempt.prepare(cfg, **args)
+    jobs = status.parse_jobs(qstat)
+    monkeypatch.setattr(nt, '_live_account_rows', lambda *a, **kw: ([row], {}, jobs, 'fixture'))
+    with pytest.raises(ValueError, match='Target node unavailable'):
+        nt.fresh_check(config.select_cluster(cfg), manifest, TargetFake(cfg))
 
 
 @pytest.mark.parametrize('missing', ['mem_assigned_bytes', 'mem_assigned_gb', 'both'])
@@ -678,8 +688,11 @@ def test_positive_assigned_memory_without_allocations_is_contradictory(targeted,
     assert row['mem_assigned_bytes'] == (1 if memory == '1b' else None)
     snapshot(cfg, [row])
     assert nt.candidates(cfg)['nodes'][1]['selectable'] is False
-    with pytest.raises(ValueError, match='unavailable'):
-        attempt.prepare(cfg, **args)
+    manifest = attempt.prepare(cfg, **args)
+    fake = TargetFake(cfg)
+    fake.node_text = raw
+    with pytest.raises(ValueError, match='Assigned memory contradicts'):
+        nt.fresh_check(config.select_cluster(cfg), manifest, fake)
 
 
 def test_old_targeting_cache_keeps_display_tiers_but_unknown_admission(targeted):
@@ -853,7 +866,7 @@ def test_hidden_occupation_across_nodes_preserves_independent_empty_target(targe
         '    jobs = 0-23/301.fixture\n', '    jobs = 0-47/302.fixture\n',
         '    jobs = 0-15/303.fixture\n', '']))
     qstat = ('Job Id: 303.fixture\n    Job_Owner = fixture@fixture\n    job_state = R\n'
-             '    exec_host = elm/0-15\n    Resource_List.mem = 32gb\n')
+             '    exec_host = elm/0-15\n    Resource_List.nodes = elm:ppn=16\n    Resource_List.mem = 32gb\n')
     rows = nt.strict_nodes(raw, status.parse_jobs(qstat))
     snapshot(cfg, rows)
     candidates = nt.candidates(cfg)['nodes']
@@ -866,9 +879,11 @@ def test_hidden_occupation_across_nodes_preserves_independent_empty_target(targe
         assert 'absent from qstat' in reason and 'ownership' in reason
         option = candidate['options'][0]['capacity']
         assert option['fits_total'] and option['availability'] == 'unknown'
+        manifest = attempt.prepare(cfg, **(args | dict(target_node=candidate['name'])))
+        fake = TargetFake(cfg)
+        fake.node_text, fake.qstat = raw, Result(stdout=qstat)
         with pytest.raises(ValueError, match='absent from qstat'):
-            attempt.prepare(cfg, **(args | dict(target_node=candidate['name'])))
-    assert not list(Path(cfg['local']['studies_root']).rglob('manifest.json'))
+            nt.fresh_check(config.select_cluster(cfg), manifest, fake)
     assert attempt.prepare(cfg, **(args | dict(target_node='willow')))['node_target']['name'] == 'willow'
 
 
@@ -902,8 +917,10 @@ def test_occupied_cache_without_per_job_checks_needs_new_observation(targeted):
     snapshot(cfg, [row])
     assert not nt.candidates(cfg)['nodes'][1]['selectable']
     assert capacity.assess(cfg, 'default', 'general')['availability'] == 'unknown'
-    with pytest.raises(ValueError, match='Older snapshot'):
-        attempt.prepare(cfg, **args)
+    manifest = attempt.prepare(cfg, **args)
+    fake = TargetFake(cfg)
+    fake.node_text, fake.qstat = raw, Result(stdout=qstat)
+    nt.fresh_check(config.select_cluster(cfg), manifest, fake)
 
 
 def test_job_disappears_from_detail_after_upload_does_not_dispatch(targeted, monkeypatch):
@@ -1011,8 +1028,9 @@ def test_partial_failed_or_conflicting_owner_proof_blocks_hidden_queue(targeted,
     rows = monitor.observation(cfg, fake, 'fixture')['cluster']['nodes']
     snapshot(cfg, rows)
     assert not nt.candidates(cfg)['nodes'][1]['selectable']
+    manifest = attempt.prepare(cfg, **args)
     with pytest.raises(ValueError, match='login-account'):
-        attempt.prepare(cfg, **args)
+        nt.fresh_check(config.select_cluster(cfg), manifest, fake)
 
 
 def test_fixed_pbs_selector_uses_only_actual_login():
@@ -1231,7 +1249,12 @@ def test_manual_account_nodes_require_live_evidence_and_preserve_both_submit_che
         pass
     fake = OwnListFake(cfg)
     fake.node_text = fake.node_text.replace('np = 48', 'np = 64') + nodes().replace('compute-a', 'compute-last')
-    monkeypatch.setattr(nt, 'SSHTransport', lambda selected, *, read_only: fake)
+
+    def read_transport(selected, *, read_only):
+        assert read_only is True
+        return fake
+
+    monkeypatch.setattr(nt, 'SSHTransport', read_transport)
     calls = []
 
     def verifier(source, *, observed_account=None):
@@ -1255,7 +1278,7 @@ def test_manual_account_nodes_require_live_evidence_and_preserve_both_submit_che
     manifest = attempt.prepare(cfg, **args)
     assert manifest['node_target']['name'] == 'compute-a' and manifest['cores'] == 16
     nt.fresh_check(config.select_cluster(cfg), manifest, fake, 'fixture')
-    assert calls[-1] is None  # strict caller with the same site configuration
+    assert calls == [calls[0], None]  # prepare does not query account usage
     fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n    job_state = Q\n")
     monkeypatch.setattr(confirm, 'confirm', lambda _: True)
     original_upload = fake.upload
@@ -1282,10 +1305,12 @@ def test_manual_account_nodes_require_live_evidence_and_preserve_both_submit_che
         with pytest.raises(ValueError, match='after upload, before qsub.*' + message):
             submit.submit(cfg, [manifest['attempt_id']], fake)
         assert fake.operations().count('submit') == 0
-    assert pbs_step_count(fake, 'own_jobs') == 5
+    assert pbs_step_count(fake, 'own_jobs') == 4
     assert calls[0][1] == 'fixture' and list(calls[0][2]) == ['833.fixture']
-    assert calls[1] is not None and calls[2] is None and calls[3] is not None
-    assert len(calls) == (4 if change == 'missing-account-row' else 5)
+    assert calls[1] is None and calls[2] is not None
+    assert len(calls) == (3 if change == 'missing-account-row' else 4)
+    if change != 'missing-account-row':
+        assert calls[3] is not None
 
 
 def test_invocation_policy_keeps_other_site_settings_and_can_only_add_denials(targeted):
@@ -1336,8 +1361,11 @@ def test_account_conflicts_reject_even_empty_target(targeted, monkeypatch, issue
         conflict()
     snapshot(cfg, monitor.observation(cfg, fake, 'fixture')['cluster']['nodes'])
     if phase == 'prepare':
-        with pytest.raises(ValueError, match='login-account'):
-            attempt.prepare(cfg, **args)
+        manifest = attempt.prepare(cfg, **args)
+        monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+        with pytest.raises(ValueError, match='after confirmation.*login-account'):
+            submit.submit(cfg, [manifest['attempt_id']], fake)
+        assert not (attempt.find(cfg, manifest['attempt_id']) / '.submit-claim').exists()
     else:
         manifest = attempt.prepare(cfg, **args)
         def clicked(_):
@@ -1417,8 +1445,11 @@ def test_closed_manual_writer_in_other_root_retains_accepted_cores(targeted, mon
         row = observe()
         assert row['occupied_queue_account']['committed'] == 28
         assert nt.admission(row, 12, 24, cfg)['selectable']
-        with pytest.raises(ValueError, match='core limit exceeded'):
-            attempt.prepare(cfg, **args)
+        manifest = attempt.prepare(cfg, **args)
+        monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+        with pytest.raises(ValueError, match='after confirmation.*core limit exceeded'):
+            submit.submit(cfg, [manifest['attempt_id']], fake)
+        assert not (attempt.find(cfg, manifest['attempt_id']) / '.submit-claim').exists()
     else:
         manifest = attempt.prepare(cfg, **args)
         def clicked(_):
@@ -1447,8 +1478,9 @@ def test_visible_allocation_conflict_on_different_node_without_site_policy(targe
     fake.node_text += nodes().replace('compute-a', 'compute-b')
     fake.qstat = Result(stdout=fake.qstat.stdout.replace('ppn=4', 'ppn=1'))
     snapshot(cfg, monitor.observation(cfg, fake, 'fixture')['cluster']['nodes'])
+    manifest = attempt.prepare(cfg, **(args | dict(target_node='compute-b')))
     with pytest.raises(ValueError, match='allocated slots disagree'):
-        attempt.prepare(cfg, **(args | dict(target_node='compute-b')))
+        nt.fresh_check(config.select_cluster(cfg), manifest, fake)
     assert fake.operations().count('submit') == 0
 
 
@@ -1535,8 +1567,9 @@ def test_known_manual_root_includes_pre_registry_siblings(targeted, monkeypatch,
     snapshot(cfg, rows)
     requested = args | dict(target_node='compute-b')
     if case in ('redirected-sibling', 'wrong-registered-root', 'remount-parent'):
-        with pytest.raises(ValueError, match='reservations could not be verified'):
-            attempt.prepare(cfg, **requested)
+        target = attempt.prepare(cfg, **requested)
+        with pytest.raises(ValueError, match='after confirmation.*reservations could not be verified'):
+            submit.submit(cfg, [target['attempt_id']], fake)
     else:
         assert rows[1]['occupied_queue_account']['committed'] == 28
         if remount or case in ('at-cap', 'unverifiable-at-dialog'):
@@ -1576,8 +1609,9 @@ def test_known_manual_root_includes_pre_registry_siblings(targeted, monkeypatch,
                 assert '未回显预留尚待核验' in text and '小计 28 / 上限 52 核' in text
                 assert '完整账号占用尚待核验' in text and '未回显预留 0 核' not in text
         else:
-            with pytest.raises(ValueError, match='shared-account core limit exceeded'):
-                attempt.prepare(cfg, **requested)
+            target = attempt.prepare(cfg, **requested)
+            with pytest.raises(ValueError, match='after confirmation.*shared-account core limit exceeded'):
+                submit.submit(cfg, [target['attempt_id']], fake)
     assert fake.operations().count('submit') == (1 if case in ('at-cap', 'remount-at-cap') else 0)
 
 
@@ -1604,8 +1638,10 @@ def test_empty_only_honors_existing_named_waiter(targeted, monkeypatch, phase):
     assert candidate['selectable'] is (phase != 'prepare')
     if phase == 'prepare':
         assert candidate['status'] == 'occupied'
-        with pytest.raises(ValueError, match='only to an empty node'):
-            attempt.prepare(cfg, **(args | dict(target_node=name)))
+        manifest = attempt.prepare(cfg, **(args | dict(target_node=name)))
+        monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+        with pytest.raises(ValueError, match='after confirmation.*only to an empty node'):
+            submit.submit(cfg, [manifest['attempt_id']], fake)
     else:
         m = attempt.prepare(cfg, **(args | dict(target_node=name)))
         fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {m['pbs_job_name']}\n    job_state = Q\n")
@@ -1657,8 +1693,10 @@ def test_empty_only_rechecks_visibility_of_target_queue_waiters(targeted, monkey
     assert target['options'][0]['capacity']['availability'] == 'enough'
     if phase == 'prepare':
         assert target['status'] == 'unknown' and not target['selectable']
-        with pytest.raises(ValueError, match='queue waiting requests'):
-            attempt.prepare(cfg, **requested)
+        manifest = attempt.prepare(cfg, **requested)
+        monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+        with pytest.raises(ValueError, match='after confirmation.*queue waiting requests'):
+            submit.submit(cfg, [manifest['attempt_id']], fake)
     else:
         assert target['status'] == 'available' and target['selectable']
         m = attempt.prepare(cfg, **requested)

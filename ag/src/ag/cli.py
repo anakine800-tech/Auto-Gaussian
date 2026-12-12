@@ -183,10 +183,12 @@ def core_command(args):
             params[key] = value
         result = attempt.prepare(cfg, study_name=args.study, template=args.template,
                                  autonomous=autonomous_args(args),
-                                 input_path=args.input, tier=args.tier, walltime=args.walltime,
+                                 input_path=args.input, tier=args.tier, cores=args.cores, mem_gb=args.mem_gb,
+                                 walltime=args.walltime,
                                  label=args.label, params=params, method_basis=args.method_basis,
                                  constraints=args.constraints, cluster=args.cluster, card=args.card,
                                  target_node=args.target_node, node_fraction=args.node_fraction,
+                                 allow_queue=args.allow_queue, replacement_of=args.replacement_of,
                                  relaxed_input=args.relaxed_input, include_files=args.include_file,
                                  parent_chk=args.parent_chk, analysis=args.analysis, grid=args.grid, fragments=args.fragments,
                                  parents=[dict(attempt_id=p, relation=r) for p, r in zip(args.parent, args.relation)])
@@ -212,7 +214,8 @@ def core_command(args):
             result['approval_policies'] = cfg.get('approval', {}).get('policies', {})
         elif command == 'submit':
             result = submit.submit(cfg, args.ids, transport, approval_id=args.approval,
-                                   policy_name=args.policy, autonomous=autonomous_args(args))
+                                   policy_name=args.policy, autonomous=autonomous_args(args),
+                                   wait_reason=args.wait_reason)
         elif command == 'status':
             if args.id and args.study:
                 raise ValueError('Use an Attempt ID or --study, not both')
@@ -351,10 +354,15 @@ def register(subparsers):
             p.add_argument('--fragments', help='Multiwfn: fragment,atoms (2–4); gaussian-cp: fragment,atoms,charge,multiplicity (exactly 2)')
             p.add_argument('--card', help='Recipe name; capture its text, Skills Git commit and dirty state')
             p.add_argument('--constraints', help='xTB/CREST xcontrol file, bundled as constraints.inp')
-            p.add_argument('--target-node', help='Explicit PBS node; no automatic selection')
-            p.add_argument('--node-fraction', choices=('1/2', '1/4', '1'))
+            p.add_argument('--target-node', help='Exact PBS or Slurm node; no automatic selection')
+            p.add_argument('--node-fraction', choices=('1/2', '1/4', '1'), help='PBS CPU fraction')
+            p.add_argument('--allow-queue', action='store_true',
+                           help='Permit a named PBS request to queue when current node resources are occupied')
             p.add_argument('--tier', choices=RESOURCE_TIERS,
-                           help='Resource tier; omit only when the selected cluster configures resources.default_tier')
+                           help='Base tier; omit if both resources are given or the entry has a default tier')
+            p.add_argument('--cores', type=int, help='Override the scheduler CPU request')
+            p.add_argument('--mem-gb', type=int, help='Override the scheduler memory request in GiB')
+            p.add_argument('--replacement-of', metavar='ATTEMPT_ID', help='Link to an existing Attempt in this study')
             p.add_argument('--walltime', required=True)
             p.add_argument('--label', required=True)
             p.add_argument('--method-basis', required=True,
@@ -386,6 +394,7 @@ def register(subparsers):
                 p.add_argument('--attempt', action='append', required=True, help='Single Attempt ID')
         elif name == 'submit':
             p.add_argument('ids', nargs='+')
+            p.add_argument('--wait-reason', help='Record the known reason for delay before dispatch')
             authorization = p.add_mutually_exclusive_group()
             authorization.add_argument('--approval', help='One-time or range approval ID in the same study')
             authorization.add_argument('--policy', help='Explicit machine-local approval policy name')

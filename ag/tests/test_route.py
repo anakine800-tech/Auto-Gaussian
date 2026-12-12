@@ -264,8 +264,10 @@ def test_template_families_and_programs(routed, template):
             entry['programs']['multiwfn'] = '/synthetic/Multiwfn'
         result = suggest(routed, template)
         assert result['recommendation']['name'] == 'default'
-        assert row(result, 'newhpc')['conclusion'] == route.DENIED
+        assert row(result, 'newhpc')['conclusion'] != route.DENIED
         assert row(result, 'scnet')['conclusion'] == route.DENIED
+        del routed['clusters']['default']['programs']['multiwfn']
+        assert suggest(routed, template)['recommendation']['name'] == 'newhpc'
     else:
         assert result['recommendation']['name'] == 'default'
         assert row(result, 'scnet-test')['conclusion'] == route.DENIED
@@ -1136,6 +1138,11 @@ def test_legacy_autonomous_global_queue_and_root_identity(routed):
               for i, name in enumerate(('default', 'newhpc'))]
     result = route.select_legacy(routed, snapshots, **legacy_request(), placements=queued, wakeups=[], now=NOW)
     assert result['recommendation'] is None and result['reason'] == 'global_queue_limit'
+    original_hash = route.ladder_config_identity(routed)
+    routed['routing']['max_queued_jobs'] = 3
+    assert route.ladder_config_identity(routed) != original_hash
+    result = route.select_legacy(routed, snapshots, **legacy_request(), placements=queued, wakeups=[], now=NOW)
+    assert result['recommendation']['needs_queue']
     snapshots = {name: snapshot(routed, name) for name in routed['clusters']}
     foreign = legacy_placement(study_id='water', round_id='round-current',
                                object_id='water-a', run_id='run-current')

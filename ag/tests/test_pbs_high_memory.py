@@ -25,11 +25,13 @@ def test_omitted_cap_preserves_120_and_does_not_add_default(cfg, mode):
 
 
 @pytest.mark.parametrize('mode', ['legacy', 'pbs'])
-@pytest.mark.parametrize('ceiling', [120, 121, 180, 200])
+@pytest.mark.parametrize('ceiling', [1, 119, 120, 121, 180, 200, 201, 384])
 def test_explicit_cap_allows_boundary_but_not_more(cfg, mode, ceiling):
     raw, name = gaussian_only(cfg, mode)
     resources = raw['resources'] if mode == 'legacy' else raw['clusters'][name]['resources']
-    resources.update(pbs_max_mem_gb=ceiling)
+    resources['pbs_max_mem_gb'] = ceiling
+    for tier in resources['tiers'].values():
+        tier['mem_gb'] = min(tier['mem_gb'], ceiling)
     resources['tiers']['complex']['mem_gb'] = ceiling
     loaded = load(raw)
     assert config.select_cluster(loaded, name)['resources']['tiers']['complex']['mem_gb'] == ceiling
@@ -39,10 +41,10 @@ def test_explicit_cap_allows_boundary_but_not_more(cfg, mode, ceiling):
 
 
 @pytest.mark.parametrize('value', [True, False, 200.0, 120.5, '200', None, [], {},
-                                 -1, 0, 119, 201, float('nan'), float('inf')])
+                                 -1, 0, float('nan'), float('inf')])
 def test_bad_explicit_cap_is_rejected(cfg, value):
     cfg['resources']['pbs_max_mem_gb'] = value
-    with pytest.raises(config.ConfigError, match='pbs_max_mem_gb must be an integer from 120 to 200'):
+    with pytest.raises(config.ConfigError, match='pbs_max_mem_gb must be a positive integer'):
         config.validate_cluster(cfg)
 
 
