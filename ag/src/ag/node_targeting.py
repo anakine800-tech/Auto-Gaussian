@@ -1,4 +1,4 @@
-"""Opt-in PBS targeting. Suggestions are local; admission always re-queries PBS."""
+"""Exact node binding, local candidates and live admission for named PBS jobs."""
 from datetime import datetime, timedelta, timezone
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
@@ -15,7 +15,6 @@ from ag.transport import SSHTransport, require_ok, run_probes
 
 # Append the whole node without changing existing option order or the default.
 FRACTIONS = ('1/2', '1/4', '1')
-TARGETED_TEMPLATES = ('gaussian', 'formchk')
 _EMPTY_QUEUE_UNKNOWN = 'Site requires an empty node; target queue waiting requests could not be excluded'
 
 # Reviewed T145 guard: exact nodefile names/count, before ANY executable body.
@@ -26,8 +25,19 @@ _START_GUARD_SHA256 = '1cdbba1aa1fc942d7cd8ea7537f3b758c4af8001fad507d1e66792d1e
 def node_name(value):
     if (not isinstance(value, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,62}', value)
             or '..' in value or value.endswith('.')):
-        raise ValueError('Invalid PBS target node name')
+        raise ValueError('Invalid target node name')
     return value
+
+
+def slurm_denied_nodes(cfg):
+    entries = shared_clusters(cfg).values() if '_cluster_entries' in cfg else (cfg,)
+    denied = set()
+    for entry in entries:
+        names = entry.get('denied_nodes', [])
+        if not isinstance(names, list) or len({node_name(name) for name in names}) != len(names):
+            raise ValueError('Slurm denied_nodes requires distinct exact node names')
+        denied.update(names)
+    return sorted(denied)
 
 
 def validate_policy(cfg):
@@ -100,37 +110,46 @@ def with_manual_account_policy(cfg, cluster, policy):
     return dict(cfg, clusters=entries)
 
 
-def allowed(cfg, name):
+def _pbs_denied_nodes(cfg):
+    peers = shared_clusters(cfg).values() if '_cluster_entries' in cfg else ()
+    return list(dict.fromkeys(name for entry in (cfg, *peers)
+                              for name in entry.get('node_targeting', {}).get('denied_nodes', [])))
+
+
+def allowed(cfg, name, *, require_policy=True):
     node_name(name)
     validate_policy(cfg)
     p = cfg.get('node_targeting')
-    if p is None or name not in p['allowed_nodes'] or name in p['denied_nodes']:
+    if name in _pbs_denied_nodes(cfg) or (p is None and require_policy) or (p is not None and name not in p['allowed_nodes']):
         raise ValueError('Target node is not allowed')
-    if name in p['restricted_nodes']:
+    if p is not None and name in p['restricted_nodes']:
         raise ValueError('Target node has an unverified special CPU restriction')
 
 
-def resource(slots, fraction='1/2'):
+def fraction_cores(slots, fraction='1/2'):
     if fraction not in FRACTIONS or type(slots) is not int or slots < 1:
         raise ValueError('Invalid node capacity or fraction')
     divisor = int(fraction[-1])
     if slots % divisor or slots < divisor:
         raise ValueError('Node slots do not divide exactly by the selected fraction')
-    cores = slots // divisor
-    return dict(cores=cores, mem_gb=cores * 2)
+    return slots // divisor
 
 
 def options(cfg, slots):
     result = []
+    resources = cfg['resources']
     for fraction in FRACTIONS:
         try:
-            r = resource(slots, fraction)
+            cores = fraction_cores(slots, fraction)
         except ValueError:
             continue
-        tier = next((t for t in RESOURCE_TIERS if cfg['resources']['tiers'].get(t) == r), None)
-        if r['cores'] > cfg['resources']['max_cores']:
+        # Frontend target discovery uses the legacy 2 GiB/CPU options.
+        # The CLI binds the actual request directly, independent of this view.
+        display = dict(cores=cores, mem_gb=cores * 2)
+        tier = next((t for t in RESOURCE_TIERS if resources['tiers'].get(t) == display), None)
+        if cores > resources['max_cores']:
             tier = None
-        result.append(dict(fraction=fraction, **r, tier=tier))
+        result.append(dict(fraction=fraction, **display, tier=tier))
     return result
 
 
@@ -337,15 +356,18 @@ def idle(row):
     return 'available', 'Snapshot candidate only; explicit choice and fresh admission required'
 
 
-def admission(row, cores, mem_gb, cfg=None):
+def admission(row, cores, mem_gb, cfg=None, *, allow_queue=False, manual_node=False):
     """Apply the configured named-node rule using the original request size."""
     reason = None
     site = cfg.get('node_targeting', {}).get('occupied_policy', {}) if cfg else {}
-    remaining = row.get('name') in site.get('remaining_nodes', [])
+    site_remaining = row.get('name') in site.get('remaining_nodes', [])
+    remaining = manual_node or site_remaining
     assessment = capacity.evaluate_node(row, cores, mem_gb, scheduler='pbs', require_reported_slots=remaining)
     unseen = row.get('targeting_issue') == 'unseen_node_jobs'
     counts_valid = all(type(row.get(k)) is int and row[k] >= 0 for k in ('cores_used', 'jobs'))
-    if not counts_valid or type(row.get('targeting_reserved')) is not bool:
+    if cfg and row.get('name') in _pbs_denied_nodes(cfg):
+        reason = 'Submission to this node is forbidden'
+    elif not counts_valid or type(row.get('targeting_reserved')) is not bool:
         reason = _evidence_reason(row)
     elif remaining and (row['jobs'] > row['cores_used'] or (row['cores_used'] and not row['jobs'])):
         reason = 'PBS job count contradicts allocated CPU slots'
@@ -360,7 +382,7 @@ def admission(row, cores, mem_gb, cfg=None):
         reason = _evidence_reason(row)
     elif (row['jobs'] or row['cores_used']) and 'targeting_issue' not in row:
         reason = 'Older snapshot lacks exact PBS job owner and slot checks'
-    if not reason and unseen and not remaining and row.get('name') not in site.get('queue_nodes', []):
+    if not reason and unseen and not site_remaining and row.get('name') not in site.get('queue_nodes', []):
         reason = _evidence_reason(row) + '; site permission to queue on this occupied node is unverified'
     if not reason:
         reason = account_refusal(cfg, row, cores)
@@ -381,7 +403,7 @@ def admission(row, cores, mem_gb, cfg=None):
         reason = 'Node CPU allocation contradicts its total capacity'
     elif remaining and 'cores_available' not in assessment:
         reason = '; '.join(assessment['reasons'])
-    elif remaining and assessment['cores_available'] < cores:
+    elif remaining and not allow_queue and assessment['cores_available'] < cores:
         reason = f"Only {assessment['cores_available']} CPU slots remain on this node; request requires {cores}"
     else:
         assigned = row.get('mem_assigned_bytes')
@@ -406,12 +428,14 @@ def admission(row, cores, mem_gb, cfg=None):
                 reason = 'Occupied snapshot lacks the checked memory lower bound; refresh the monitor'
             elif type(known) is not int or not 0 <= known <= row['mem_total_bytes']:
                 reason = 'Assigned memory contradicts node allocation evidence'
-            elif row['mem_total_bytes'] - known < mem_gb * 1024**3:
+            elif not allow_queue and row['mem_total_bytes'] - known < mem_gb * 1024**3:
                 reason = (f"Insufficient remaining memory on this node for the requested {mem_gb} GiB; "
                           f"at most {row['mem_total_bytes'] - known} bytes remain")
     eligible = ('Site permits queueing; login-account usage and reservations verified'
                 if unseen else 'Total specs fit a named request; PBS decides queueing and placement')
-    if remaining and not reason:
+    if allow_queue and not reason:
+        eligible = 'Explicit queue request within total node capacity; PBS decides placement'
+    elif remaining and not reason:
         memory = 'current available memory unknown' if row.get('mem_assigned_bytes') is None else 'remaining memory fits'
         eligible = f"Local policy allows request: {assessment['cores_available']} CPU slots remain; {memory}; PBS decides placement"
     return dict(selectable=reason is None,
@@ -419,8 +443,26 @@ def admission(row, cores, mem_gb, cfg=None):
                 capacity=assessment)
 
 
-def candidates(cfg, cluster='default', *, now=None, live=False):
+def _cached_node_rows(cfg, cluster, now=None):
     from ag.route import _snapshot
+    source_cfg = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
+                  if '_cluster_entries' in cfg else cfg)
+    snapshot = _snapshot(source_cfg, cluster, now or datetime.now(timezone.utc))
+    data = snapshot['data']
+    rows = []
+    valid_until = None
+    if snapshot['fresh']:
+        observed = data['cluster']
+        if not observed.get('nodes_error'):
+            rows = observed.get('nodes', [])
+        valid_until = (datetime.fromisoformat(snapshot['sampled_at'])
+                       + timedelta(seconds=3 * data['interval_seconds'])).isoformat()
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        rows = []
+    return rows, snapshot['sampled_at'], snapshot['fresh'], valid_until
+
+
+def candidates(cfg, cluster='default', *, now=None, live=False):
     selected = select_cluster(cfg, cluster)
     if 'node_targeting' not in selected:
         reason = 'Node targeting is not enabled for this entry'
@@ -442,26 +484,18 @@ def candidates(cfg, cluster='default', *, now=None, live=False):
         rows = [row for row in rows if row['name'] in scoped_nodes]
         sampled_at, fresh, valid_until = datetime.now(timezone.utc).isoformat(), True, None
     else:
-        source_cfg = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
-                      if '_cluster_entries' in cfg else cfg)
-        snapshot = _snapshot(source_cfg, cluster, now or datetime.now(timezone.utc))
-        data = snapshot['data']
-        sampled_at, fresh = snapshot['sampled_at'], snapshot['fresh']
-        rows = data['cluster'].get('nodes', []) if fresh else []
-        valid_until = ((datetime.fromisoformat(sampled_at) + timedelta(seconds=3 * data['interval_seconds'])).isoformat()
-                       if fresh else None)
-    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
-        rows = []
+        rows, sampled_at, fresh, valid_until = _cached_node_rows(cfg, cluster, now)
     policy = selected['node_targeting']
     groups = {n: i + 1 for i, group in enumerate(policy['priority']) for n in group}
     order = [n for g in policy['priority'] for n in g]
-    order += [n for n in policy['denied_nodes'] if n not in order]
+    denied = _pbs_denied_nodes(selected)
+    order += [n for n in denied if n not in order]
     result = []
     for i, name in enumerate(order):
         matches = [r for r in rows if r.get('name') == name]
         row = matches[0] if len(matches) == 1 else {}
         opts = options(selected, row.get('cores_total'))
-        if name in policy['denied_nodes']:
+        if name in denied:
             status, reason = 'forbidden', 'Submission to this node is forbidden'
         elif name in policy['restricted_nodes']:
             status, reason = 'restricted', 'Special CPU mapping/allocation remains unverified'
@@ -502,44 +536,110 @@ def candidates(cfg, cluster='default', *, now=None, live=False):
     return result
 
 
-def prepare(cfg, cluster, template, tier, target, fraction, *, manual=False):
+def _check_queue_request(cfg, target, allow_queue):
+    site = cfg.get('node_targeting', {}).get('occupied_policy', {})
+    if allow_queue and target in site.get('empty_only', []):
+        raise ValueError('Site policy permits submission only to an empty node')
+
+
+def prepare(cfg, cluster, tier, resource, target, fraction, *, allow_queue=False, manual=False, transport=None):
     selected = select_cluster(cfg, cluster)
-    if 'node_targeting' not in selected:
-        if target is not None or fraction is not None:
-            raise ValueError('Node selection requires an opted-in PBS entry')
+    if type(allow_queue) is not bool:
+        raise ValueError('allow_queue must be an explicit boolean')
+    if target is None:
+        if 'node_targeting' in selected:
+            raise ValueError('Explicit target node is required; no generic PBS fallback')
+        if fraction is not None or allow_queue:
+            raise ValueError('--node-fraction and --allow-queue require an explicit PBS target')
         return None
-    if template not in TARGETED_TEMPLATES:
-        raise ValueError('Node targeting supports only Gaussian and FormChk')
-    allowed(selected, target)
-    fraction = fraction or '1/2'
-    rows = candidates(cfg, cluster, live=manual and target in manual_account_nodes(selected))['nodes']
-    row = next(r for r in rows if r['name'] == target)
-    option = next((o for o in row['options'] if o['fraction'] == fraction), None)
-    if not row['selectable']:
-        raise ValueError('Target node is unavailable: ' + (option or row)['selectable_reason'])
-    if option is None or option['tier'] != tier or (not option['selectable'] and option['capacity']['fits_total'] is not True):
+
+    is_pbs = scheduler_kind(selected) == 'pbs'
+    binding = dict(name=target)
+    if is_pbs:
+        has_policy = 'node_targeting' in selected
+        allowed(selected, target, require_policy=not manual)
+        _check_queue_request(selected, target, allow_queue)
+        if has_policy and fraction is None and tier != 'custom':
+            fraction = '1/2'
+    else:
+        node_name(target)
+        if target in slurm_denied_nodes(selected):
+            raise ValueError('Target node is not allowed by Slurm denied_nodes')
+        if fraction is not None or allow_queue:
+            raise ValueError('--node-fraction and --allow-queue require a PBS target')
+
+    if is_pbs and manual and target in manual_account_nodes(selected):
+        # This site has a separate live discovery path. Only read hardware
+        # specs here; qstat, qselect, quota and admission belong to submit.
+        checker = transport if transport is not None else SSHTransport(selected, read_only=True)
+        result = checker.run(remote.nodes())
+        rows = pbs.parse_nodes(require_ok(result, 'target pbsnodes'), [])
+        if not pbs.query_stderr_ok(result):
+            raise ValueError('Unexpected diagnostics from PBS target query')
+    else:
+        rows, _, _, _ = _cached_node_rows(cfg, cluster)
+    matches = [row for row in rows if row.get('name') == target]
+    if len(matches) != 1 or matches[0].get('capacity_error'):
+        raise ValueError('Target node is unavailable: missing or ambiguous static specifications')
+    row = matches[0]
+    slots = row.get('cores_total')
+    if is_pbs:
+        if row.get('state') not in ('free', 'job-busy', 'job-exclusive'):
+            raise ValueError('Target node is unavailable: node state is unavailable or unsupported')
+        total_memory = row.get('mem_total_bytes')
+        if type(total_memory) is not int or total_memory < 1:
+            raise ValueError('Target node total memory is unknown')
+        fits_memory = resource['mem_gb'] * 1024**3 <= total_memory
+    else:
+        if (not selected.get('partition') or row.get('partition') != selected['partition']
+                or row.get('partition_state') != 'up'):
+            raise ValueError('Target Slurm node partition is unavailable or unverified')
+        total_memory = row.get('mem_total_gb')
+        if (type(total_memory) not in (int, float) or not math.isfinite(total_memory)
+                or total_memory <= 0):
+            raise ValueError('Target node total memory is unknown')
+        fits_memory = resource['mem_gb'] <= total_memory
+    if type(slots) is not int or slots < 1:
+        raise ValueError('Target node total CPU slots are unknown')
+    if fraction is not None and (resource['cores'] != fraction_cores(slots, fraction) or not fits_memory):
         raise ValueError('Selected tier must match target slots, fraction and memory')
-    if not option['selectable']:
-        raise ValueError('Target node is unavailable: ' + option['selectable_reason'])
-    return dict(name=target, fraction=fraction, slots=option['cores'] * int(fraction[-1]),
-                queue=selected['scheduler']['queue'])
+    if resource['cores'] > slots or not fits_memory:
+        raise ValueError('Target node has insufficient total CPU slots or memory')
+
+    if is_pbs:
+        binding.update(fraction=fraction, slots=slots, queue=selected['scheduler']['queue'])
+        if allow_queue:
+            binding['allow_queue'] = True
+        if not has_policy:
+            binding['manual_node'] = True
+    return binding
 
 
 def validate_binding(cfg, m):
-    binding = m.get('node_target')
-    if binding is None:
+    if 'node_target' not in m:
         if 'node_targeting' in cfg:
             raise ValueError('Explicit target node is required; no generic PBS fallback')
         return
-    if (not isinstance(binding, dict) or set(binding) != {'name', 'fraction', 'slots', 'queue'}
-            or m.get('scheduler') != 'pbs' or m['template'] not in TARGETED_TEMPLATES):
+    binding = m['node_target']
+    if not isinstance(binding, dict):
         raise ValueError('Invalid immutable node binding')
-    allowed(cfg, binding['name'])
+    if scheduler_kind(cfg) == 'slurm':
+        if set(binding) != {'name'}:
+            raise ValueError('Invalid immutable Slurm node binding')
+        if node_name(binding['name']) in slurm_denied_nodes(cfg):
+            raise ValueError('Target node is not allowed by Slurm denied_nodes')
+        return
+    if (set(binding) - {'allow_queue', 'manual_node'} != {'name', 'fraction', 'slots', 'queue'}
+            or any(binding[key] is not True for key in ('allow_queue', 'manual_node') if key in binding)):
+        raise ValueError('Invalid immutable PBS node binding')
+    allowed(cfg, binding['name'], require_policy='manual_node' not in binding)
+    _check_queue_request(cfg, binding['name'], binding.get('allow_queue', False))
     if binding['queue'] != cfg['scheduler']['queue']:
         raise ValueError('Target queue changed since preparation')
-    r = resource(binding['slots'], binding['fraction'])
-    if any(m[k] != r[k] for k in r) or cfg['resources']['tiers'].get(m['tier']) != r:
-        raise ValueError('Bound node resources differ from the configured tier')
+    slots, fraction = binding['slots'], binding['fraction']
+    if (type(slots) is not int or slots < 1 or m['cores'] > slots
+            or fraction is not None and m['cores'] != fraction_cores(slots, fraction)):
+        raise ValueError('Bound node resources differ from the configured capacity')
 
 
 def live_probes(cfg, manifest=None, *, uploaded=()):
@@ -590,7 +690,7 @@ def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False
     row = matches[0]
     if row['cores_total'] != m['node_target']['slots']:
         raise ValueError('Target capacity changed or insufficient; stop')
-    site = cfg['node_targeting'].get('occupied_policy', {})
+    site = cfg.get('node_targeting', {}).get('occupied_policy', {})
     if row['name'] in site.get('empty_only', []):
         from ag.monitor import parse_queues
         result = sections['queues']
@@ -600,7 +700,10 @@ def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False
         pbs.observe_empty_queue(site, [row], queues if queue_ok else [], jobs)
         if queue_ok and result.stderr and not account.get('occupied_queue_notice'):
             print(pbs.KEX_NOTICE_DETAIL, file=sys.stderr)
-    decision = admission(row, m['cores'], m['mem_gb'], cfg)
+    target = m['node_target']
+    manual_node = target.get('manual_node') or target['fraction'] is None
+    decision = admission(row, m['cores'], m['mem_gb'], cfg, allow_queue=target.get('allow_queue', False),
+                         manual_node=manual_node and row['name'] not in site.get('queue_nodes', []))
     if not decision['selectable']:
         raise ValueError('Target node unavailable: ' + decision['selectable_reason'] + '; stop')
     return username, jobs, account
@@ -636,8 +739,12 @@ def summary(m):
     if 'node_target' not in m:
         return ''
     b = m['node_target']
-    return (f"\nTarget node: {b['name']} | fraction {b['fraction']} | "
-            f"{m['cores']} cores / {m['mem_gb']} GB | queue {b['queue']}\n")
+    if m.get('scheduler') == 'slurm':
+        return f"\nTarget node: {b['name']} | {m['cores']} cores / {m['mem_gb']} GB\n"
+    fraction = f" | fraction {b['fraction']}" if b['fraction'] is not None else ''
+    queue = ' | explicit queue request' if b.get('allow_queue') else ''
+    return (f"\nTarget node: {b['name']}{fraction} | "
+            f"{m['cores']} cores / {m['mem_gb']} GB | queue {b['queue']}{queue}\n")
 
 
 @contextmanager

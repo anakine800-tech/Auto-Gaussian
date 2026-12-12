@@ -8,9 +8,9 @@ from pathlib import Path
 
 from ag.config import (load_config, select_cluster, scheduler_kind, shared_clusters,
                        committed_cap, optional_resource_caps, validate_routing, RESOURCE_TIERS,
-                       walltime_seconds)
+                       DEFAULT_ROUTING_QUEUE_LIMIT, walltime_seconds)
 from ag.capacity import assess
-from ag.study import identifier
+from ag.study import attempt_order, identifier
 
 
 TEMPLATES = ('gaussian', 'gaussian-cp', 'multiwfn', 'crest', 'xtb', 'formchk')
@@ -204,9 +204,7 @@ def _enabled(selected, template):
     if template == 'formchk':
         return scheduler_kind(selected) == 'pbs' and bool(programs.get('gaussian', {}).get('g16root'))
     if template == 'multiwfn':
-        # Preserve the existing renderer restriction; advice cannot enable a template.
-        return (selected['_cluster'] == 'default' and scheduler_kind(selected) == 'pbs'
-                and bool(programs.get('multiwfn')))
+        return scheduler_kind(selected) == 'pbs' and bool(programs.get('multiwfn'))
     xtb = bool(programs.get('xtb', {}).get('root'))
     return xtb or (template == 'crest' and bool(programs.get('crest', {}).get('executable')))
 
@@ -237,6 +235,7 @@ def suggest(cfg, template, tier, study=None, *, walltime=None, now=None, capture
 
 
 def _suggest(cfg, template, tier, study=None, *, walltime=None, now=None):
+    from ag.node_targeting import slurm_denied_nodes
     if template not in TEMPLATES or tier not in TIERS:
         raise ValueError('Unknown template or tier')
     if study is not None:
@@ -286,18 +285,29 @@ def _suggest(cfg, template, tier, study=None, *, walltime=None, now=None):
                 elif others:
                     reasons.append('已有他人排队作业')
             capacity = assess(cfg, name, tier, now=now)
+            if scheduler_kind(selected) == 'slurm' and (denied := slurm_denied_nodes(selected)):
+                observed = capacity['nodes']
+                eligible_nodes = [n for n in observed if n['name'] not in denied]
+                if len(eligible_nodes) != len(observed):
+                    if not eligible_nodes:
+                        capacity.update(availability='not_applicable', fits_total=False,
+                                        reasons=['单节点容量观测均来自站点禁投节点'])
+                    else:
+                        best = next(n for availability in ('enough', 'unknown', 'queue', 'not_applicable')
+                                    for n in eligible_nodes if n['availability'] == availability)
+                        capacity.update({key: best[key] for key in ('fits_total', 'availability', 'reasons')})
             if 'node_targeting' in selected:
-                from ag.node_targeting import candidates, TARGETED_TEMPLATES
+                from ag.node_targeting import candidates
                 targets = candidates(cfg, name, now=now)
                 row['node_candidates'] = targets
                 row['notes'].append('必须明确选择并确认目标节点；排序不授权自动选择')
                 matches = [(n, o) for n in targets['nodes']
                            if n.get('selectable', n['status'] == 'available')
                            for o in n['options'] if o['tier'] == tier and o.get('selectable', True)]
-                if template not in TARGETED_TEMPLATES or not matches:
+                if not matches:
                     row['specification_allowed'] = False
                     remaining = selected['node_targeting'].get('occupied_policy', {}).get('remaining_nodes', [])
-                    if template in TARGETED_TEMPLATES and remaining:
+                    if remaining:
                         reasons.extend(f"{n['name']}: {o['selectable_reason']}" for n in targets['nodes']
                                        if n['name'] in remaining for o in n['options']
                                        if o['cores'] == cores and o['mem_gb'] == memory and not o['selectable'])
@@ -371,6 +381,7 @@ def _ladder_snapshot(cfg, name, data, now):
 def ladder_config_identity(cfg):
     """Digest routing inputs, including physical identity; never publish credentials."""
     from ag.config import cluster_identity
+    from ag.node_targeting import slurm_denied_nodes
     entries = {}
     for name in cfg.get('clusters', {'default': cfg}):
         entry = select_cluster(cfg, name)
@@ -379,6 +390,8 @@ def ladder_config_identity(cfg):
                             partition=entry.get('partition'),
                             node_targeting=entry.get('node_targeting'),
                             capabilities={t: _enabled(entry, t) for t in TEMPLATES})
+        if scheduler_kind(entry) == 'slurm' and (denied := slurm_denied_nodes(entry)):
+            entries[name]['denied_nodes'] = denied
         if 'relay_group' in entry:
             # This changes action eligibility; bind explicit groups while
             # preserving the identities of configurations without the option.
@@ -463,7 +476,8 @@ def _placement_records(cfg, placements):
         if key not in records or record['cluster'] < records[key]['cluster']:
             records[key] = record
         attempts[attempt_key] = key
-    return sorted(records.values(), key=lambda p: (p['cluster'], p['study_key'], p['attempt_id']))
+    return sorted(records.values(), key=lambda p: (p['cluster'], p['study_key'],
+                                                  attempt_order(p['study_id'], p['attempt_id'])))
 
 
 def _observed_jobs(cfg, name, data):
@@ -658,8 +672,9 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
     from copy import deepcopy
     from ag.capacity import evaluate_node
     from ag.config import cluster_identity
-    from ag.node_targeting import admission, resource
+    from ag.node_targeting import admission, allowed, fraction_cores, slurm_denied_nodes
     validate_routing(cfg)
+    queue_limit = cfg.get('routing', {}).get('max_queued_jobs', DEFAULT_ROUTING_QUEUE_LIMIT)
     if template not in TEMPLATES or job_class not in ('main', 'small'):
         raise ValueError('Invalid ladder template or job class')
     if job_class == 'main' and template != 'gaussian':
@@ -849,7 +864,8 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
             reasons.append('node_identity_unknown')
             rows.append(base)
             continue
-        ordered = cell.get('nodes', [n['name'] for n in nodes])
+        denied = slurm_denied_nodes(selected) if scheduler_kind(selected) == 'slurm' else ()
+        ordered = cell.get('nodes', [n['name'] for n in nodes if n['name'] not in denied])
         for node_name in ordered:
             row = deepcopy(base)
             row['capacity_node'] = node_name
@@ -865,7 +881,8 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
             current = deepcopy(original)
             if 'node_targeting' in selected:
                 try:
-                    if resource(original.get('cores_total'), cell['node_fraction']) != requested:
+                    allowed(selected, node_name)
+                    if fraction_cores(original.get('cores_total'), cell['node_fraction']) != cores:
                         raise ValueError('Tier does not match fraction')
                     decision = admission(original, cores, memory, selected)
                     if not decision['selectable']:
@@ -969,7 +986,7 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
                         and (row['target_node'] is None or p.get('target_node') in (None, row['target_node']))]
                 if same:
                     row['reasons'].append('resource_queue_limit')
-                if len(queued) >= 2:
+                if len(queued) >= queue_limit:
                     row['reasons'].append('global_queue_limit')
             row['eligible'] = not row['reasons']
             rows.append(row)
@@ -996,7 +1013,7 @@ def select_ladder(cfg, snapshots, *, template, job_class, walltime, study_key, s
         source_nodes = [n for n in snapshots[source_cell['cluster']]['cluster']['nodes']
                         if n.get('name') == evaluation_source['capacity_node']]
         if (len(source_nodes) != 1 or ('node_targeting' in source_entry
-                and resource(source_nodes[0].get('cores_total'), source_cell['node_fraction']) != expected)):
+                and fraction_cores(source_nodes[0].get('cores_total'), source_cell['node_fraction']) != expected['cores'])):
             raise ValueError('Evaluation source node or fraction differs from its cell')
         source_rank = priority(source_rows[0])
         for row in rows:
@@ -1051,6 +1068,7 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
     """
     from ag import approval
     from ag.capacity import evaluate_node
+    from ag.node_targeting import slurm_denied_nodes
     if template not in ('crest', 'xtb') or job_class != 'small':
         raise ValueError('Legacy autonomous routing requires a small CREST/xTB object')
     if tier not in TIERS:
@@ -1180,8 +1198,11 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
         return result
     pending = [p for p in usage['active'] if not (_is_running(jobs.get(p['job_id'], {}))
                or jobs.get(p['job_id'], {}).get('state') in ('S', 'SUSPENDED'))]
+    denied = slurm_denied_nodes(selected) if scheduler_kind(selected) == 'slurm' else ()
     evaluated = []
     for node in nodes:
+        if node['name'] in denied:
+            continue
         current = deepcopy(node)
         held = [p for p in pending if p.get('target_node') in (None, node['name'])]
         try:
@@ -1222,7 +1243,7 @@ def select_legacy(cfg, snapshots, *, template, job_class, walltime, study_key, s
             except (KeyError, TypeError, ValueError):
                 pass  # Missing readback never frees a possible queue slot.
             queued.append(p)
-        if len(queued) >= 2:
+        if len(queued) >= cfg.get('routing', {}).get('max_queued_jobs', DEFAULT_ROUTING_QUEUE_LIMIT):
             result['reason'] = 'global_queue_limit'
             return result
     chosen = matching[0]
@@ -1246,8 +1267,8 @@ def format_result(result):
 
 
 def prepare_hint(cfg, manifest):
-    # Advice must never turn a successful preparation into a failed operation.
-    if 'routing' not in cfg:
+    # Fixed-tier advice describes the actual request only for a tiered bundle.
+    if 'routing' not in cfg or manifest['tier'] not in TIERS:
         return ''
     try:
         result = suggest(cfg, manifest['template'], manifest['tier'], manifest['study_id'],

@@ -61,24 +61,29 @@
 - `_profile_sources.py`：反应曲线的来源、物种、方法和审阅检查。
 - `profile.py`：守恒反应自由能曲线、能垒和敏感性分析。
 
-prepare 先选择入口，再用 `config.resolve_tier` 解析显式档位或该入口的可选 `resources.default_tier`，之后才做节点映射、资源检查和编号/目录分配。
-省略档位且入口无默认值时明确报错；配置默认值必须是该入口已配置且合法的档位，不跨入口继承。
-全部允许模板共用此入口；manifest 仍只保存实际 tier/cores/mem，verified_files 不调用默认解析，不为旧记录补字段。
-clusters 的资源白名单仅在已配置时发布 default_tier；route 的原建议模式仍要求显式档位。
-默认严格模式的 Gaussian prepare 在档位与 walltime 检查后依次补缺失的 `%nprocshared`、`%mem`，并在分配序号/目录前完成输入校验。
-核数只取所选入口的最终档位，显式输入值不修正；内存仍按 R1 和 85% 上限处理。普通完整输入字节不变，CP 沿用原片段转换。
+prepare 先选择入口再解析资源。手动 `--cores`、`--mem-gb` 可覆盖档位资源，未给出的一项取显式档位或本入口的 `resources.default_tier`。
+两个资源值都显式给出时可省略档位。其余缺少资源又没有档位来源的申请报错。
+manifest 冻结实际核数和内存，覆写资源记 `tier="custom"`，提交复核当前硬上限并逐字节比对脚本。历史档位包按原配置映射和脚本核验。
+clusters 继续按原资源白名单发布档位及可选的 default_tier，route 的普通建议模式仍按配置档位工作。
+默认严格模式的 Gaussian prepare 在资源和时限检查后补缺失的 `%nprocshared`、`%mem`，在分配序号和目录前完成输入校验。
+核数取最终申请，已有 Link0 值仍须符合申请和 R1 的 85% 内存上限。普通完整输入保留原字节，CP 沿用原片段转换。
 仅实际补齐时新增可选 `auto_nprocshared` 整数或 `auto_mem_gb`，摘要注明来源；二者都不是提交授权。
 输入和 bundle 哈希绑定最终保存字节，源文件不变；verified_files 只核验，不补齐、不重写旧 manifest 或哈希，缺少可选说明的旧记录照常读取。
 
-T185 的 `node_targeting.FRACTIONS` 末尾追加 `'1'`，整节点仍走既有档位、max_cores、精确总内存与两次准入核验，
-不改变半/四分之一脚本字节或共享节点排队行为。按协调补充范围，`clusters.py` 的发现元数据复用同一 `FRACTIONS`，保留原顺序和默认 `1/2`。
+Attempt 的编号继续用 `O_EXCL` 独占建立 `.sequence-NNN`，1000 起按自然位数写入。
+按已知 study 前缀解析序号，供 Attempt 清单、图和路由记录做数值排序。
+`--replacement-of` 校验同 study 的既有 Attempt，在新 manifest 与 prepare 事件中记录来源。
+具名 PBS 的比例仅绑定 CPU 槽位，内存按实际档位或显式申请核对。旧半节点、四分之一和整节点脚本继续按原字节验证。
+`ag nodes` 的比例选项按每核 2 GiB 展示前端可用档位，无匹配档位的选项保留 `tier=null`。
+`ag clusters --json` 的 PBS `node_targeting` 保留 `1/2`、`1/4`、`1` 和默认 `1/2`。Slurm 的具名选择写到 manifest 和脚本，发现接口沿用原字段。
+`ag-monitor/1` 保留档位字段类型和 30–600 秒的采样间隔要求。
 `route.select_ladder` 与 `ladder_config_identity` 供 prepare 和提交核验共用。
 函数只处理传入数据，要求 `study_key`、显示用 `study_id`、独立的 `round_id`（整个自主轮次）和 `run_id`（一次唤醒运行），输出 `ag-routing-ladder/1` 的身份、候选、原因、推荐及配置/快照/占用/唤醒证据哈希。
 T186 可信适配须从全本机记录核对真实自主归属、全部活跃本地预留及提交绑定、运行事件和首次选格完整输入；T184 的意向计数不能当实际占用。
 每条 placements 必须带 study_key、study_id 和 scheduler_job_name：核验 manifest 后 PBS 取 pbs_job_name，Slurm 取 attempt_id，用于真实调度快照身份比对。
 study_key 是必填的 64 位小写 SHA-256，T186 须按安全校验后的本机绝对 study 目录生成并持久绑定目录身份；请求、placements、wakeups、batch.request 和本地去重一致使用 key，不允许缺失时回退到显示名 study_id。同名 study/Attempt 不跨来源合并，物理作业按确切调度身份去重，矛盾归属拒绝。纯算法不访问路径；T186 负责实际目录绑定及全本机适配。
 `route --job-class main|small` 还需本轮计划与持有者参数，核验失败时报告阻塞。[路由用法](../ag/README.md#提交阶梯与整节点t185)
-SCNet 类末级运行加排队最多 4 个、兜底排队最多 2 个，按全本机全部自主 study/round 的活跃记录合计，包含不同配置目录和 studies_root、旧轮活跃作业；非自主作业仍仅参与原有全部账号核数限制。批次放置数限定同一 round/run，逐轮 Attempt 预算和每次唤醒取消上限不变。
+SCNet 类末级运行加排队最多 4 个。兜底排队上限 `routing.max_queued_jobs` 缺省为 2，取非负整数，由阶梯路由和 CREST/xTB 复核共用。两项均按全本机全部自主 study/round 的活跃记录合计，包含不同配置目录和 studies_root、旧轮活跃作业；非自主作业仍仅参与原有全部账号核数限制。批次放置数限定同一 round/run，逐轮 Attempt 预算和每次唤醒取消上限不变。
 适配按共享账号及确切作业身份去重，未观测到的本地预留及 UNKNOWN 占用不得释放；不能核实则拒绝。T186 负责跨配置目录的共同注册与共同锁，并在共同锁内重新收集、核验和复算；现有配置目录内的 submit.lock 不够，换配置、study、round 或唤醒租约不能取得额外名额。
 `batch_inputs` 保存首次选格的完整输入，用同一算法重放全部条件，不能仅凭原始空闲快照证明批次合格。
 两份半节点位置在重放验证后，再以当前单节点剩余容量核对，避免首份读回导致第二份被误跳过，或外来占用后仍误放行。
@@ -228,7 +233,7 @@ CREST/xTB/Multiwfn 使用各自受支持参数，gaussian-cp 保留专用片段�
 T212 修正 `select_legacy` 将低优先过期入口也用于阻断首选的问题：新鲜度与 usage
 预检查只覆盖 `suggest` 原顺序中推荐入口及其之前支持该模板和档位的入口。
 共享账号核算仍接收全部配置、快照和预留；较低入口的预留、最小账号限额、
-同账号自主活跃 4 个及全机兜底排队 2 个限制均保留。未知的推荐或相关高优先入口
+同账号自主活跃 4 个和全机兜底排队配置均参与限额。未知的推荐或相关高优先入口
 仍拒绝，不另找下一入口；parent_cluster 与同对象占用检查不变。
 只读 route CLI 使用同一绑定上下文，拒绝时不创建等待记录或修改状态。
 
@@ -481,9 +486,13 @@ ag pbs-retirement --group GROUP --seal-sha256 REVIEWED_SHA --quote '负责人逐
 核数统计包含该用户在目标集群的全部作业，不能只统计 ag 作业；还要计入已提交但尚未读回的占用。
 PBS 和 Slurm 的单作业上限均为正整数 max_cores；运行加排队（含挂起）总上限均为 max_committed_cores，不再限制为单作业的四倍。
 可选 max_queued_cores 在提交前和确认后限制排队、挂起和尚未读回的预留；同集群入口取已配置限额的最小值。scheduler_max_running_cores 仅记录调度器应实施的运行限额，ag 不设置或验证该配置。
-普通提交不读取节点；显式具名 PBS 提交在确认后、批准/声明消费前，以及上传核验后、qsub 前各复查一次节点。
-具名候选、prepare 和实时复查共用 node_targeting.admission。档位按总 slots 映射，占用期间可否申请取决于该节点的配置。
-容量提示复用 T156 evaluate_node 和精确内存字节；分配内存未知只影响提示，身份、总规格和一致性仍必需。
+具名 prepare 核对单个节点的身份与总规格、当前配置的禁投清单、单作业上限和时限。
+现场使用 PBS 手动共享账号策略时，prepare 以只读节点表取得规格。普通手动选择复用正式监控缓存。
+PBS 在确认后、批准与声明消费前，以及上传核验后、qsub 前各复查一次节点准入及占用。
+候选和实时复查共用 node_targeting.admission，容量提示复用精确内存字节。
+Slurm 以 `node_target.name` 复用范围批准的节点限制，渲染 `--nodelist`。可选的 Slurm 入口
+`denied_nodes` 为确切节点名单，同组入口共享禁投约束。无定向 Slurm 脚本用 `--exclude` 显式排除禁投节点。
+分配内存未知时保留已核下界和容量未知；总规格、节点身份和观测一致性仍须核实。
 候选保留 status 显示，节点及各比例选项增量返回 selectable/selectable_reason，选项的 capacity 附原容量结果。
 调度派发前的复查仍覆盖全部本人作业，包含相应的本地未回显预留。ag 不限制运行中的核数。
 Slurm 台账在远程写入前预留核数 × walltime，按结束证据结算，unknown 不释放。
@@ -517,7 +526,9 @@ Slurm 台账在远程写入前预留核数 × walltime，按结束证据结算�
 `submission.json.authorization` 记录 `method`（`approval` / `policy` / `dialog`）、`approval_id` / `policy_name`、`quote`、`rule_sha256`；
 批准模式另记 `record_sha256`。规则/记录哈希基于排序键、紧凑 UTF-8 JSON；dialog 无原话或规则哈希，相关字段为 null。
 摘要和 journal 在作业号获取前保存；响应不确定后由只读 status 找回唯一作业时，核对摘要绑定后将原授权写入 submission.json，不重新授权。
-两次核数检查、排队上限、共享入口预留和 `.submit-claim` 均保留。
+调度派发前追加 `submit_wait`，记录 manifest 准备时间、本次授权核验时间和 `--wait-reason` 提供的原因。
+原因缺失记 `unknown`。具名手动 PBS 明确拒单时，`status.json` 的 `node_rejection`
+和 journal 的 `submit_rejection` 记录节点、返回码与脱敏诊断，沿用永久声明和 failed_presubmit。
 
 `ag overview --json` 只读本机来源、各入口正式监控缓存和 study 的锁及轮次状态。可用 `--study` 缩小本地 study 范围。该命令不采样、不展开 SSH 配置，也不建立锁或自动化；读到的轮次状态与租约不构成容量或动作授权。默认 `ag nodes --json` 返回 `disabled`、`cache_unavailable` 或 `ok` 以供批量查看，正式具名准入独立核验。
 
@@ -546,7 +557,7 @@ fresh_check 各用一次已有的 `qstat -Q`，核对目标队列的等待数与
 站点有明确禁令的节点保留在 `denied_nodes`，特殊核位限制仍由 `restricted_nodes` 表示。
 
 对 `remaining_nodes`，ag 先核对节点状态、总规格、本人的完整额度和各入口预留，再按
-本次已选档位比较单节点剩余核位和所需内存字节。可见本人、可见他人或只在节点表出现的
+本次冻结资源比较单节点剩余核位和所需内存字节。可见本人、可见他人或只在节点表出现的
 作业都占用其确切核位。已占用节点须有节点表的作业核位或已分配 CPU 总数交叉核对；
 仅可见作业的 exec_host 无法排除其他未列出的核位。96 核已用 15 核时还余 81 核，可以申请 24 或 48 核；已用 87 核时
 余 9 核，两档均拒绝。64 核已用 32 核时可申请 32 核。以上均以该档位已配置且其它证据合格为前提。
@@ -555,7 +566,10 @@ fresh_check 各用一次已有的 `qstat -Q`，核对目标队列的等待数与
 包括 0。旧占用缓存没有这个字段时须等待新监控采样；可核实的空节点仍可申请。
 已核下界尚未排除本次请求、其余分配内存未知时可以申请，`capacity.availability`
 保持 `unknown`，由 PBS 决定接单、排队与启动。此名单只表达本地申请选择。
-确认后和上传后按原申请重新核验，余量减少时停止。prepare 固定的核数、节点和输入字节不随余量变化。
+确认后和上传后按原申请重新核验。手动 prepare 显式使用 `--allow-queue` 时，可在
+`remaining_nodes` 或手动选择的节点申请排队。它把当前余量不足交给调度器处理，
+仍需有效的总规格、节点及账号证据，且 `empty_only` 禁止此选项。
+队列意图写入 manifest 的 `node_target.allow_queue` 并绑定脚本哈希。prepare 固定的核数、节点和输入字节不随余量变化。
 
 启用该策略后，同一账号各入口的正式监控和提交的两次复查各用一次固定查询，由远端
 `id -un` 产生唯一选择器。只取本人作业号，不查不可见作业的详情。
@@ -583,8 +597,9 @@ study。符号链接或不符的目录身份会阻断核算。prepare 尚未消�
 ### 手动共享账号准入
 
 共享登录账号可以在同一站点策略显式填写 `manual_account_nodes`。它是 `remaining_nodes`
-的子集，排除拒绝及特殊限制节点。具名手动准备与提交使用当前 `qstat` 和 `qselect`
-一致的完整账号清单计入运行、挂起、排队及外部作业。账号、节点核位、档位和本机未回显预留继续逐项核验。
+的子集，排除拒绝及特殊限制节点。具名手动 prepare 读取节点表核对总规格，
+提交使用当前 `qstat` 和 `qselect` 一致的完整账号清单计入运行、挂起、排队及外部作业。
+账号、节点核位、冻结资源和本机未回显预留继续逐项核验。
 有效封存回执按站点比对账号指纹和 PBS 服务端。匹配的站点可复用这份实时清单检查归档作业已离队，省去对共享账号所有活动作业的本机研究归属匹配。
 同一回执中的其余站点继续查询并核对完整归属。目录、登记、回执和站点绑定仍须核对，发布封存时仍执行全部站点的双轮核验。
 
