@@ -445,7 +445,7 @@ def slurm_observation(cfg, transport, username, *, storage_state=None):
                         elapsed_seconds=slurm_elapsed(job['elapsed']),
                         elapsed_source='walltime_used' if slurm_elapsed(job['elapsed']) is not None else None,
                         job_id=cfg['_cluster'] + ':' + job['job_id'], name=job['name'],
-                        state=job['state'], cores=job['cores'], queue=job['partition'],
+                        state=job['state'], cores=job['cores'], queue=job['partition'], nodes=None,
                         walltime_used=job['elapsed'], study=link.get('study'), attempt=link.get('attempt')))
     warnings = []
     active = {j['job_id'] for j in jobs}
