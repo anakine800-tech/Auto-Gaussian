@@ -60,7 +60,7 @@ ag autonomy reconcile-unknown --study <STUDY> --attempt <ATTEMPT> --run <RUN> --
 
 `tracking` 表示已绑定作业，继续正常观察。`unknown_pending_reconcile` 表示保留预留并记录原因，本 wake 转下一对象。`reconciled_absent` 表示当前正式 status 查无候选、开始及退出回执、声明输出，远端输入大小与哈希匹配，且共享账号各入口连续两张新鲜快照均无候选。保留原声明与实际消费。为该对象准备后继前复核这些证据，使用新 Attempt 和新目录。已有确切绑定或后继的对象按最新 Attempt 跟踪。已接受具名 PBS 作业显示 `unverified` 时，下次对确切作业执行正常 status。
 
-PBS 无退出回执时，对确切 Attempt 执行正式 status，保留非活动基线并立即处理下一对象。入口的 `incomplete_observe_interval_sec` 默认 60 秒，最小 30 秒。两次观察间隔达到设置值，或已满 30 秒且 Gaussian 日志尾部有明确终止标记时，可执行不完整取回。每次携带当时有效的观察身份：
+PBS 无退出回执时，对确切 Attempt 执行正式 status，保留非活动基线并立即处理下一对象。入口的 `incomplete_observe_interval_sec` 默认 15 秒，最小 10 秒。两次稳定观察间隔达到设置值，或已满 10 秒且 Gaussian 日志尾部有明确终止标记时，可执行不完整取回。每次携带当时有效的观察身份：
 
 ```sh
 ag status <ATTEMPT> --run <RUN> --token <TOKEN> --plan-sha256 <PLAN_SHA256> --json

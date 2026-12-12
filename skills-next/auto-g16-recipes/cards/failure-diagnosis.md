@@ -125,7 +125,7 @@ Convergence、Step-size、Coordinate System Options 与 [Gaussian SCF](https://g
 
 ### 作业被强杀
 
-先 `ag status <attempt>`：PBS 需 interrupted、至少两次相隔 5 分钟的不活跃观察，输出大小/mtime 不变且无退出回执；Slurm 需 sacct 终态且 squeue 无此作业。UNKNOWN、仍运行或无法核实都停止，不据文件不变推断作业结束。
+先执行 `ag status <attempt>`。PBS 需有 interrupted 或已核实的 cancelled 状态，以及两次不活跃、输出大小和 mtime 一致、无退出回执的观察。观察间隔按入口设置，默认 15 秒，有 Gaussian 终止尾标时最短 10 秒。Slurm 需 sacct 终态且 squeue 无此作业。UNKNOWN、仍运行或无法核实时停止。
 满足后 `ag fetch <attempt> --incomplete`，只取确认存在的声明输出；核对独立记录的缺失项，再 `ag facts <attempt>`。权限/SSH/哈希错误立即报告，保留 `.partial`，不手工补文件；不能再用普通 fetch 或 --add-missing 升级这份取回记录。
 按第 1 节适用模式决定用父 chk 接续（新 Attempt，RCFC 或 Guess=Read）、从最后几何重新开始，或延长 walltime 重来。RCFC/ReadFC 坐标必须用 `final_input.xyz` 并通过既有取向校验；只在能导出时使用，缺失则停止。有效不完整取回记录允许 interrupted 父 chk，父子同集群、manifest 绑定、复制前后哈希和独占创建检查全部保留。
 被杀时 chk 可能未写完整；安全复制不保证 Gaussian 能读取，也不保证有可用 Hessian。提交按第 5 节核验权限与摘要；本卡不授权自动接续，任何模式都不重提原 Attempt。不完整结果禁止进入 thermo/profile，最终结果须按新 Attempt 的完整证据重新审阅。

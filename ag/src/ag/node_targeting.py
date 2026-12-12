@@ -11,7 +11,7 @@ from string import Template
 from ag import capacity, pbs, remote
 from ag.config import (RESOURCE_TIERS, committed_cap, optional_resource_caps, scheduler_kind,
                        select_cluster, shared_clusters)
-from ag.transport import SSHTransport, require_ok
+from ag.transport import SSHTransport, require_ok, run_probes
 
 # Append the whole node without changing existing option order or the default.
 FRACTIONS = ('1/2', '1/4', '1')
@@ -246,7 +246,8 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
     return held
 
 
-def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None, *, shared_account=False):
+def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None, *, shared_account=False,
+                             response=None):
     servers = account_servers(cfg)
     if not servers:
         result = {}
@@ -258,7 +259,8 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
                 for row in rows:
                     row.update(result)
         return result
-    response = transport.run(remote.pbs_own_jobs())
+    if response is None:
+        response = transport.run(remote.pbs_own_jobs())
     if response.returncode == 255:
         require_ok(response, 'PBS login-account query')
     notice = False
@@ -432,7 +434,7 @@ def candidates(cfg, cluster='default', *, now=None, live=False):
         if identity is None:
             raise ValueError('Cannot identify local SSH scheduler account')
         transport = SSHTransport(selected, read_only=True)
-        rows, _, _ = _live_account_rows(selected, transport, identity[2], shared_account=True)
+        rows, _, _, _ = _live_account_rows(selected, transport, identity[2], shared_account=True)
         rows = [row for row in rows if row['name'] in scoped_nodes]
         sampled_at, fresh, valid_until = datetime.now(timezone.utc).isoformat(), True, None
     else:
@@ -534,31 +536,48 @@ def validate_binding(cfg, m):
         raise ValueError('Bound node resources differ from the configured tier')
 
 
-def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False):
-    from ag.status import parse_jobs
+def live_probes(cfg, manifest=None, *, uploaded=()):
+    target = (manifest or {}).get('node_target', {}).get('name')
+    site = cfg.get('node_targeting', {}).get('occupied_policy', {})
+    return remote.pbs_target_probes(cfg, manifest, own=bool(account_servers(cfg)),
+                                    queue=target in site.get('empty_only', []), uploaded=uploaded)
+
+
+def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False, sections=None):
+    from ag.status import pbs_inventory
     servers = account_servers(cfg)
-    jobs = parse_jobs(require_ok(transport.run(remote.jobs()), 'target qstat'))
-    text = require_ok(transport.run(remote.nodes()), 'target pbsnodes')
+    if sections is None:
+        sections = run_probes(transport, live_probes(cfg))
+    observed_user, jobs, _ = pbs_inventory(sections, jobs_operation='target qstat')
+    if username is not None and observed_user != username:
+        raise ValueError('PBS live login account changed')
+    username = observed_user
+    nodes_result = sections['nodes']
+    text = require_ok(nodes_result, 'target pbsnodes')
+    if not servers and 'queues' not in sections and not pbs.query_stderr_ok(nodes_result):
+        raise ValueError('Unexpected diagnostics from PBS target query')
     rows = strict_nodes(text, jobs, next(iter(servers), None), username)
     account = observe_occupied_account(cfg, rows, jobs, username, transport, claimed,
-                                       shared_account=shared_account)
+                                       shared_account=shared_account, response=sections.get('own_jobs'))
     if account.get('occupied_queue_notice'):
         print(account['occupied_queue_notice'], file=sys.stderr)
-    return rows, account, jobs
+    return rows, account, jobs, username
 
 
-def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False):
+def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False, sections=None):
     validate_binding(cfg, m)
     if 'node_target' not in m and not account_servers(cfg):
         return
+    if sections is None:
+        sections = run_probes(transport, live_probes(cfg, m))
     shared_account = manual and m.get('node_target', {}).get('name') in manual_account_nodes(cfg)
-    rows, account, jobs = _live_account_rows(cfg, transport, username, claimed=m if claimed else None,
-                                             shared_account=shared_account)
+    rows, account, jobs, username = _live_account_rows(cfg, transport, username, claimed=m if claimed else None,
+                                                      shared_account=shared_account, sections=sections)
     if 'node_target' not in m:
         refusal = account_refusal(cfg, account, m['cores'])
         if refusal:
             raise ValueError(refusal)
-        return
+        return username, jobs, account
     matches = [r for r in rows if r['name'] == m['node_target']['name']]
     if len(matches) != 1:
         raise ValueError('Target node missing or ambiguous')
@@ -568,7 +587,7 @@ def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False
     site = cfg['node_targeting'].get('occupied_policy', {})
     if row['name'] in site.get('empty_only', []):
         from ag.monitor import parse_queues
-        result = transport.run(remote.queues())
+        result = sections['queues']
         queues = parse_queues(require_ok(result, 'target qstat queues'),
                               include_total=True, include_waiting=True)
         queue_ok = pbs.query_stderr_ok(result)
@@ -578,6 +597,7 @@ def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False
     decision = admission(row, m['cores'], m['mem_gb'], cfg)
     if not decision['selectable']:
         raise ValueError('Target node unavailable: ' + decision['selectable_reason'] + '; stop')
+    return username, jobs, account
 
 
 def placement(m, job):

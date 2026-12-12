@@ -317,7 +317,8 @@ def test_confirmed_requests_recheck_cap_before_authorization_consumption(cfg, pr
         assert not approval_file.with_suffix('.used').exists()
 
 
-def test_submit_rechecks_immediately_before_claim_without_rewriting_bundle(cfg, prepared, monkeypatch):
+@pytest.mark.parametrize('change', ['walltime', 'program'])
+def test_submit_rechecks_immediately_before_claim_without_rewriting_bundle(cfg, prepared, monkeypatch, change):
     path, _ = prepared
     options, approval_file = authorization(cfg, path, 'approval')
     cfg['resources']['max_walltime'] = '00:30:00'
@@ -326,13 +327,16 @@ def test_submit_rechecks_immediately_before_claim_without_rewriting_bundle(cfg, 
 
     def consume(*args, **kwargs):
         real_consume(*args, **kwargs)
-        cfg['resources']['max_walltime'] = '00:29:59'
+        if change == 'walltime':
+            cfg['resources']['max_walltime'] = '00:29:59'
+        else:
+            cfg['programs']['gaussian']['g16root'] += '-changed'
 
     monkeypatch.setattr(approval, 'consume', consume)
     monkeypatch.setattr(submit, 'claim', forbidden)
     monkeypatch.setattr(confirm, 'confirm', forbidden)
     fake = Fake(cfg)
-    with pytest.raises(config.ConfigError, match='max_walltime'):
+    with pytest.raises(ValueError, match='max_walltime|Prepared script differs'):
         submit.submit(cfg, [path.name], fake, **options)
     assert set(fake.operations()) <= {'pbs_inventory'}
     assert approval_file.with_suffix('.used').exists()

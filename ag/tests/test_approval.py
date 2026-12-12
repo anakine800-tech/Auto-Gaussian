@@ -123,7 +123,7 @@ def test_unclaimed_member_can_submit_after_batch_stops(cfg, prepared, tmp_path, 
     original_run = fake.run
 
     def run(command):
-        if command.operation == 'jobs' and fake.operations().count('jobs') == 1:
+        if command.operation in ('jobs', 'pbs_inventory') and fake.operations().count('submit') == 1:
             fake.qstat = Result(stdout=job_text(cores=44))
         return original_run(command)
 
@@ -354,14 +354,15 @@ def test_second_core_check_without_dialog(cfg, prepared, mode):
     original_run = fake.run
 
     def run(command):
-        if command.operation == 'jobs' and fake.operations().count('jobs') == 0:
+        if command.operation == 'pbs_inventory' and 'upload' in fake.operations():
             fake.qstat = Result(stdout=job_text(cores=44))
         return original_run(command)
 
     fake.run = run
     with pytest.raises(ValueError, match='Core limit changed'):
         submit.submit(cfg, [p.name], fake, **kwargs)
-    assert fake.operations().count('jobs') == 1 and 'create_attempt' not in fake.operations()
+    assert fake.operations().count('pbs_inventory') == 2
+    assert 'upload' in fake.operations() and 'submit' not in fake.operations()
     assert state.read(p)['state'] == 'failed_presubmit' and (p / '.submit-claim').exists()
 
 
@@ -779,7 +780,8 @@ def test_autonomous_slurm_submission_needs_no_version_or_origin_api(ordinary_slu
     result = submit.submit(cfg, [path.name], fake, autonomous=context)[0]
     assert result['state'] == 'submitted'
     assert counts == [None, path.name]
-    assert [c for c in fake.calls if c.operation == 'submit'] == [remote.slurm_submit(cfg, manifest)]
+    names = tuple(row['name'] for row in manifest['inputs'])
+    assert [c for c in fake.calls if c.operation == 'submit'] == [remote.slurm_submit(cfg, manifest, uploaded=names)]
     assert not any(c.operation.startswith('slurm_evidence_') for c in fake.calls)
     assert not list(path.glob('slurm-origin*'))
     binding = json.loads((path / 'submission.json').read_text())

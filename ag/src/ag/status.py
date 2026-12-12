@@ -77,11 +77,16 @@ def core_breakdown(jobs, username):
     return running, total - running
 
 
+def check_local_inventory(cfg):
+    # Validate local identities before using scheduler occupancy for submit.
+    for _ in attempt.local_records(cfg['local']['studies_root'],
+                                   cfg.get('_cluster', 'default'), scheduler_kind(cfg)):
+        pass
+
+
 def inventory(transport, cfg=None):
     if cfg is not None:
-        # Validate local identities before using scheduler occupancy for submit.
-        list(attempt.local_records(cfg['local']['studies_root'],
-                                   cfg.get('_cluster', 'default'), scheduler_kind(cfg)))
+        check_local_inventory(cfg)
     if cfg is not None and scheduler_kind(cfg) == 'slurm':
         username = require_ok(transport.run(remote.identity()), 'identity').strip()
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', username):
@@ -89,10 +94,14 @@ def inventory(transport, cfg=None):
         jobs = slurm.parse_queue(require_ok(transport.run(remote.slurm_jobs(user=username)), 'squeue'))
         return username, jobs, sum(slurm.core_breakdown(jobs, username))
     sections = run_probes(transport, remote.pbs_inventory())
+    return pbs_inventory(sections)
+
+
+def pbs_inventory(sections, *, jobs_operation='qstat'):
     username = require_ok(sections['identity'], 'identity').removesuffix('\n')
     if not re.fullmatch(r'[A-Za-z0-9_.][A-Za-z0-9_.-]*', username):
         raise ValueError('Cannot identify remote user')
-    jobs = parse_jobs(require_ok(sections['jobs'], 'qstat'))
+    jobs = parse_jobs(require_ok(sections['jobs'], jobs_operation))
     return username, jobs, occupied(jobs, username)
 
 
@@ -454,10 +463,14 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
                            note=('调度器残留 (PBS R); previous completion evidence retained'
                                  if scheduler == 'R' else 'Previous completion evidence retained; no PBS R residue'),
                            **details)
+    pair = details['incomplete_observations']
+    window = incomplete_observe_interval(cfg)
+    if pair and now - pair[0]['at'] < window:
+        details.update(wait_seconds=now - pair[0]['at'], next_observation_at=pair[0]['at'] + window)
     if current['state'] == 'cancelled':
         # Cancellation acceptance is not proof the writer has stopped. Reuse
         # the inactive observations without rewinding lifecycle.
-        note = f'Cancelled; stable incomplete-fetch observation window: {incomplete_observe_interval(cfg)} seconds'
+        note = f'Cancelled; stable incomplete-fetch observation window: {window} seconds'
         return save_observation('cancelled', exit_status=current.get('exit_status'), note=note, **details)
     same = (previous.get('outputs') == observed and previous.get('session_id') == session
             and previous.get('job_id') == job_id and previous.get('at', now + 1) <= now)
@@ -471,14 +484,11 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
                         job.get('Exit_status', job.get('exit_status')) not in (None, '0'))
     if scheduler in (None, 'C'):
         note = 'No exit receipt; job absent from active scheduler (interrupted)'
-        pair = details['incomplete_observations']
-        window = incomplete_observe_interval(cfg)
         eligible_after = (PBS_SHORT_OBSERVATION_SECONDS if m['template'] in ('gaussian', 'gaussian-cp')
                           and m.get('completion_receipts') else window)
         eligible = len(pair) == 2 and pair[-1]['at'] - pair[0]['at'] >= eligible_after
         if not stable and not scheduler_failed and not eligible:
             target = 'awaiting_second_observation'
-            details.update(wait_seconds=max(0, now - since), next_observation_at=since + min(eligible_after, 60))
             note = '等待第二次观察；输出必须保持稳定'
         elif scheduler_failed:
             note = 'Scheduler reports nonzero exit status; program exit receipt unavailable (interrupted)'

@@ -229,7 +229,7 @@ def test_failed_queue_handoff_preserves_old(queue_case, cause):
     elif cause == 'capacity':
         case.cache(False)
     elif cause == 'upload_timeout':
-        case.target.fail = 'metadata'
+        case.target.fail = 'upload_metadata'
     else:
         case.target.qsub = SSHConnectionError('Synthetic response lost')
     with pytest.raises((ValueError, OSError, submit.UnknownSubmission)):

@@ -2,6 +2,7 @@
 from pathlib import Path, PurePosixPath
 import re
 import math
+import stat
 import subprocess
 from datetime import date, datetime
 import tomllib
@@ -401,13 +402,14 @@ def validate_walltime(cfg, value):
             raise ConfigError('walltime exceeds resources.max_walltime')
 
 
-PBS_SHORT_OBSERVATION_SECONDS = 30
+PBS_SHORT_OBSERVATION_SECONDS = 10
 
 
 def incomplete_observe_interval(cfg):
-    value = cfg.get('incomplete_observe_interval_sec', 60)
+    value = cfg.get('incomplete_observe_interval_sec', 15)
     if type(value) is not int or value < PBS_SHORT_OBSERVATION_SECONDS:
-        raise ConfigError('incomplete_observe_interval_sec must be an integer of at least 30 seconds')
+        raise ConfigError('incomplete_observe_interval_sec must be an integer of at least '
+                          f'{PBS_SHORT_OBSERVATION_SECONDS} seconds')
     return value
 
 
@@ -652,11 +654,33 @@ def unmerged_clusters(cfg):
     return sorted(name for name, entry in candidates.items() if ssh_identity(entry) == identity)
 
 
+_SSH_IDENTITIES = {}
+_DYNAMIC_SSH_CONFIG = re.compile(rb'^\s*(?:include|match|canonicalizehostname)(?=[\s=]|$)', re.I | re.M)
+
+
+def _ssh_config_stamp(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError('SSH config must be a regular file')
+    return info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino
+
+
 def ssh_identity(cfg):
     """Compare local SSH expansion, never scheduler kind alone or remote probes."""
     try:
+        config_file = Path(cfg['ssh']['config_file']).expanduser()
+        resolved = config_file.resolve(strict=True)
+        host = cfg['ssh']['host']
+        key = resolved, host
+        stamp = _ssh_config_stamp(resolved)
+        cached = _SSH_IDENTITIES.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        # Includes and conditional expansions can change without changing the
+        # top-level file. Continue resolving them on each call.
+        cacheable = not _DYNAMIC_SSH_CONFIG.search(resolved.read_bytes())
         result = subprocess.run(
-            ['ssh', '-G', '-F', cfg['ssh']['config_file'], cfg['ssh']['host']],
+            ['ssh', '-G', '-F', str(config_file), host],
             capture_output=True, text=True, timeout=15)
         if result.returncode:
             return None
@@ -672,8 +696,13 @@ def ssh_identity(cfg):
         port = int(fields['port'])
         if not 1 <= port <= 65535:
             return None
-        return fields['hostname'].lower(), port, fields['user']
-    except (OSError, subprocess.TimeoutExpired, UnicodeError, KeyError, TypeError):
+        identity = fields['hostname'].lower(), port, fields['user']
+        if config_file.resolve(strict=True) != resolved or _ssh_config_stamp(resolved) != stamp:
+            return None
+        if cacheable:
+            _SSH_IDENTITIES[key] = stamp, identity
+        return identity
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, UnicodeError, KeyError, TypeError):
         return None
 
 

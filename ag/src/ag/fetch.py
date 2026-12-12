@@ -333,7 +333,8 @@ def _end_evidence(cfg, path, manifest, current, transport):
                 and 'exit_receipt' in o and o['exit_receipt'] is None for o in observations)
             or last['at'] - first['at'] < PBS_SHORT_OBSERVATION_SECONDS
             or first.get('outputs') != last.get('outputs')):
-        raise ValueError('PBS requires two stable inactive observations at least 30 seconds apart')
+        raise ValueError('PBS requires two stable inactive observations at least '
+                         f'{PBS_SHORT_OBSERVATION_SECONDS} seconds apart')
     short = last['at'] - first['at'] < interval
     if short:
         from ag.snapshot import _decode

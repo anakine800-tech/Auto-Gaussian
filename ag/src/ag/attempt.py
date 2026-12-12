@@ -449,23 +449,63 @@ def has_submission_claim(path):
     return study.local_path(path.parent.parent, path / '.submit-claim').is_file()
 
 
-def verified_files(cfg, path, manifest):
-    m = manifest
+def input_files(path):
+    """Read a frozen bundle without following an input or inputs-directory link."""
+    files = {}
+    try:
+        directory = os.open(path / 'inputs', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for name in os.listdir(directory):
+                name = filename(name)
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, 'rb') as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise ValueError('Only regular input files are allowed')
+                    files[name] = handle.read()
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise ValueError('Only regular input files are allowed') from exc
+    return files
+
+
+def _bound_resources(cfg, m):
     cfg = for_manifest(cfg, m)
     validate_walltime(cfg, m['walltime'])
     from ag.node_targeting import validate_binding
     validate_binding(cfg, m)
-    script = 'job.slurm' if m.get('scheduler') == 'slurm' else 'job.pbs'
     resource = cfg['resources']['tiers'].get(m['tier'])
     if not resource or any(m[k] != resource[k] for k in ('cores', 'mem_gb')):
         raise ValueError('Resource configuration changed since preparation')
+    return cfg, resource
+
+
+def _ordinary_input(m, files, script):
+    names = set(files) - {script}
+    fragment_name = None
+    if m['template'] == 'gaussian-cp':
+        fragment_name = m['science']['counterpoise']['file']
+        if fragment_name not in names or 'parent_chk' in m:
+            raise ValueError('Counterpoise requires a fragments CSV and no parent checkpoint')
+        names.remove(fragment_name)
+    constraint_option = {'crest': '--cinp', 'xtb': '--input'}.get(m['template'])
+    constrained = constraint_option and m['template_params'].get(constraint_option) == 'constraints.inp'
+    if constrained:
+        if 'constraints.inp' not in names:
+            raise ValueError('Missing constraints.inp input')
+        names.remove('constraints.inp')
+    if len(names) != 1:
+        raise ValueError('Expected one program input, job.pbs and optional declared constraints')
+    return next(iter(names)), fragment_name, constrained
+
+
+def verified_files(cfg, path, manifest):
+    m = manifest
+    cfg, resource = _bound_resources(cfg, m)
+    script = 'job.slurm' if m.get('scheduler') == 'slurm' else 'job.pbs'
     if m['pbs_job_name'] != 'ag' + sha256(m['attempt_id'].encode()).hexdigest()[:12]:
         raise ValueError('Invalid PBS name')
-    files = {}
-    for p in (path / 'inputs').iterdir():
-        if p.is_symlink() or not p.is_file():
-            raise ValueError('Only regular input files are allowed')
-        files[filename(p.name)] = p.read_bytes()
+    files = input_files(path)
     relaxed = 'input_validation' in m or RELAXED_RECORD in files
     if relaxed:
         if m['template'] != 'gaussian' or 'input_validation' not in m or RELAXED_RECORD not in files:
@@ -513,21 +553,7 @@ def verified_files(cfg, path, manifest):
         if files != expected:
             raise ValueError('FormChk inputs differ from the reviewed template or parent checkpoint')
         return files
-    names = set(files) - {script}
-    if m['template'] == 'gaussian-cp':
-        fragment_name = m['science']['counterpoise']['file']
-        if fragment_name not in names or 'parent_chk' in m:
-            raise ValueError('Counterpoise requires a fragments CSV and no parent checkpoint')
-        names.remove(fragment_name)
-    constraint_option = {'crest': '--cinp', 'xtb': '--input'}.get(m['template'])
-    constrained = constraint_option and m['template_params'].get(constraint_option) == 'constraints.inp'
-    if constrained:
-        if 'constraints.inp' not in names:
-            raise ValueError('Missing constraints.inp input')
-        names.remove('constraints.inp')
-    if len(names) != 1:
-        raise ValueError('Expected one program input, job.pbs and optional declared constraints')
-    name = next(iter(names))
+    name, fragment_name, constrained = _ordinary_input(m, files, script)
     if constrained:
         rows = files[name].decode().splitlines()
         mdopt = m['template'] == 'crest' and '--mdopt' in m['template_params']
@@ -572,7 +598,29 @@ def verified_files(cfg, path, manifest):
     return files
 
 
-def summary(cfg, m, *, files=None):
+def recheck_submission(cfg, path, m, files, *, after_dialog=False):
+    """Keep mutable configuration, templates and bytes checked at each boundary."""
+    if read_manifest(path) != m:
+        raise ValueError('Inputs changed during confirmation')
+    cfg, _ = _bound_resources(cfg, m)
+    if m['cores'] > cfg['resources']['max_cores']:
+        raise ValueError('Single job exceeds max_cores')
+    if after_dialog or 'parent_chk' in m or m['template'] == 'multiwfn':
+        # A long wait or an external scientific source merits revalidation.
+        if verified_files(cfg, path, m) != files:
+            raise ValueError('Inputs changed during confirmation')
+        return
+    if input_files(path) != files:
+        raise ValueError('Inputs changed during confirmation')
+    # Equivalent bytes need no second bundle hash or scientific parse.
+    # The reviewed renderer and its configuration can still change.
+    script = 'job.slurm' if m.get('scheduler') == 'slurm' else 'job.pbs'
+    name = program_input_name(m) if 'input_validation' in m else _ordinary_input(m, files, script)[0]
+    if files[script] != render.render(cfg, m, name).encode():
+        raise ValueError('Prepared script differs from current reviewed template/configuration')
+
+
+def summary(cfg, m, *, files=None, include_resource_references=True):
     from ag.remote import attempt_dir
     from ag.route import prepare_hint
     hint = prepare_hint(cfg, m)
@@ -645,7 +693,7 @@ def summary(cfg, m, *, files=None):
         attachment_summary = summary(m['parent_chk']) + '\n\n'
     return (f"### {m['attempt_id']}\n\n{destination}\n\n{cost}\n\nTemplate: {m['template']} | Tier: {m['tier']} | "
             f"Cores: {m['cores']} | Memory: {m['mem_gb']} GB | Walltime: {m['walltime']}\n\n"
-            f"{resource_summary(cfg, m)}\n\n"
+            f"{resource_summary(cfg, m, include_references=include_resource_references)}\n\n"
             f"{cards.label(m)}\n\nRemote directory: {attempt_dir(cfg, m)}\n\nBundle SHA-256: {m['bundle_sha256']}\n\n"
             f"Method basis: {m['science']['method_basis']}\n\nRoute: {m['science']['route']}\n\n"
             f"Charge / multiplicity: {science['charge'] if science['charge'] is not None else 'unknown'} / "
@@ -660,12 +708,12 @@ def cost_line(m):
     return f"估算核时 = 核数 × walltime = {cost:g} 核时（实际费用以平台计费为准）"
 
 
-def resource_summary(cfg, m):
+def resource_summary(cfg, m, *, include_references=True):
     cores = (f"%nprocshared 由 ag 自动填写：{m['auto_nprocshared']}\n\n"
              if 'auto_nprocshared' in m else '')
     memory = (f"%mem 由 ag 自动填写：{m['auto_mem_gb']} GB（规则 R1）\n\n"
               if 'auto_mem_gb' in m else '')
-    return cores + memory + resource_references(cfg, m)
+    return cores + memory + (resource_references(cfg, m) if include_references else '')
 
 
 def resource_references(cfg, target):

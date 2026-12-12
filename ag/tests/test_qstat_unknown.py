@@ -36,9 +36,11 @@ def test_torque_absence_receipt_or_stable_legacy(cfg, prepared, monkeypatch, rep
         assert first['state'] == 'finished' and first['exit_status'] == 9
     else:
         assert first['state'] == 'awaiting_second_observation'
-        clock[0] += 59
-        assert status.check(cfg, p, fake)['state'] == 'awaiting_second_observation'
-        clock[0] += 1
+        for at, expected in ((1014, 'awaiting_second_observation'), (1015, 'interrupted'),
+                             (1059, 'interrupted')):
+            clock[0] = at
+            assert status.check(cfg, p, fake)['state'] == expected
+        clock[0] = 1060
         result = status.check(cfg, p, fake)
         assert result['state'] == 'finished' and result['exit_status'] is None
         assert result['completion_source'] == 'legacy-marker-stable-scheduler-absent'

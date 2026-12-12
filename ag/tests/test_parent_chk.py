@@ -67,11 +67,8 @@ class CheckpointFake(Fake):
                 data = path.read_bytes()
                 return Result(stdout=f'{len(data)}\n{sha256(data).hexdigest()}  {path}\n')
             if command.operation == 'create_attempt':
-                path = Path(shlex.split(command.text)[-1])
-                if path.exists():
-                    return Result(1)
-                path.mkdir()
-                return Result()
+                result = subprocess.run(['sh', '-c', command.text], capture_output=True, text=True)
+                return Result(result.returncode, result.stdout, result.stderr)
             if self.copy_result:
                 if isinstance(self.copy_result, Exception):
                     raise self.copy_result
@@ -349,7 +346,8 @@ def test_exact_new_commands_and_write_transport_policy(cfg, parent, tmp_path, mo
         f'{remote.path_checks(source)} && test -f {shlex.quote(source)} && '
         f'{remote.path_checks(target)} && set -C && '
         f'python3 -c {shlex.quote(SCRIPT)} copy {shlex.quote(source)} {shlex.quote(target)}')
-    assert READ_OPERATIONS == frozenset({'pbs_inventory', 'doctor_probes', 'identity', 'queues', 'nodes', 'jobs', 'root_check', 'executable',
+    assert READ_OPERATIONS == frozenset({'pbs_inventory', 'pbs_target_probes', 'upload_metadata',
+        'doctor_probes', 'identity', 'queues', 'nodes', 'jobs', 'root_check', 'executable',
         'metadata', 'parent_chk_metadata', 'output_exists', 'listing', 'receipt', 'output_observation',
         'completion_marker', 'session_processes', 'slurm_jobs', 'slurm_accounting', 'slurm_find',
         'slurm_history', 'slurm_partitions', 'slurm_tools', 'storage_usage', 'parent_chk_environment',
@@ -416,7 +414,7 @@ def test_no_attachment_regression(cfg, prepared, monkeypatch):
     monkeypatch.setattr(confirm, 'confirm', lambda text: True)
     submit.submit(cfg, [p.name], fake)
     assert fake.operations() == ['pbs_inventory', 'jobs', 'create_attempt',
-                                 'upload', 'metadata', 'upload', 'metadata', 'submit']
+                                 'upload', 'upload_metadata', 'submit']
 
 
 @pytest.mark.parametrize('race', ['source_link', 'directory_link', 'target_fifo'])

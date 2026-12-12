@@ -17,13 +17,17 @@ def test_wait_then_finish_without_early_fetch(cfg, prepared, monkeypatch, schedu
     fake.marker = 'present\n'
     clock = [1000.0]
     monkeypatch.setattr(status.time, 'time', lambda: clock[0])
-    for now in (1000, 1059):
+    for now in (1000, 1014, 1015, 1059):
         clock[0] = now
         result = status.check(cfg, p, fake)
-        assert result['state'] == 'awaiting_second_observation'
-        assert result['wait_seconds'] == now - 1000
-        assert result['next_observation_at'] == 1060
-        assert '等待第二次观察' in status.format_status([dict(attempt_id=p.name, **result)])
+        if now < 1015:
+            assert result['state'] == 'awaiting_second_observation'
+            assert result['wait_seconds'] == now - 1000
+            assert result['next_observation_at'] == 1015
+            assert '等待第二次观察' in status.format_status([dict(attempt_id=p.name, **result)])
+        else:
+            assert result['state'] == 'interrupted'
+            assert result['next_observation_at'] is None
         with pytest.raises(ValueError, match='finished'):
             fetch.fetch(cfg, p, fake)
     clock[0] = 1060

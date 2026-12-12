@@ -51,7 +51,11 @@ def batch_reply(command, replies):
         result = replies[step]
         lines.extend((f'{tag} {step} OUT', result.stdout, f'{tag} {step} RC {result.returncode}'))
     lines.append(f'{tag} END\n')
-    return Result(stdout='\n'.join(lines), stderr=''.join(r.stderr for r in replies.values()))
+    diagnostics = [r for r in replies.values() if r.stderr]
+    result = Result(stdout='\n'.join(lines), stderr=''.join(r.stderr for r in diagnostics))
+    if len(diagnostics) == 1 and diagnostics[0].openssh_kex_notice:
+        result._kex_notice_stderr = result.stderr
+    return result
 
 
 class Fake:
@@ -67,6 +71,23 @@ class Fake:
         self.upload_corrupt = False
         self.download_corrupt = False
 
+    def probe_reply(self, command, step):
+        if step == 'identity':
+            return self.identity
+        if step == 'jobs':
+            return self.qstat
+        if step == 'nodes':
+            return Result(stdout=self.node_text)
+        if step == 'own_jobs':
+            return self.account
+        if step == 'queues':
+            return Result(stdout=self.queue_text)
+        index = int(step.removeprefix('file_'))
+        name = self.upload_names[index]
+        data = self.files[name]
+        path = self.upload_path + '/' + name
+        return Result(stdout=f'{len(data)}\n{sha256(data).hexdigest()}  {path}\n')
+
     def run(self, command):
         assert isinstance(command, remote.Command)
         self.calls.append(command)
@@ -74,6 +95,8 @@ class Fake:
             raise TransportError('Synthetic interrupted connection')
         if command.operation == 'pbs_inventory':
             return batch_reply(command, {'identity': self.identity, 'jobs': self.qstat})
+        if command.operation in ('pbs_target_probes', 'upload_metadata'):
+            return batch_reply(command, {step: self.probe_reply(command, step) for step in command.steps})
         if command.operation == 'doctor_probes':
             return batch_reply(command, self.probes)
         if command.operation == 'parent_chk_environment':
@@ -101,8 +124,15 @@ class Fake:
         return Result()
 
     def upload(self, local, manifest, name):
-        self.calls.append(remote.Command('upload', name))
-        self.files[name] = local.read_bytes() + (b'corruption' if self.upload_corrupt else b'')
+        if isinstance(name, tuple):
+            self.upload_names = name
+            self.upload_path = remote.upload_dir(config.for_manifest(self.cfg, manifest), manifest)
+            sources = {item: local / item for item in name}
+        else:
+            sources = {name: local}
+        self.calls.append(remote.Command('upload', ' '.join(sources)))
+        for item, source in sources.items():
+            self.files[item] = source.read_bytes() + (b'corruption' if self.upload_corrupt else b'')
 
     def download(self, manifest, name, local):
         self.calls.append(remote.Command('download', name))
@@ -434,6 +464,16 @@ def test_remote_allowlist_and_paths(cfg, prepared):
     for bad in ('../escape', 'file;evil', '/absolute'):
         with pytest.raises(ValueError): remote.metadata(cfg, m, bad)
         with pytest.raises(ValueError): remote.incomplete_output_observation(cfg, m, bad)
+        with pytest.raises(ValueError): remote.create_attempt(cfg, m, uploaded=(bad,))
+        with pytest.raises(ValueError): remote.upload_metadata(cfg, m, (bad,))
+        with pytest.raises(ValueError): remote.pbs_target_probes(cfg, m, uploaded=(bad,))
+        with pytest.raises(ValueError): remote.submit(cfg, m, uploaded=('job.pbs', bad))
+    with pytest.raises(ValueError, match='Duplicate'):
+        remote.upload_metadata(cfg, m, ('water.gjf', 'water.gjf'))
+    files = ('job.pbs', 'water.gjf')
+    for command in (remote.create_attempt(cfg, m, uploaded=files), remote.upload_metadata(cfg, m, files),
+                    remote.submit(cfg, m, uploaded=files), remote.pbs_target_probes(cfg, m, uploaded=files)):
+        assert subprocess.run(['sh', '-n'], input=command.text, text=True).returncode == 0
     with pytest.raises(ValueError): remote.incomplete_output_observation(cfg, m, 'undeclared.log')
     with pytest.raises(ValueError): remote.incomplete_output_observation(cfg, {**m, 'remote_dir': '../escape'}, 'water.log')
     directory = remote.attempt_dir(cfg, m)

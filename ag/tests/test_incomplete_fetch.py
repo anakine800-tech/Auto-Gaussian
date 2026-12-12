@@ -113,8 +113,9 @@ def interrupted(cfg, prepared, monkeypatch):
     state.write(path, 'submitting')
     seed_submission(path)
     fake = IncompleteFake(manifest)
-    assert observe(cfg, path, fake, monkeypatch, 1000)['state'] == 'awaiting_second_observation'
-    assert observe(cfg, path, fake, monkeypatch, 1300)['state'] == 'interrupted'
+    first = observe(cfg, path, fake, monkeypatch, 1000)
+    assert first['state'] == 'awaiting_second_observation' and first['next_observation_at'] == 1015
+    assert observe(cfg, path, fake, monkeypatch, 1015)['state'] == 'interrupted'
     return path, manifest, fake
 
 
@@ -133,7 +134,8 @@ def test_pbs_success_record_state_preservation_and_repeat(cfg, interrupted):
     assert record['manifest_sha256'] == sha256((path / 'manifest.json').read_bytes()).hexdigest()
     assert record['ag_version'] and record['complete'] is True
     assert record['end_evidence']['observations'][0]['at'] == 1000
-    assert record['end_evidence']['observations'][1]['at'] == 1300
+    assert record['end_evidence']['observations'][1]['at'] == 1015
+    assert record['end_evidence']['observe_interval_sec'] == 15
     assert record['outputs']['water.log']['sha256'] == sha256(fake.files['water.log']).hexdigest()
     assert fetch.incomplete_record(path)[1] == record
     for kwargs in ({'incomplete': True}, {}, {'add_missing': True}):
@@ -164,7 +166,7 @@ def test_pbs_end_evidence_refusal(cfg, interrupted, failure):
     if failure == 'one':
         current['incomplete_observations'].pop()
     elif failure == 'too_soon':
-        current['incomplete_observations'][-1]['at'] = 1029
+        current['incomplete_observations'][-1]['at'] = 1009
     elif failure == 'changed':
         current['incomplete_observations'][0]['outputs']['water.log']['size'] += 1
     elif failure in ('Q', 'R', 'E'):
@@ -653,8 +655,10 @@ def cancelled(request, cfg, multi, prepared, tmp_path, monkeypatch):
     monkeypatch.setattr(cancel.confirm, 'confirm', lambda *a: True)
     assert cancel.cancel(selected, path, fake)['state'] == 'cancelled'
     if kind == 'pbs':
-        assert observe(selected, path, fake, monkeypatch, 1000)['state'] == 'cancelled'
-        assert observe(selected, path, fake, monkeypatch, 1300)['state'] == 'cancelled'
+        first = observe(selected, path, fake, monkeypatch, 1000)
+        assert first['state'] == 'cancelled' and first['next_observation_at'] == 1015
+        second = observe(selected, path, fake, monkeypatch, 1015)
+        assert second['state'] == 'cancelled' and second['next_observation_at'] is None
     fake.calls.clear()
     return selected, path, manifest, fake
 
@@ -675,7 +679,7 @@ def test_cancelled_fetch_binds_outputs_and_preserves_state(cancelled):
         assert record['end_evidence']['accounting']['state'] == 'CANCELLED'
     else:
         first, last = record['end_evidence']['observations']
-        assert last['at'] - first['at'] == 300 and first['outputs'] == last['outputs']
+        assert last['at'] - first['at'] == 15 and first['outputs'] == last['outputs']
     for options in ({'incomplete': True}, {}, {'add_missing': True}):
         with pytest.raises(FileExistsError):
             fetch.fetch(cfg, path, fake, **options)
@@ -762,7 +766,7 @@ def test_cancelled_pbs_requires_two_stable_observations(cancelled, failure):
     if failure == 'one':
         observations.pop()
     elif failure == 'too_soon':
-        observations[1]['at'] = 1029
+        observations[1]['at'] = 1009
     elif failure == 'changed_size':
         observations[0]['outputs']['water.log']['size'] += 1
     elif failure == 'changed_mtime':
@@ -812,7 +816,8 @@ def test_short_terminal_window_requires_stable_final_log(cfg, prepared, monkeypa
     observe(cfg, path, fake, monkeypatch, 1000)
     fake.files['water.log'] += marker + b'\n'
     assert len(observe(cfg, path, fake, monkeypatch, 1030)['incomplete_observations']) == 1
-    assert observe(cfg, path, fake, monkeypatch, 1060)['state'] == 'interrupted'
+    assert observe(cfg, path, fake, monkeypatch, 1039)['state'] == 'awaiting_second_observation'
+    assert observe(cfg, path, fake, monkeypatch, 1040)['state'] == 'interrupted'
     fetch.fetch(cfg, path, fake, incomplete=True)
     end = fetch.incomplete_record(path)[1]['end_evidence']
     assert end['terminal_tail'] and end['observe_interval_sec'] == 120
@@ -835,8 +840,28 @@ def test_custom_pbs_window_rejects_old_marker_then_accepts_stable_output(cfg, pr
     assert not fetch.incomplete_record(path)[1]['end_evidence']['terminal_tail']
 
 
-@pytest.mark.parametrize('interval', [29, -1, True, 60.5, '60'])
+@pytest.mark.parametrize('interval', [9, -1, True, 15.5, '15'])
 def test_invalid_pbs_window_rejected_by_config(cfg, interval):
     cfg['incomplete_observe_interval_sec'] = interval
     with pytest.raises(config.ConfigError, match='incomplete_observe_interval_sec'):
         config.validate_cluster(cfg)
+
+
+@pytest.mark.parametrize('configured, interval', [(None, 15), (10, 10)])
+def test_exact_pbs_window_without_terminal_tail(cfg, prepared, monkeypatch, configured, interval):
+    if configured is not None:
+        cfg['incomplete_observe_interval_sec'] = configured
+    path, manifest = prepared
+    fake = IncompleteFake(manifest)
+    state.write(path, 'submitting')
+    seed_submission(path)
+    first = observe(cfg, path, fake, monkeypatch, 1000)
+    assert first['next_observation_at'] == 1000 + interval
+    observe(cfg, path, fake, monkeypatch, 999 + interval)
+    with pytest.raises(ValueError, match='inactive observations|interrupted|of stability'):
+        fetch.fetch(cfg, path, fake, incomplete=True)
+    assert not fake.downloaded
+    observe(cfg, path, fake, monkeypatch, 1000 + interval)
+    fetch.fetch(cfg, path, fake, incomplete=True)
+    end = fetch.incomplete_record(path)[1]['end_evidence']
+    assert end['observe_interval_sec'] == interval and not end['terminal_tail']
