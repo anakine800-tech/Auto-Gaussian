@@ -10,7 +10,7 @@ from ag.config import load_config, select_cluster, for_manifest, RESOURCE_TIERS
 
 
 CONFIG_COMMANDS = ('pbs-retirement', 'init', 'prepare', 'approve', 'approve-cancel', 'submit', 'status', 'fetch', 'snapshot',
-                   'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes')
+                   'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes', 'overview')
 
 
 def autonomous_args(args):
@@ -114,6 +114,24 @@ class ObservationTransport:
         raise ValueError('Observation cannot upload remote files')
 
 
+def _approve(cfg, args, approval):
+    scoped = (args.cluster, args.template, args.max_cores_per_job, args.max_walltime, args.max_attempts)
+    if not args.range:
+        if any(option is not None for option in scoped) or args.allowed_node or args.allow_relaxed:
+            raise ValueError('Scope options require --range')
+        return approval.create(cfg, args.study, args.attempt, args.quote, args.hours)
+    nodes = {}
+    for item in args.allowed_node:
+        cluster, separator, node = item.partition(':')
+        if not separator or not cluster or not node:
+            raise ValueError('--allowed-node requires CLUSTER:NODE')
+        nodes.setdefault(cluster, []).append(node)
+    return approval.create_range(cfg, args.study, args.quote, clusters=args.cluster, templates=args.template,
+                                 max_cores_per_job=args.max_cores_per_job, max_walltime=args.max_walltime,
+                                 max_attempts=args.max_attempts, allowed_nodes=nodes or None,
+                                 allow_relaxed=args.allow_relaxed, hours=args.hours)
+
+
 def core_command(args):
     from ag import approval, attempt, cancel, doctor, fetch, snapshot, status, study, submit
     from ag.transport import SSHTransport, _SSH_TRANSPORT_TYPE
@@ -136,6 +154,9 @@ def core_command(args):
     if command == 'clusters':
         from ag.clusters import describe
         result = describe(cfg, verify_studies_root=args.verify_studies_root)
+    elif command == 'overview':
+        from ag.overview import summarize
+        result = summarize(cfg, args.study)
     elif command == 'nodes':
         from ag.node_targeting import candidates
         result = candidates(cfg, args.cluster, live=args.live)
@@ -146,7 +167,7 @@ def core_command(args):
     elif command == 'init':
         result = study.init(cfg, args.directory)
     elif command == 'approve':
-        result = approval.create(cfg, args.study, args.attempt, args.quote, args.hours)
+        result = _approve(cfg, args, approval)
     elif command == 'approve-cancel':
         if len(args.attempt) != 1:
             raise ValueError('approve-cancel requires exactly one --attempt')
@@ -207,7 +228,7 @@ def core_command(args):
                         if 'check' in observation:
                             transport = ObservationTransport(transport, observation['check'])
                         options['publication'] = observation['publication']
-                    result.append(dict(attempt_id=id_, **status.check(selected, path, transport, **options)))
+                    result.append(dict(attempt_id=id_, **cancel.observe_status(selected, path, transport, **options)))
         elif command == 'snapshot':
             with observation_context(args, path, action='observe') as observation:
                 options = {}
@@ -344,16 +365,29 @@ def register(subparsers):
                            'FormChk also accepts a verified cancelled parent')
             p.add_argument('--relation', action='append', default=[])
             p.add_argument('--param', action='append', default=[], help='Template option, e.g. --param=--gfn=2 or --param=--quick')
+        elif name == 'overview':
+            p.add_argument('--study', help='Limit the local study and lock summary to one study')
         elif name in ('approve', 'approve-cancel'):
             p.add_argument('--study', required=True)
-            p.add_argument('--attempt', action='append', required=True,
-                           help='Single Attempt ID' if name == 'approve-cancel' else None)
             p.add_argument('--quote', required=True, help='Verbatim explicit approval from the human in this study conversation')
             p.add_argument('--hours', type=float, default=24, help='Validity in hours, positive and at most 24')
+            if name == 'approve':
+                kind = p.add_mutually_exclusive_group(required=True)
+                kind.add_argument('--attempt', action='append')
+                kind.add_argument('--range', action='store_true', help='Approve a scope for future manual submissions')
+                p.add_argument('--cluster', action='append', help='Allowed configured cluster, repeatable')
+                p.add_argument('--template', action='append', help='Allowed program template, repeatable')
+                p.add_argument('--max-cores-per-job', type=int)
+                p.add_argument('--max-walltime')
+                p.add_argument('--max-attempts', type=int)
+                p.add_argument('--allowed-node', action='append', default=[], metavar='CLUSTER:NODE')
+                p.add_argument('--allow-relaxed', action='store_true')
+            else:
+                p.add_argument('--attempt', action='append', required=True, help='Single Attempt ID')
         elif name == 'submit':
             p.add_argument('ids', nargs='+')
             authorization = p.add_mutually_exclusive_group()
-            authorization.add_argument('--approval', help='Single-use approval ID in the same study')
+            authorization.add_argument('--approval', help='One-time or range approval ID in the same study')
             authorization.add_argument('--policy', help='Explicit machine-local approval policy name')
         elif name == 'snapshot':
             from ag.snapshot import DEFAULT_MAX_BYTES
@@ -427,7 +461,8 @@ def main(argv=None):
         if args.command == 'monitor' and args.track and (args.retry is None or not args.json):
             raise ValueError('--track requires --retry and --json')
         if args.command == 'autonomy' or (args.command in CONFIG_COMMANDS and not (args.command == 'review' and args.action == 'manifest')):
-            args.config = load_config(local_only=True) if args.command in ('review', 'approve', 'approve-cancel', 'autonomy') else load_config()
+            args.config = load_config(local_only=True) if args.command in (
+                'review', 'approve', 'approve-cancel', 'autonomy', 'overview') else load_config()
             if getattr(args, 'pbs_node_policy', None) is not None:
                 args.config = _invocation_pbs_policy(args, args.config)
         return args.func(args)

@@ -71,7 +71,7 @@
 
 | 入口 | 当前核验状态及文档处理 |
 | --- | --- |
-| autonomy start | `--study --plan --owner`；暂停/到期观察加 `--observe-only`，接管加 `--takeover-reason`；结束 wake 不重置 round 额度 |
+| autonomy start | `--study --plan --owner`，接管加 `--takeover-reason`。结束 wake 不重置 round 额度。暂停且无有效租约时直接手动 status/fetch。 |
 | autonomy update | `--study --run --token --input`；没有 `--plan-sha256` 参数，正式入口核对当前计划/owner，三项状态整体替换 |
 | autonomy check / finish | check 用 `--study --run --token --sha256 --for-action`，注意这里不是 plan-sha256；finish 用 study/run/token/reason |
 | prepare / submit | 成组提供 `--autonomous-policy --run --token --plan-sha256 --object-id --job-class`；补救可声明 `--failure-class`，省略或改名不能绕过从正式证据得到的分类；不再接受 reroute-source |

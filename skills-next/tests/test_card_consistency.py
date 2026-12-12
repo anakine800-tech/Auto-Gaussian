@@ -21,6 +21,19 @@ PENDING = re.compile(r'待\s*(T\d+(?:[a-z]|-\d+)?)(?![A-Za-z0-9_-])', re.I)
 PAIR = re.compile(r'(?<![\w<>/])([A-Za-z][A-Za-z0-9+-]*)/([A-Za-z0-9][A-Za-z0-9+*,()_-]*)')
 
 
+def test_manual_submission_and_observation_guidance():
+    study = SKILLS / 'auto-g16-study'
+    summary = (study / 'references/confirmation-summary.md').read_text()
+    workflow = (study / 'SKILL.md').read_text()
+    run = (study / 'references/autonomous-run.md').read_text()
+    diagnosis = (CARDS / 'failure-diagnosis.md').read_text()
+    assert 'ag approve --range' in summary and 'ag-approval/1' in summary
+    assert 'submission-summary.json' in workflow and '提交批准和自主规则均不授权手动取消' in workflow
+    assert 'paused 且无有效 lease 时直接手动执行' in run
+    assert '一次确切作业号的状态查询' in diagnosis and 'Slurm 还须有确切终态' in diagnosis
+    assert '稳定观察用于显式 `ag fetch --incomplete`' in diagnosis
+
+
 @pytest.fixture(scope='module')
 def cli_parser():
     from ag import cli

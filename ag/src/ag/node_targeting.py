@@ -423,7 +423,11 @@ def candidates(cfg, cluster='default', *, now=None, live=False):
     from ag.route import _snapshot
     selected = select_cluster(cfg, cluster)
     if 'node_targeting' not in selected:
-        raise ValueError('Node targeting is not enabled for this entry')
+        reason = 'Node targeting is not enabled for this entry'
+        if live:
+            raise ValueError(reason)
+        return dict(schema='ag-node-targets/1', cluster=cluster, fresh=False,
+                    sampled_at=None, valid_until=None, nodes=[], status='disabled', reason=reason)
     validate_policy(selected)
     scoped_nodes = manual_account_nodes(selected)
     if live:
@@ -490,7 +494,9 @@ def candidates(cfg, cluster='default', *, now=None, live=False):
                            priority=i + 1, status=status, reason=reason, options=opts,
                            selectable=selectable, selectable_reason=selectable_reason))
     result = dict(schema='ag-node-targets/1', cluster=cluster, fresh=fresh,
-                  sampled_at=sampled_at, valid_until=valid_until, nodes=result)
+                  sampled_at=sampled_at, valid_until=valid_until, nodes=result,
+                  status='ok' if fresh else 'cache_unavailable',
+                  reason=None if fresh else 'Monitor snapshot is unavailable, failed or stale')
     if live:
         result['account_mode'] = 'shared-pbs'
     return result
