@@ -17,13 +17,17 @@ def test_wait_then_finish_without_early_fetch(cfg, prepared, monkeypatch, schedu
     fake.marker = 'present\n'
     clock = [1000.0]
     monkeypatch.setattr(status.time, 'time', lambda: clock[0])
-    for now in (1000, 1059):
+    for now in (1000, 1014, 1015, 1059):
         clock[0] = now
         result = status.check(cfg, p, fake)
-        assert result['state'] == 'awaiting_second_observation'
-        assert result['wait_seconds'] == now - 1000
-        assert result['next_observation_at'] == 1060
-        assert '等待第二次观察' in status.format_status([dict(attempt_id=p.name, **result)])
+        if now < 1015:
+            assert result['state'] == 'awaiting_second_observation'
+            assert result['wait_seconds'] == now - 1000
+            assert result['next_observation_at'] == 1015
+            assert '等待第二次观察' in status.format_status([dict(attempt_id=p.name, **result)])
+        else:
+            assert result['state'] == 'interrupted'
+            assert result['next_observation_at'] is None
         with pytest.raises(ValueError, match='finished'):
             fetch.fetch(cfg, p, fake)
     clock[0] = 1060
@@ -32,19 +36,38 @@ def test_wait_then_finish_without_early_fetch(cfg, prepared, monkeypatch, schedu
 
 
 def test_explicit_failure_never_waits_or_uses_legacy_marker(cfg, prepared, monkeypatch):
+    cfg['incomplete_observe_interval_sec'] = 120
     p, m, fake = submitted(prepared, cfg, legacy=True)
     fake.job = Result(stdout=job_text(m, state_='C').replace('exit_status = 0', 'exit_status = 9') +
                       '    session_id = 321\n')
     fake.marker = 'present\n'
     clock = [1000]
     monkeypatch.setattr(status.time, 'time', lambda: clock[0])
-    assert status.check(cfg, p, fake)['state'] == 'interrupted'
+    result = status.check(cfg, p, fake)
+    assert result['state'] == 'interrupted'
+    assert result['wait_seconds'] is result['next_observation_at'] is None
     clock[0] += 60
     assert status.check(cfg, p, fake)['state'] == 'interrupted'
     assert 'completion_marker' not in fake.operations()
     fake.receipts['ag-exit.json'] = exit_receipt(9)
     result = status.check(cfg, p, fake)
     assert result['state'] == 'finished' and result['exit_status'] == 9
+
+
+def test_long_legacy_window_bounds_next_observation_at_sixty_seconds(cfg, prepared, monkeypatch):
+    cfg['incomplete_observe_interval_sec'] = 120
+    p, _, fake = submitted(prepared, cfg, legacy=True)
+    fake.job = Result(153)
+    fake.marker = 'present\n'
+    clock = [1000.0]
+    monkeypatch.setattr(status.time, 'time', lambda: clock[0])
+    for now in (1000, 1059):
+        clock[0] = now
+        result = status.check(cfg, p, fake)
+        assert result['state'] == 'awaiting_second_observation'
+        assert result['wait_seconds'] == now - 1000 and result['next_observation_at'] == 1060
+    clock[0] = 1060
+    assert status.check(cfg, p, fake)['state'] == 'finished'
 
 
 def test_wait_can_return_to_running(cfg, prepared):

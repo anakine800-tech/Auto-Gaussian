@@ -1754,8 +1754,7 @@ def test_driver_consumed_link_failures_obey_object_and_wake_limits(t186_driver_f
         assert current['totals']['remedy'] == 0
         assert not current['runs'][context['run_id']].get('ssh_failed')
         assert not current['runs'][context['run_id']].get('ssh_failed_exempt')
-        assert fake.operations().count('upload') == (
-            0 if boundary == 'post-consume' else 1 if boundary == 'upload' else len(manifest['inputs']))
+        assert fake.operations().count('upload') == (0 if boundary == 'post-consume' else 1)
         assert 'submit' not in fake.operations()
         if boundary == 'post-consume':
             assert 'create_attempt' not in fake.operations()
@@ -2851,7 +2850,8 @@ def test_autonomous_pbs_needs_no_t187_api(t186_driver, monkeypatch):
             monkeypatch.delattr(module, name, raising=False)
     fake = Fake(cfg)
     assert submit.submit(cfg, [path.name], fake, autonomous=context)[0]['state'] == 'submitted'
-    assert [command for command in fake.calls if command.operation == 'submit'] == [remote.submit(cfg, manifest)]
+    names = tuple(row['name'] for row in manifest['inputs'])
+    assert [command for command in fake.calls if command.operation == 'submit'] == [remote.submit(cfg, manifest, uploaded=names)]
     assert not list(path.glob('slurm-origin*'))
 
 

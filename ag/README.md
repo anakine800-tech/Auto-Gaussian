@@ -350,7 +350,7 @@ doctor 通过只说明上述环境检查通过；它不验证科学方法、真�
 
 已启用的自主轮次中，T237 的派发不确定仅冻结对应对象。后续 wake 用 `ag autonomy reconcile-unknown` 核查原账号与远端目录。命令返回 `tracking`、`reconciled_absent` 或 `unknown_pending_reconcile`。核清后仅可准备新 Attempt，原来的输入、声明和消费保留。详见[自主运行卡](../skills-next/auto-g16-study/references/autonomous-run.md)。
 
-PBS 的入口配置 `incomplete_observe_interval_sec` 接受至少 30 的整数，默认 60。缺退出回执时，`fetch --incomplete` 要求两次非活动观察的全部声明输出大小及 mtime 一致。Gaussian 终止尾标可将间隔缩至 30 秒。
+PBS 的入口配置 `incomplete_observe_interval_sec` 接受至少 10 的整数，默认 15 秒。缺退出回执时，`fetch --incomplete` 要求两次非活动观察的全部声明输出大小及 mtime 一致。Gaussian 终止尾标可将间隔缩至 10 秒。
 
 `ag status` 按唯一作业名查不到记录时，可使用同 Attempt 目录的 `ag-start.json`
 晚到绑定合法作业号，再进入原状态判断。恢复核对冻结输入/脚本、入口和远程目录、

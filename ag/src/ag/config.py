@@ -1,7 +1,10 @@
 """Machine-local configuration. Never copy this configuration into a study."""
+from hashlib import sha256
+import os
 from pathlib import Path, PurePosixPath
 import re
 import math
+import stat
 import subprocess
 from datetime import date, datetime
 import tomllib
@@ -401,13 +404,14 @@ def validate_walltime(cfg, value):
             raise ConfigError('walltime exceeds resources.max_walltime')
 
 
-PBS_SHORT_OBSERVATION_SECONDS = 30
+PBS_SHORT_OBSERVATION_SECONDS = 10
 
 
 def incomplete_observe_interval(cfg):
-    value = cfg.get('incomplete_observe_interval_sec', 60)
+    value = cfg.get('incomplete_observe_interval_sec', 15)
     if type(value) is not int or value < PBS_SHORT_OBSERVATION_SECONDS:
-        raise ConfigError('incomplete_observe_interval_sec must be an integer of at least 30 seconds')
+        raise ConfigError('incomplete_observe_interval_sec must be an integer of at least '
+                          f'{PBS_SHORT_OBSERVATION_SECONDS} seconds')
     return value
 
 
@@ -652,11 +656,36 @@ def unmerged_clusters(cfg):
     return sorted(name for name, entry in candidates.items() if ssh_identity(entry) == identity)
 
 
+_SSH_IDENTITIES = {}
+_DYNAMIC_SSH_CONFIG = re.compile(rb'^\s*(?:include|match|canonicalizehostname)(?=[\s=]|$)', re.I | re.M)
+
+
+def _ssh_config_stamp(info):
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError('SSH config must be a regular file')
+    return info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino
+
+
+def _ssh_config_snapshot(path):
+    resolved = path.resolve(strict=True)
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        stamp = _ssh_config_stamp(os.fstat(fd))
+        data = handle.read()
+        if _ssh_config_stamp(os.fstat(fd)) != stamp:
+            raise OSError('SSH config changed during read')
+    cacheable = not _DYNAMIC_SSH_CONFIG.search(data)
+    return resolved, (*stamp, sha256(data).digest()), cacheable
+
+
 def ssh_identity(cfg):
-    """Compare local SSH expansion, never scheduler kind alone or remote probes."""
+    """Re-expand the local SSH identity for each independent account observation."""
     try:
+        config_file = Path(cfg['ssh']['config_file']).expanduser()
+        host = cfg['ssh']['host']
+        snapshot = _ssh_config_snapshot(config_file)
         result = subprocess.run(
-            ['ssh', '-G', '-F', cfg['ssh']['config_file'], cfg['ssh']['host']],
+            ['ssh', '-G', '-F', str(config_file), host],
             capture_output=True, text=True, timeout=15)
         if result.returncode:
             return None
@@ -672,9 +701,32 @@ def ssh_identity(cfg):
         port = int(fields['port'])
         if not 1 <= port <= 65535:
             return None
+        if _ssh_config_snapshot(config_file) != snapshot:
+            return None
         return fields['hostname'].lower(), port, fields['user']
-    except (OSError, subprocess.TimeoutExpired, UnicodeError, KeyError, TypeError):
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, UnicodeError, KeyError, TypeError):
         return None
+
+
+def cached_ssh_identity(cfg):
+    """Reuse static SSH expansion for repeated admission lookups during submit."""
+    try:
+        config_file = Path(cfg['ssh']['config_file']).expanduser()
+        resolved, fingerprint, cacheable = _ssh_config_snapshot(config_file)
+        key = resolved, cfg['ssh']['host']
+        if not cacheable:
+            # Include, Match and canonicalization can depend on external state.
+            return ssh_identity(cfg)
+        cached = _SSH_IDENTITIES.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        identity = ssh_identity(cfg)
+        if identity is not None and _ssh_config_snapshot(config_file) == (resolved, fingerprint, cacheable):
+            _SSH_IDENTITIES[key] = fingerprint, identity
+            return identity
+    except (OSError, RuntimeError, KeyError, TypeError):
+        pass
+    return None
 
 
 def for_manifest(cfg, manifest):

@@ -18,14 +18,16 @@ class ConfirmedOwnerFake(TargetFake):
         self.live_owner_checks = []
         self.node_text = nodes()
 
-    def run(self, command):
-        self.identity = Result(stdout=self.owner + '\n')
-        if command == remote.pbs_own_jobs():
-            self.calls.append(command)
+    def probe_reply(self, command, step):
+        if step == 'own_jobs':
             self.live_owner_checks.append(self.appeared)
             ids = '77.fixture\n' if self.appeared else ''
             return Result(stdout=f'AG_OWNER {self.owner}\n{ids}AG_END\n')
-        if command.operation == 'pbs_inventory' or command == remote.jobs():
+        return super().probe_reply(command, step)
+
+    def run(self, command):
+        self.identity = Result(stdout=self.owner + '\n')
+        if command.operation in ('pbs_inventory', 'pbs_target_probes') or command == remote.jobs():
             text = (f'Job Id: 77.fixture\n    Job_Name = {self.name}\n    '
                     f'Job_Owner = {self.owner}@fixture\n    job_state = Q\n    '
                     'queue = batch\n    Resource_List.nodes = 1:ppn=8\n') if self.appeared else ''

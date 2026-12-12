@@ -78,7 +78,7 @@ def test_queue_admits_40_plus_32_and_shows_summary(cfg, tmp_path, monkeypatch, c
     assert line in output.err and output.out == ''
     assert fake.operations().count('nodes') == 0
     assert {c.operation for c in fake.calls} == {
-        'pbs_inventory', 'jobs', 'create_attempt', 'upload', 'metadata', 'submit'}
+        'pbs_inventory', 'jobs', 'create_attempt', 'upload', 'upload_metadata', 'submit'}
 
 
 @pytest.mark.parametrize('cores,count', [(28, 2), (8, 7)])

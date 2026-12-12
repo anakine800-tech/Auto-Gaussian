@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 import pytest
-from ag import approval, attempt, capacity, config, confirm, monitor, node_targeting as nt, render, state, status, study, submit
+from ag import approval, attempt, capacity, config, confirm, monitor, node_targeting as nt, remote, render, state, status, study, submit
 from ag.transport import Result, TransportError
 from test_core import cfg, Fake
 
@@ -90,6 +90,12 @@ class TargetFake(Fake):
             self.calls.append(command)
             return Result(stdout=self.node_text)
         return super().run(command)
+
+
+def pbs_step_count(fake, step):
+    standalone = {'nodes': remote.nodes, 'own_jobs': remote.pbs_own_jobs, 'queues': remote.queues}[step]()
+    return sum(command == standalone or command.operation == 'pbs_target_probes' and step in command.steps
+               for command in fake.calls)
 
 
 @pytest.mark.parametrize('slots,fraction,cores', [(48,'1/2',24),(48,'1/4',12),(64,'1/2',32),
@@ -302,7 +308,7 @@ def test_named_manual_policy(targeted, monkeypatch, capsys, fields, relaxed, den
         assert not fake.calls and not (path / '.submit-claim').exists()
     else:
         assert code == 0 and result[0]['state'] == 'submitted'
-        assert fake.operations().count('nodes') == 2 and fake.operations().count('submit') == 1
+        assert pbs_step_count(fake, 'nodes') == 2 and fake.operations().count('submit') == 1
         auth = json.loads((path / 'submission.json').read_text())['authorization']
         assert auth == json.loads((path / 'submission-summary.json').read_text())['authorization']
         assert (auth['method'], auth['policy_name'], auth['rule_sha256']) == (
@@ -388,7 +394,7 @@ def test_second_computer_named_request_allows_queueing(targeted, monkeypatch):
     monkeypatch.setattr(confirm,'confirm',competing)
     submit.submit(cfg,[m['attempt_id']],fake)
     assert (path/'.submit-claim').exists() and (path/'submission.json').exists()
-    assert fake.operations().count('nodes') == 2
+    assert pbs_step_count(fake, 'nodes') == 2
     assert fake.operations().count('submit') == 1 and 'cancel' not in fake.operations()
 
 
@@ -535,7 +541,8 @@ def test_whole_node_can_queue_on_shared_node_without_claiming_idle(targeted):
     fake = TargetFake(cfg)
     fake.node_text, fake.qstat = raw, Result(stdout=qstat)
     nt.fresh_check(config.select_cluster(cfg), m, fake)
-    assert fake.operations() == ['jobs', 'nodes']
+    assert fake.operations() == ['pbs_target_probes']
+    assert fake.calls[0].steps == ('identity', 'jobs', 'nodes')
 
 
 @pytest.mark.parametrize('fraction,tier,cores,digest', [
@@ -736,9 +743,10 @@ def test_new_occupation_during_submit_runs_both_checks_once(targeted, monkeypatc
     submit.submit(cfg, [m['attempt_id']], fake)
     assert len(checks) == 2 and [claimed for _, claimed in checks] == [False, True]
     operations = fake.operations()
-    assert operations.count('nodes') == 2 and operations.count('submit') == 1 and 'cancel' not in operations
-    assert checks[0][0] < operations.index('create_attempt') < checks[1][0] < operations.index('submit')
-    assert max(i for i, op in enumerate(operations) if op == 'metadata') < checks[1][0]
+    assert pbs_step_count(fake, 'nodes') == 2 and operations.count('submit') == 1 and 'cancel' not in operations
+    assert checks[0][0] < operations.index('create_attempt') < checks[1][0] <= operations.index('submit')
+    assert any(c.operation == 'pbs_target_probes' and 'file_0' in c.steps
+               for c in fake.calls[operations.index('upload') + 1:checks[1][0]])
     assert (path/'submission.json').exists() and state.read(path)['state'] == 'submitted'
     assert all(p.read_bytes() == data for p, data in immutable.items())
     assert attempt.verified_files(cfg, path, m)
@@ -833,7 +841,7 @@ def test_explicit_approval_still_binds_and_consumes_once_for_sharing(targeted):
     assert (path.parent.parent/'approvals'/f"{record['id']}.used").exists()
     binding = json.loads((path/'submission.json').read_text())
     assert binding['authorization']['method'] == 'approval'
-    assert fake.operations().count('nodes') == 2 and fake.operations().count('submit') == 1
+    assert pbs_step_count(fake, 'nodes') == 2 and fake.operations().count('submit') == 1
 
 
 def test_hidden_occupation_across_nodes_preserves_independent_empty_target(targeted):
@@ -913,7 +921,7 @@ def test_job_disappears_from_detail_after_upload_does_not_dispatch(targeted, mon
         submit.submit(cfg, [manifest['attempt_id']], fake)
     assert (path/'.submit-claim').exists() and not (path/'submission.json').exists()
     assert state.read(path)['state'] == 'failed_presubmit'
-    assert fake.operations().count('nodes') == 2 and 'submit' not in fake.operations()
+    assert pbs_step_count(fake, 'nodes') == 2 and 'submit' not in fake.operations()
 
 @pytest.mark.parametrize('assigned,expected', [(None, 'unknown'), ('8gb', 'enough'), ('120gb', 'queue')])
 def test_explicit_node_memory_is_independent_of_missing_owner(assigned, expected):
@@ -979,8 +987,8 @@ def test_site_permitted_queue_with_restricted_details_full_submission(targeted, 
     fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {m['pbs_job_name']}\n    job_state = Q\n")
     monkeypatch.setattr(confirm, 'confirm', lambda _: True)
     submit.submit(cfg, [m['attempt_id']], fake)
-    assert fake.calls.count(remote.pbs_own_jobs()) == 3  # sample and both fresh checks
-    assert fake.calls.count(remote.queues()) == 1  # queue-permitted target needs no empty-queue proof
+    assert pbs_step_count(fake, 'own_jobs') == 3  # sample and both fresh checks
+    assert pbs_step_count(fake, 'queues') == 1  # queue-permitted target needs no empty-queue proof
     assert fake.operations().count('submit') == 1 and 'cancel' not in fake.operations()
     path = attempt.find(cfg, m['attempt_id'])
     assert state.read(path)['state'] == 'submitted' and state.read(path)['node_placement']['state'] == 'pending'
@@ -1098,7 +1106,7 @@ def test_own_job_appearing_during_submission_rechecks_shared_caps(targeted, monk
     monkeypatch.setattr(confirm, 'confirm', confirm_request)
     with pytest.raises(ValueError, match='queued core limit exceeded'):
         submit.submit(cfg, [m['attempt_id']], fake)
-    assert fake.calls.count(remote.pbs_own_jobs()) == (2 if when == 'upload' else 1)
+    assert pbs_step_count(fake, 'own_jobs') == (2 if when == 'upload' else 1)
     assert ('upload' in fake.operations()) is (when == 'upload')
     assert (path/'.submit-claim').exists() is (when == 'upload')
     assert 'submit' not in fake.operations()
@@ -1128,13 +1136,13 @@ def test_hidden_queue_counts_other_entry_unobserved_reservation(targeted, monkey
     monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
     fake = OwnListFake(selected)
     if manual:
-        rows, _, _ = nt._live_account_rows(selected, fake, 'fixture', shared_account=True)
+        rows, _, _, _ = nt._live_account_rows(selected, fake, 'fixture', shared_account=True)
     else:
         rows = monitor.observation(selected, fake, 'fixture')['cluster']['nodes']
     occupied = rows[0]
     assert occupied['occupied_queue_account']['committed'] == 4 + 24
     assert occupied['occupied_queue_account']['queued'] == 24
-    assert fake.calls.count(remote.pbs_own_jobs()) == 1
+    assert pbs_step_count(fake, 'own_jobs') == 1
     assert not nt.admission(occupied, 24, 48, selected)['selectable']
     assert nt.admission(occupied, 12, 24, selected)['selectable']
 
@@ -1274,7 +1282,7 @@ def test_manual_account_nodes_require_live_evidence_and_preserve_both_submit_che
         with pytest.raises(ValueError, match='after upload, before qsub.*' + message):
             submit.submit(cfg, [manifest['attempt_id']], fake)
         assert fake.operations().count('submit') == 0
-    assert fake.calls.count(remote.pbs_own_jobs()) == 5
+    assert pbs_step_count(fake, 'own_jobs') == 5
     assert calls[0][1] == 'fixture' and list(calls[0][2]) == ['833.fixture']
     assert calls[1] is not None and calls[2] is None and calls[3] is not None
     assert len(calls) == (4 if change == 'missing-account-row' else 5)
@@ -1675,7 +1683,7 @@ def test_empty_only_rechecks_visibility_of_target_queue_waiters(targeted, monkey
             assert (path / '.submit-claim').exists() is (phase == 'upload')
         else:
             submit.submit(cfg, [m['attempt_id']], fake)
-        assert fake.calls.count(remote.queues()) == (2 if phase == 'confirmation' else 3)
+        assert pbs_step_count(fake, 'queues') == (2 if phase == 'confirmation' else 3)
     assert fake.operations().count('submit') == (1 if phase in ('elsewhere', 'other-queue') else 0)
 
 

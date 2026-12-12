@@ -1,5 +1,4 @@
 """Single-use submission. Ambiguous qsub outcomes stop the entire batch."""
-from hashlib import sha256
 from copy import deepcopy
 from contextlib import contextmanager, nullcontext, ExitStack
 from datetime import datetime, timezone
@@ -12,7 +11,7 @@ from ag.config import (for_manifest, scheduler_kind, committed_cap, shared_cap_s
                        optional_resource_caps, validate_walltime)
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
-from ag.transport import require_ok, TransportError, SSHConnectionError, error_class
+from ag.transport import require_ok, run_probes, TransportError, SSHConnectionError, error_class
 
 
 class UnknownSubmission(RuntimeError):
@@ -342,12 +341,13 @@ class AutonomousSubmission:
             self.prepared_remedy = autonomy_submission.refresh_remedy_evidence(self.cfg, current,
                 self.context['object_id'], self.prepared_remedy, **options)
 
-    def consume(self, summary, manifest, files):
+    def consume(self, summary, manifest):
         from ag import autonomy_submission
         self.refresh_remedy()
         with autonomous_transaction(self.cfg), self.guard() as guard:
             cfg, policy, current_manifest, verified, selection = self.checked(guard)
-            if current_manifest != manifest or attempt.verified_files(cfg, self.path, current_manifest) != files:
+            if (current_manifest != manifest or verified['inputs'] != manifest['inputs']
+                    or verified['bundle_sha256'] != manifest['bundle_sha256']):
                 raise ValueError('Frozen submission bytes changed before consumption')
             c = self.context
             record = dict(round_id=guard.snapshot['current_round'], run_id=c['run_id'],
@@ -556,14 +556,27 @@ def prepare_autonomous(cfg, *, study_name, context, options):
 def metadata(transport, cfg, manifest, name, *, checkpoint=False):
     command = remote.parent_chk_metadata if checkpoint else remote.metadata
     text = require_ok(transport.run(command(cfg, manifest, name)), 'remote file verification')
+    expected_name = remote.attempt_dir(cfg, manifest) + '/' + remote.filename(name)
+    return _file_metadata(text, expected_name)
+
+
+def _file_metadata(text, expected_name):
     lines = text.splitlines()
     if len(lines) != 2 or not lines[0].isdigit():
         raise ValueError('Invalid remote file metadata')
     digest, _, reported_name = lines[1].partition('  ')
-    expected_name = remote.attempt_dir(cfg, manifest) + '/' + remote.filename(name)
     if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest) or reported_name != expected_name:
         raise ValueError('Invalid remote hash response')
     return int(lines[0]), digest
+
+
+def _verify_uploads(cfg, manifest, sections):
+    staging = remote.upload_dir(cfg, manifest)
+    for index, record in enumerate(manifest['inputs']):
+        payload = require_ok(sections[f'file_{index}'], 'remote file verification')
+        result = _file_metadata(payload, staging + '/' + record['name'])
+        if result != (record['size'], record['sha256']):
+            raise ValueError('Uploaded file hash mismatch; stop')
 
 
 def capacity(cfg):
@@ -571,13 +584,17 @@ def capacity(cfg):
     return committed_cap(cfg)
 
 
-def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap, *, shared_manual=False):
-    """The pre-dialog inventory has visible job details, but no independent owner list yet."""
+def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap, *,
+                            shared_manual=False, account=None):
+    """Describe the observed account and distinguish advisory from verified reserves."""
     own = [j for j in jobs if j['Job_Owner'].partition('@')[0] == username]
     active = {j['job_id']: j for j in own if j['job_state'] != 'C'}
     held = None
     ids = {j['job_id'] for j in own}
-    if not shared_manual and sum(j['job_id'] in ids for j in jobs) == len(ids):
+    proof = (account or {}).get('occupied_queue_account')
+    if proof is not None:
+        held = proof['queued'] - queued
+    elif account is None and not shared_manual and sum(j['job_id'] in ids for j in jobs) == len(ids):
         try:
             held = node_targeting._unobserved_cores(cfg, active, username, None, [j.get('Job_Name') for j in own])
         except (ValueError, OSError):
@@ -589,7 +606,9 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
     else:
         text += (f'\n本机核算的未回显预留 {held} 核，本次申请 {requested} 核。'
                  f'\n按已观测作业、未回显预留与本次申请小计 {observed + held + requested}')
-    text += f' / 上限 {cap} 核。完整账号占用尚待核验。'
+    text += f' / 上限 {cap} 核。'
+    if proof is None:
+        text += '完整账号占用尚待核验。'
     if queue_cap is not None:
         text += '\n按已知证据，排队及本次申请'
         if held is not None:
@@ -598,16 +617,34 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
     return text
 
 
-def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False, manual=False):
+def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False, manual=False,
+                        sections=None):
     phase = 'after upload, before qsub' if claimed else 'after confirmation'
     try:
-        node_targeting.fresh_check(cfg, manifest, transport, username, claimed, manual=manual)
+        return node_targeting.fresh_check(cfg, manifest, transport, username, claimed, manual=manual,
+                                          sections=sections)
     except ValueError as exc:
         if queue_handoff and str(exc).startswith(('Target capacity changed', 'Target node unavailable:', 'PBS shared-account core limit',
                                                   'PBS shared-account queued core limit')):
             from ag.autonomy import ObjectRefused
             raise ObjectRefused(f'PBS target check {phase}: {exc}') from exc
         raise ValueError(f'PBS target check {phase}: {exc}') from exc
+
+
+def _check_fresh_capacity(used, queued, requested, cap, queue_cap, error):
+    if used + requested > cap:
+        raise error('Core limit changed during confirmation or upload; stop')
+    if queue_cap is not None and queued + requested > queue_cap:
+        raise error('Queued core limit changed during confirmation or upload; stop')
+
+
+def _pbs_batch_usage(jobs, username, submitted):
+    running, queued = status.core_breakdown(jobs, username)
+    visible = {job['job_id'] for job in jobs if job['Job_Owner'].partition('@')[0] == username}
+    # PBS can acknowledge qsub before the job is in the account inventory.
+    # Visible C jobs no longer need a hold.
+    held = sum(cores for job_id, cores in submitted.items() if job_id not in visible)
+    return running + queued + held, queued + held
 
 
 def preflight(cfg, ids):
@@ -717,9 +754,20 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             authorization = None
         else:
             authorization = approval.authorize(cfg, prepared, approval_id=approval_id, policy_name=policy_name)
+        dialog = authorization is not None and authorization['method'] == 'dialog'
+        compact_pbs = not is_slurm and autonomous_run is None and not dialog
+        first_manifest = prepared[0][1]
+        target_probes = not is_slurm and ('node_target' in first_manifest or node_targeting.account_servers(cfg))
         ledgers = budget.shared_ledgers(cfg) if is_slurm else None
         budget_ledger = ledgers[cfg['_cluster']] if is_slurm else None
-        username, jobs, used = status.inventory(transport, cfg)
+        account = None
+        if compact_pbs and target_probes:
+            status.check_local_inventory(cfg)
+            username, jobs, account = _fresh_target_check(cfg, first_manifest, transport, None,
+                                                           claimed=False, manual=True)
+            used = status.occupied(jobs, username)
+        else:
+            username, jobs, used = status.inventory(transport, cfg)
         if autonomous_run is not None:
             autonomous_run.live = (username, jobs)
         attachments = {}
@@ -745,10 +793,13 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         from ag.autonomy import ObjectRefused
         queue_handoff = bool(autonomous_run and autonomous_run.queue_source)
         capacity_error = ObjectRefused if queue_handoff else ValueError
-        if used + requested > cap:
-            raise capacity_error(f'Core limit exceeded: {used} occupied + {requested} requested / {cap} cap')
-        if queue_cap is not None and queued + requested > queue_cap:
-            raise capacity_error(f'Queued core limit exceeded: {queued} queued + {requested} requested / {queue_cap} cap')
+        proof = (account or {}).get('occupied_queue_account', {})
+        committed_now = max(used, proof.get('committed', 0))
+        queued_now = max(queued, proof.get('queued', 0))
+        if committed_now + requested > cap:
+            raise capacity_error(f'Core limit exceeded: {committed_now} occupied + {requested} requested / {cap} cap')
+        if queue_cap is not None and queued_now + requested > queue_cap:
+            raise capacity_error(f'Queued core limit exceeded: {queued_now} queued + {requested} requested / {queue_cap} cap')
         if is_slurm:
             budget.check(cfg, sum(budget.requested(m) for _, m, _ in prepared), ledger=budget_ledger)
         budget_text = budget.summary(cfg, sum(budget.requested(m) for _, m, _ in prepared)) if is_slurm else None
@@ -768,21 +819,20 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         if shared_manual:
             text += '\nPBS 手动准入使用完整共享账号清单与本机预留。'
         for path, m, files in prepared:
-            text += '\n' + path.name + '\n' + attempt.resource_summary(cfg, m) + node_targeting.summary(m)
+            text += '\n' + path.name + '\n' + attempt.resource_summary(cfg, m, include_references=False) + node_targeting.summary(m)
             if 'input_validation' in m:
-                text += '\n' + attempt.summary(cfg, m, files=files)
+                text += '\n' + attempt.summary(cfg, m, files=files, include_resource_references=False)
             if path.name in attachments:
                 text += '\n' + path.name + ' | ' + parent_chk.summary(m['parent_chk'], attachments[path.name][1])
-        pbs_account_summary = not is_slurm and ('node_target' in prepared[0][1] or node_targeting.account_servers(cfg))
-        if pbs_account_summary:
+        if target_probes:
             text += _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap,
-                                            shared_manual=shared_manual)
+                                            shared_manual=shared_manual, account=account)
         else:
             text += (f'\n当前占用 {used} 核（运行 {running}、排队 {queued}；按集群上本人全部作业统计，含其他电脑和非 ag 提交的作业），'
                      f'\n提交后合计 {used + requested} / 上限 {cap} 核。'
                      f'\nag 不限制运行中的核数：集群空闲时，排队作业可能同时运行，最多 {used + requested} 核。')
         text += f'\n单作业上限 {cfg["resources"]["max_cores"]} 核。'
-        if queue_cap is not None and not pbs_account_summary:
+        if queue_cap is not None and not target_probes:
             text += f'\n当前排队 {queued} / 排队上限 {queue_cap} 核。'
             text += f'\n提交后排队及未观测预留最多 {queued + requested} / 排队上限 {queue_cap} 核（同集群入口共享）。'
         if 'scheduler_max_running_cores' in limits:
@@ -792,35 +842,36 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             text += '\n' + budget_text
         # Keep stdout machine-readable for ag submit --json.
         print(text, file=sys.stderr, flush=True)
-        if autonomous_run is None and authorization['method'] == 'dialog' and not confirm.confirm(text):
+        if dialog and not confirm.confirm(text):
             for path, m, _ in prepared:
                 journal.append(path.parent.parent, 'submit', path.name, 'user_cancelled')
             raise UserCancelled('Submission cancelled; Attempts remain prepared')
-        # Validate the entire batch before consuming authorization or touching
-        # any remote directory; a mismatch in a later Attempt rejects all.
+        if target_probes and not compact_pbs:
+            # A dialog can stay open indefinitely. Recheck before consuming
+            # authorization even though we displayed a live pre-dialog sample.
+            for _, m, _ in prepared:
+                _fresh_target_check(cfg, m, transport, username, claimed=False, queue_handoff=queue_handoff,
+                                    manual=autonomous_run is None)
+        # Recheck the entire batch after confirmation and the live probe. A
+        # mismatch in any member stops before authorization or remote writes.
         for path, m, files in prepared:
-            if attempt.read_manifest(path) != m or attempt.verified_files(cfg, path, m) != files:
-                raise ValueError('Inputs changed during confirmation')
-        # Re-query after human confirmation, before authorization/Claim consumption.
-        for _, m, _ in prepared:
-            _fresh_target_check(cfg, m, transport, username, claimed=False, queue_handoff=queue_handoff,
-                                manual=autonomous_run is None)
+            attempt.recheck_submission(cfg, path, m, files, after_dialog=dialog)
         if autonomous_run is None:
             approval.consume(cfg, prepared, authorization)
         results = []
         submitted = {}
         for path, m, files in prepared:
-            # Detect changes while the human was reading the dialog. Upload a private
-            # snapshot of the exact bytes already hashed, never mutable source paths.
-            if attempt.read_manifest(path) != m or attempt.verified_files(cfg, path, m) != files:
-                raise ValueError('Inputs changed during confirmation')
+            names = tuple(record['name'] for record in m['inputs'])
             if autonomous_run is None:
+                # Approval consumption or earlier batch members can take
+                # time. Keep the resource and byte checks before each claim.
+                attempt.recheck_submission(cfg, path, m, files)
                 claim(path / '.submit-claim')
             else:
                 # Full per-Attempt science/resource/input summary is frozen
                 # before the permanent claim and before any remote mutation.
-                summary_options = {'files': files} if hasattr(attempt, 'program_input_name') else {}
-                authorization = autonomous_run.consume(attempt.summary(cfg, m, **summary_options) + '\n\n' + text, m, files)
+                summary = attempt.summary(cfg, m, files=files, include_resource_references=False)
+                authorization = autonomous_run.consume(summary + '\n\n' + text, m)
             if is_slurm and autonomous_run is None:
                 budget.reserve(cfg, m, budget_ledger)
             if autonomous_run is None:
@@ -844,22 +895,11 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                             cfg, jobs, budget.shared_ledgers(cfg), exclude=m['attempt_id']))
                     fresh_used += fresh_held
                     fresh_queued += fresh_held
-                else:
+                    _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
+                elif not compact_pbs:
                     jobs = status.parse_jobs(require_ok(transport.run(remote.jobs()), 'qstat'))
-                    fresh_running, fresh_queued = status.core_breakdown(jobs, username)
-                    fresh_used = fresh_running + fresh_queued
-                # qstat can lag behind successful qsub. Reserve earlier batch jobs
-                # until visible; do not double count them or reserve visible C jobs.
-                visible = {job['job_id'] for job in jobs
-                           if (job['owner'] if is_slurm else job['Job_Owner'].split('@')[0]) == username}
-                if not is_slurm:
-                    fresh_held = sum(cores for job_id, cores in submitted.items() if job_id not in visible)
-                    fresh_used += fresh_held
-                    fresh_queued += fresh_held
-                if fresh_used + m['cores'] > cap:
-                    raise capacity_error('Core limit changed during confirmation; stop')
-                if queue_cap is not None and fresh_queued + m['cores'] > queue_cap:
-                    raise capacity_error('Queued core limit changed during confirmation; stop')
+                    fresh_used, fresh_queued = _pbs_batch_usage(jobs, username, submitted)
+                    _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
                 if path.name in attachments:
                     parent, observed = attachments[path.name]
                     if parent_chk.resolve(cfg, m, jobs) != parent:
@@ -867,7 +907,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 if autonomous_run is not None:
                     autonomous_run.live = (username, jobs)
                     autonomous_run.boundary('create-directory')
-                require_ok(transport.run(remote.create_attempt(cfg, m)), 'new remote Attempt directory')
+                require_ok(transport.run(remote.create_attempt(cfg, m, uploaded=names)), 'new remote Attempt directory')
                 if path.name in attachments:
                     attachment = m['parent_chk']
                     detail = dict(source_attempt=parent['attempt_id'], source_name=attachment['source_name'],
@@ -890,26 +930,47 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     with autonomous_run.publication() if autonomous_run is not None else nullcontext():
                         journal.append(path.parent.parent, 'copy_parent_chk', path.name, 'verified', detail)
                 with tempfile.TemporaryDirectory(prefix='ag-submit-') as temp:
+                    local = Path(temp)
                     for name, data in files.items():
-                        local = Path(temp) / name
-                        local.write_bytes(data)
-                        if autonomous_run is not None:
-                            autonomous_run.boundary('upload')
-                        transport.upload(local, m, name)
-                        size, digest = metadata(transport, cfg, m, name)
-                        if (size, digest) != (len(data), sha256(data).hexdigest()):
-                            raise ValueError('Uploaded file hash mismatch; stop')
+                        with (local / name).open('xb') as handle:
+                            handle.write(data)
+                    if autonomous_run is not None:
+                        autonomous_run.boundary('upload')
+                    transport.upload(local, m, names)
                 # Upload can take time: do not admit using the earlier observation.
-                _fresh_target_check(cfg, m, transport, username, claimed=True, queue_handoff=queue_handoff,
-                                    manual=autonomous_run is None)
-                dispatch_command = remote.slurm_submit(cfg, m) if is_slurm else remote.submit(cfg, m)
+                command = (node_targeting.live_probes(cfg, m, uploaded=names) if target_probes
+                           else remote.upload_metadata(cfg, m, names))
+                sections = run_probes(transport, command)
+                _verify_uploads(cfg, m, sections)
+                if target_probes:
+                    live_user, live_jobs, _ = _fresh_target_check(cfg, m, transport, username, claimed=True,
+                        queue_handoff=queue_handoff, manual=autonomous_run is None, sections=sections)
+                elif compact_pbs:
+                    live_user, live_jobs, _ = status.inventory(transport)
+                    if live_user != username:
+                        raise ValueError('PBS live login account changed')
+                if target_probes or compact_pbs:
+                    fresh_used, fresh_queued = _pbs_batch_usage(live_jobs, live_user, submitted)
+                    _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
+                    if compact_pbs and path.name in attachments:
+                        if parent_chk.resolve(cfg, m, live_jobs) != parent:
+                            raise ValueError('Parent manifest changed during upload')
+                dispatch = remote.slurm_submit if is_slurm else remote.submit
+                dispatch_command = dispatch(cfg, m, uploaded=names)
                 if autonomous_run is not None:
-                    live_user, live_jobs, _ = status.inventory(transport, cfg)
+                    if target_probes:
+                        status.check_local_inventory(cfg)
+                    else:
+                        live_user, live_jobs, _ = status.inventory(transport, cfg)
                     autonomous_run.live = (live_user, live_jobs)
                     autonomous_run.boundary('dispatch')
                 qsub_started = True
                 result = transport.run(dispatch_command)
                 if result.returncode:
+                    if (autonomous_run is None and result.returncode == 73
+                            and result.stdout == remote.UPLOAD_PUBLICATION_FAILED):
+                        qsub_started = False
+                        raise ValueError('Remote input publication failed before scheduler submission; stop')
                     if (autonomous_run is None and not is_slurm and result.returncode != 255
                             and result.stderr.lstrip().startswith('qsub:')):
                         qsub_started = False  # scheduler explicitly rejected the request

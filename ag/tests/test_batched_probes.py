@@ -1,5 +1,6 @@
 """Exercise the actual POSIX probe scripts with synthetic shell functions only."""
 from pathlib import Path
+import os
 import re
 import shlex
 import subprocess
@@ -7,7 +8,7 @@ import subprocess
 import pytest
 from ag import cli, config, doctor, monitor, remote, status, transport
 from ag.transport import Result, SSHTransport, TransportError
-from test_core import Fake, cfg, job_text
+from test_core import Fake, cfg, job_text, prepared
 from test_slurm import multi, SlurmFake
 
 
@@ -151,6 +152,147 @@ def test_inventory_rejects_incomplete_or_forged_envelope(damage):
     }
     with pytest.raises(ValueError):
         command.parse(mutations[damage])
+
+
+@pytest.mark.parametrize('owner,empty_only', [(False, False), (True, False), (True, True)])
+def test_target_probe_runs_only_selected_scheduler_commands(cfg, owner, empty_only):
+    command = remote.pbs_target_probes(cfg, own=owner, queue=empty_only)
+    result = local_shell(command, '''
+id() { test "$*" = "-un" || return 99; printf 'fixture\n'; }
+qstat() {
+    case "$*" in
+      -f) printf 'all jobs\n';;
+      -Q) printf 'queues\n';;
+      *) return 99;;
+    esac
+}
+pbsnodes() { test "$*" = "-a" || return 99; printf 'nodes\n'; }
+qselect() { test "$*" = "-u fixture" || return 99; printf '123.fixture\n'; }
+''')
+    expected = {'identity': (0, 'fixture\n'), 'jobs': (0, 'all jobs\n'), 'nodes': (0, 'nodes\n')}
+    if owner:
+        expected['own_jobs'] = (0, 'AG_OWNER fixture\n123.fixture\nAG_END\n')
+    if empty_only:
+        expected['queues'] = (0, 'queues\n')
+    assert command.steps == tuple(expected) and command.parse(result.stdout) == expected
+
+
+def test_target_probe_keeps_step_failures_and_envelope_separate(cfg):
+    command = remote.pbs_target_probes(cfg, own=True, queue=True)
+    result = local_shell(command, '''
+id() { printf 'fixture\n'; }
+qstat() { return 18; }
+pbsnodes() { return 19; }
+qselect() { return 20; }
+''')
+    assert command.parse(result.stdout) == {
+        'identity': (0, 'fixture\n'), 'jobs': (18, ''), 'nodes': (19, ''),
+        'own_jobs': (20, 'AG_OWNER fixture\n'), 'queues': (18, ''),
+    }
+    with pytest.raises(ValueError, match='envelope'):
+        command.parse(result.stdout.split(' own_jobs RC ', 1)[0])
+
+
+@pytest.mark.parametrize('extra', ['', 'qselect: unexpected diagnostics\n'])
+def test_target_probe_preserves_only_original_ssh_notice(cfg, monkeypatch, extra):
+    from ag import pbs
+    command = remote.pbs_target_probes(cfg, own=True)
+    result = local_shell(command, '''
+id() { printf 'fixture\n'; }
+qstat() { return 0; }
+pbsnodes() { printf 'compute-a\n'; }
+qselect() { return 0; }
+''')
+    notice = transport._OPENSSH_KEX_NOTICE + '\n'
+    monkeypatch.setattr(subprocess, 'run',
+                        lambda argv, **_: subprocess.CompletedProcess(argv, 0, result.stdout, notice + extra))
+    sections = transport.run_probes(SSHTransport(cfg), command)
+    assert 'openssh.com' not in sections['own_jobs'].stderr
+    assert pbs.query_stderr_ok(sections['own_jobs']) is (not extra)
+
+
+def test_batch_reads_and_transfer_writes_remain_distinct(cfg, prepared, monkeypatch):
+    _, manifest = prepared
+    files = ('job.pbs', 'water.gjf')
+    dry = SSHTransport(cfg, read_only=True)
+    monkeypatch.setattr(dry, '_execute', lambda *_: pytest.fail('started a write'))
+    for command in (remote.create_attempt(cfg, manifest, uploaded=files),
+                    remote.submit(cfg, manifest, uploaded=files)):
+        assert command.operation not in transport.READ_OPERATIONS
+        with pytest.raises(ValueError, match='refuses remote writes'):
+            dry.run(command)
+    for command in (remote.upload_metadata(cfg, manifest, files),
+                    remote.pbs_target_probes(cfg, manifest, own=True, queue=True, uploaded=files)):
+        assert command.operation in transport.READ_OPERATIONS
+        assert 'file_0' in command.steps and 'file_1' in command.steps
+    with pytest.raises(ValueError, match='refuses uploads'):
+        dry.upload(Path('unused'), manifest, files)
+
+
+@pytest.mark.parametrize('same_metadata', [False, True])
+def test_ssh_identity_caches_static_config_until_changed(cfg, monkeypatch, same_metadata):
+    config_file = Path(cfg['ssh']['config_file'])
+    config_file.write_text('Host fixture\n  User fixture\n')
+    calls = []
+    original = config_file.stat()
+    if same_metadata:
+        # Model a same-length rewrite on a filesystem with coarse mtime/ctime.
+        stamp = config._ssh_config_stamp(original)
+        monkeypatch.setattr(config, '_ssh_config_stamp', lambda _: stamp)
+
+    def run(argv, **_):
+        calls.append(argv)
+        username = config_file.read_text().split()[-1]
+        return Result(stdout=f'hostname SYNTHETIC\nport 22\nuser {username}\n')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture') and len(calls) == 1
+    config_file.write_text('Host fixture\n  User changed\n')
+    mtime = original.st_mtime_ns + (0 if same_metadata else 1_000_000)
+    os.utime(config_file, ns=(original.st_atime_ns, mtime))
+    assert config_file.stat().st_size == original.st_size
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'changed')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'changed') and len(calls) == 2
+
+
+def test_ssh_identity_rejects_config_rewrite_during_expansion(cfg, monkeypatch):
+    config_file = Path(cfg['ssh']['config_file'])
+    config_file.write_text('Host fixture\n  User fixture\n')
+    stamp = config._ssh_config_stamp(config_file.stat())
+    monkeypatch.setattr(config, '_ssh_config_stamp', lambda _: stamp)
+
+    def run(argv, **_):
+        config_file.write_text('Host fixture\n  User changed\n')
+        return Result(stdout='hostname synthetic\nport 22\nuser fixture\n')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    assert config.cached_ssh_identity(cfg) is None
+
+
+def test_unknown_account_rechecks_expansion_even_with_warm_cache(cfg, prepared, monkeypatch):
+    _, manifest = prepared
+    replies = iter(['first-fixture', 'first-fixture', 'other-fixture'])
+
+    def run(argv, **_):
+        assert argv[:2] == ['ssh', '-G']
+        return Result(stdout=f'hostname {next(replies)}\nport 22\nuser fixture\n')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    first = config.cached_ssh_identity(cfg)
+    assert first == status._unknown_account(cfg) == ('first-fixture', 22, 'fixture')
+    with pytest.raises(ValueError, match='account changed during query'):
+        status._unknown_absence(cfg, manifest, [], 'fixture', first, None)
+
+
+@pytest.mark.parametrize('directive', ['Include=extra', 'Match all', 'CanonicalizeHostname yes'])
+def test_ssh_identity_does_not_cache_an_external_dependency(cfg, monkeypatch, directive):
+    Path(cfg['ssh']['config_file']).write_text(directive + '\n')
+    answers = iter(['fixture', 'changed'])
+    monkeypatch.setattr(subprocess, 'run', lambda *_a, **_k:
+                        Result(stdout=f'hostname synthetic\nport 22\nuser {next(answers)}\n'))
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture')
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'changed')
 
 
 @pytest.mark.parametrize('step,label', [('queues', 'scheduler queues'), ('root_check', 'allowed root'),

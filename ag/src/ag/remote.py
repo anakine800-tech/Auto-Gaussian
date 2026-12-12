@@ -95,14 +95,18 @@ def jobs(job=None):
     return Command('jobs', 'qstat -f' + (' ' + quote(job_id(job)) if job else ''))
 
 
-def pbs_inventory():
+def _pbs_inventory_steps():
     # Keep id's exit code independent of the username check. Only query PBS
     # after a successful id with an owner accepted by the node selector.
-    return _probe_batch('pbs_inventory', {
+    return {
         'identity': 'ag_user=$(id -un); ag_id_rc=$?; printf "%s\\n" "$ag_user"; (exit "$ag_id_rc")',
         'jobs': 'test "$ag_id_rc" -eq 0 && case "$ag_user" in '
                 '""|-*|*[!A-Za-z0-9_.-]*) false;; *) qstat -f;; esac',
-    })
+    }
+
+
+def pbs_inventory():
+    return _probe_batch('pbs_inventory', _pbs_inventory_steps())
 
 
 def pbs_own_jobs():
@@ -111,6 +115,19 @@ def pbs_own_jobs():
                    'case "$ag_user" in ""|-*|*[!A-Za-z0-9_.-]*) exit 1;; esac && '
                    'printf "AG_OWNER %s\\n" "$ag_user" && qselect -u "$ag_user" && '
                    'printf "AG_END\\n"')
+
+
+def pbs_target_probes(cfg, manifest=None, *, own=False, queue=False, uploaded=()):
+    # Check every uploaded byte before interpreting the new admission evidence.
+    steps = _upload_metadata_steps(cfg, manifest, uploaded)
+    steps.update(_pbs_inventory_steps())
+    steps['nodes'] = nodes().text
+    if own:
+        # pbs_own_jobs can exit early. Keep that exit inside its section.
+        steps['own_jobs'] = '(' + pbs_own_jobs().text + ')'
+    if queue:
+        steps['queues'] = queues().text
+    return _probe_batch('pbs_target_probes', steps)
 
 
 def root_check(cfg):
@@ -126,7 +143,18 @@ def executable(path):
     return Command('executable', f'test -x {quote(path)} && test -f {quote(path)}')
 
 
-def create_attempt(cfg, manifest):
+def upload_dir(cfg, manifest):
+    return attempt_dir(cfg, manifest) + '/.ag-upload'
+
+
+def _upload_names(names):
+    names = tuple(filename(name) for name in names)
+    if len(set(names)) != len(names):
+        raise ValueError('Duplicate upload filename')
+    return names
+
+
+def create_attempt(cfg, manifest, *, uploaded=()):
     path = attempt_dir(cfg, manifest)
     root, study = cfg['remote']['ag_root'], str(PurePosixPath(path).parent)
     checks = path_checks(path)
@@ -135,6 +163,15 @@ def create_attempt(cfg, manifest):
             f'if test ! -e {quote(root)}; then mkdir -- {quote(root)}; fi && '
             f'if test ! -e {quote(study)}; then mkdir -- {quote(study)}; fi && '
             f'mkdir -- {quote(path)}')
+    names = _upload_names(uploaded)
+    if names:
+        # SCP cannot exclusively create the final destination. Transfer to a
+        # new private staging directory and publish with exclusive links.
+        staging = upload_dir(cfg, manifest)
+        absent = [check for name in names for base in (path, staging)
+                  for check in (f'test ! -L {quote(base + "/" + name)}',
+                                f'test ! -e {quote(base + "/" + name)}')]
+        text += ' && ' + ' && '.join([f'mkdir -m 700 -- {quote(staging)}', *absent])
     return Command('create_attempt', text)
 
 
@@ -145,7 +182,27 @@ def upload_check(cfg, manifest, name):
 
 def metadata(cfg, manifest, name):
     p = attempt_dir(cfg, manifest) + '/' + filename(name)
-    return Command('metadata', f"{path_checks(p)} && test -f {quote(p)} && stat -c %s -- {quote(p)} && sha256sum -- {quote(p)}")
+    return Command('metadata', _metadata_text(p))
+
+
+def _metadata_text(path):
+    p = quote(path)
+    return f"{path_checks(path)} && test -f {p} && stat -c %s -- {p} && sha256sum -- {p}"
+
+
+def _upload_metadata_steps(cfg, manifest, names):
+    names = _upload_names(names)
+    if not names:
+        return {}
+    staging = upload_dir(cfg, manifest)
+    return {f'file_{i}': _metadata_text(staging + '/' + name) for i, name in enumerate(names)}
+
+
+def upload_metadata(cfg, manifest, names):
+    steps = _upload_metadata_steps(cfg, manifest, names)
+    if not steps:
+        raise ValueError('Expected at least one uploaded file')
+    return _probe_batch('upload_metadata', steps)
 
 
 def parent_chk_environment():
@@ -223,9 +280,32 @@ def listing(cfg, manifest):
     return Command('listing', f'{path_checks(p)} && ls -la -- {quote(p)}')
 
 
-def submit(cfg, manifest):
+UPLOAD_PUBLICATION_FAILED = 'AG_UPLOAD_PUBLICATION_FAILED\n'
+
+
+def _dispatch_text(cfg, manifest, uploaded, script, dispatch):
     p = attempt_dir(cfg, manifest)
-    return Command('submit', f'{path_checks(p + "/job.pbs")} && cd {quote(p)} && qsub job.pbs', 120)
+    names = _upload_names(uploaded)
+    text = f'{path_checks(p + "/" + script)} && cd {quote(p)} && {dispatch}'
+    if not names:
+        return text
+    if script not in names:
+        raise ValueError('Missing upload for reviewed scheduler script')
+    staging = upload_dir(cfg, manifest)
+    links = []
+    for name in names:
+        src, dst = staging + '/' + name, p + '/' + name
+        links += [f'test ! -L {quote(src)}', f'test -f {quote(src)}',
+                  f'ln -PT -- {quote(src)} {quote(dst)}']
+    publish = ' && '.join([path_checks(staging), *links, *(f'test ! -L {quote(p + "/" + n)}' for n in names)])
+    # An exact pre-dispatch failure has a distinct receipt. A lost SSH
+    # response remains UNKNOWN because qsub/sbatch may have run.
+    return (f'if {publish}; then {text}; else '
+            f"printf '{UPLOAD_PUBLICATION_FAILED.strip()}\\n'; exit 73; fi")
+
+
+def submit(cfg, manifest, *, uploaded=()):
+    return Command('submit', _dispatch_text(cfg, manifest, uploaded, 'job.pbs', 'qsub job.pbs'), 120)
 
 
 def cancel(job):
@@ -434,9 +514,9 @@ def slurm_partition_nodes(partition):
                    f'-O {quote(fields)}')
 
 
-def slurm_submit(cfg, manifest):
-    p = attempt_dir(cfg, manifest)
-    return Command('submit', f'{path_checks(p + "/job.slurm")} && cd {quote(p)} && sbatch --parsable job.slurm', 120)
+def slurm_submit(cfg, manifest, *, uploaded=()):
+    text = _dispatch_text(cfg, manifest, uploaded, 'job.slurm', 'sbatch --parsable job.slurm')
+    return Command('submit', text, 120)
 
 
 def slurm_cancel(job):

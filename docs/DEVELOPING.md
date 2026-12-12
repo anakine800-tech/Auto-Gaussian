@@ -250,7 +250,7 @@ paused 且无有效 lease 方可写。90 分钟接管记录原租约，旧 token
 有对应 mode-review 及位移文件，代码只检查来源，不替代科学判断。完整输出及正式
 Slurm 不完整失败取回可在已实现范围内作补救来源；PBS 诊断性不完整取回不自行证明失败。
 没有退出回执的 PBS interrupted 可使用正式不完整取回所绑定的确切作业、两次相隔
-达到入口窗口（默认 60 秒，Gaussian 终止尾标可缩至 30 秒）的稳定非活动观察和最终核验作为来源；仅精确 ag-start 作业/时间与首张非活动观察
+达到入口窗口（默认 15 秒，有 Gaussian 终止尾标时可缩至 10 秒）的稳定非活动观察和最终核验作为来源；仅精确 ag-start 作业/时间与首张非活动观察
 时间证明已达到冻结 walltime 时归为 walltime，否则归 interrupted。
 
 资源核算与失败补救分别核验。历史手动终态不作本地在途预留；审计缺失留警告，
@@ -463,7 +463,7 @@ ag pbs-retirement --group GROUP --seal-sha256 REVIEWED_SHA --quote '负责人逐
 本节描述当前手动模式的 CLI 行为；自主模式的启用条件见上节。
 
 规范顺序与当前 `submit.submit` 实现一致，参见已合并 [#209](https://github.com/anakine800-tech/Auto-Gaussian/pull/209)、[#224](https://github.com/anakine800-tech/Auto-Gaussian/pull/224)：
-锁内校验输入和集群 → 核对显式批准记录/规则 → 核数及 Slurm 台账预检 → 打印摘要（无显式授权时 Mac 确认）→ 整批再校验字节和授权 → 独占消费批准 → 逐个 Attempt：声明 → Slurm 核时预留 → submitting → 独占存档本 Attempt 摘要 → 复查占用 → 建目录 → 上传并逐文件核对大小/SHA-256 → qsub/sbatch → submission.json → submitted。
+锁内校验输入和集群 → 核对显式批准记录/规则 → 核数及 Slurm 台账预检 → 打印摘要（无显式授权时 Mac 确认）→ 整批再校验字节和授权 → 独占消费批准 → 逐个 Attempt：声明 → Slurm 核时预留 → submitting → 独占存档本 Attempt 摘要 → 建目录 → 批量上传并逐文件核对大小、SHA-256 → 独占发布输入、qsub/sbatch → submission.json → submitted。PBS 显式批准和规则路径在消费批准前以及上传校验后各作一次实时准入检查；人工弹框保留展示用的提前采样及点击后的实时复查。Slurm 在建目录前按既有顺序复查占用。
 这里“声明”指以 `O_EXCL` 创建 `.submit-claim`；有声明就不能再次提交该 Attempt。
 声明放在确认之后，是为了让人在弹窗取消时 Attempt 仍保持 prepared、没有声明，之后可正常提交，不因取消而消耗一次提交机会。
 
@@ -474,12 +474,12 @@ PBS 和 Slurm 的单作业上限均为正整数 max_cores；运行加排队（�
 具名候选、prepare 和实时复查共用 node_targeting.admission。档位按总 slots 映射，占用期间可否申请取决于该节点的配置。
 容量提示复用 T156 evaluate_node 和精确内存字节；分配内存未知只影响提示，身份、总规格和一致性仍必需。
 候选保留 status 显示，节点及各比例选项增量返回 selectable/selectable_reason，选项的 capacity 附原容量结果。
-每项声明后仍复查全部本人作业，Slurm 另计本地尚未读回的预留。ag 不限制运行中的核数。
+调度派发前的复查仍覆盖全部本人作业，包含相应的本地未回显预留。ag 不限制运行中的核数。
 Slurm 台账在远程写入前预留核数 × walltime，按结束证据结算，unknown 不释放。
 `budget_core_hours` 不再作核时额度拦截，配置了该字段仍须是正的有限数；台账记录本地 ag 的预估、预留与结算，不代表平台余额，也不包含外部网页作业的消费。
 这不取消核数、排队限额或台账完整性检查；缺失/损坏的台账及提交绑定仍拒绝，不能按零预留处理。
 父 chk 若已声明，在新目录中先专用复制并核对来源/目标哈希，再上传其他输入；不改变父文件。
-上传使用确认后核验过的字节快照；脚本、输入和附件都不能在确认后被悄悄替换。
+上传使用确认后核验过的字节快照。建新目录时一并核对全部目标文件尚不存在，单次 SCP 将输入发送到该 Attempt 内独占创建的私有目录。读回的大小和 SHA-256 均匹配后，派发命令才用独占硬链接发布文件；目标冲突时停在派发前。暂存文件保留在该 Attempt 内。
 
 负责人明确批准后，`ag approve --study <S> --attempt <ID> [--attempt <ID> ...] --quote '<逐字原话>' --hours 24`
 在 study 的 `approvals/<批准ID>.json` 独占保存 prepared Attempt 的身份、bundle SHA-256、集群、核数和原话。
@@ -605,7 +605,7 @@ T240 为 `ag cancel` 提供三条手动授权路径。省略授权选项时由�
 | submitting | 已消耗单次声明，正在提交；中断后保留声明并人工核对，不手改回 prepared。 |
 | submitted | 已取得并绑定作业号，尚无运行或完成证据。 |
 | running | 调度器报告运行；继续只读观察。 |
-| awaiting_second_observation | 首次证据不足；按 next_observation_at 等待第二次观察，至少相隔 60 秒。 |
+| awaiting_second_observation | 首次证据不足，按 `next_observation_at` 等待。PBS 不完整取回默认要求相隔 15 秒，旧作业的正常完成标记仍用 60 秒。 |
 | stalled | PBS 仍运行而声明输出至少 60 秒未变化；需结合进程/日志判断，不自动取消。 |
 | interrupted | 无充分完成证据，且作业不活跃或报告异常；PBS 满足入口配置的稳定窗口、不活跃且无回执的两次观察后，可显式 fetch --incomplete。 |
 | finished | 程序退出回执、旧 PBS 完成证据或 Slurm 终态已确认；检查退出码，再 fetch/解析/审阅。 |
@@ -648,10 +648,10 @@ UNKNOWN、授权、资源、取消或自主启用条件。真实验证按 [T215]
 Slurm 从 squeue 消失仅触发 sacct 核对；终态中非零退出/信号以及 FAILED、TIMEOUT 等都不是科学成功。
 
 `fetch --incomplete` 不新增状态，也不把 interrupted/finished/cancelled 改成 fetched。
-PBS 的 `incomplete_observations` 只补充证据，不改变已有 60 秒观察规则或核心状态判定；输出变化、回执出现或重新入队都会清空/重置这组证据。
+PBS 的 `incomplete_observations` 记录不完整取回需要的两次稳定观察。输出变化、回执出现或重新入队都会清空或重置这组证据。运行中停滞和旧 PBS 正常完成标记仍按 60 秒判断。
 Slurm 取回前后均只读核对 squeue 无此作业及 sacct 终态（TIMEOUT、CANCELLED、FAILED、OUT_OF_MEMORY、NODE_FAIL、COMPLETED）；COMPLETED 仅在缺声明输出时适用。
 本地 cancelled 可显式不完整取回，但须核验 `.cancel-claim`、匹配确切作业号的 `cancel/succeeded` journal，以及 manifest/submission/status 绑定；单独改状态标签不能放行。
-取消请求成功不等于调度器已停止。取回前后仍独立核对结束证据：PBS 要有满足入口 `incomplete_observe_interval_sec`（默认 60 秒，最小 30 秒；有 Gaussian 终止尾标时 30 秒）的不活跃、无退出回执、输出稳定的两次 status 观察，并实时核对确切作业不存在或为 C；Slurm 要有 squeue 无该作业及身份匹配的唯一受支持 sacct 终态。存在退出回执时改走普通 status/fetch；COMPLETED 且输出齐全也走普通 fetch。
+取回前后都独立核对结束证据。PBS 要有两次不活跃、无退出回执、声明输出稳定的 status 观察，间隔达到入口 `incomplete_observe_interval_sec`（默认 15 秒，最小 10 秒）。Gaussian 终止尾标可将间隔缩至 10 秒。还须实时核对确切作业已离队或为 C。Slurm 要有 squeue 无该作业及身份匹配的唯一受支持 sacct 终态。存在退出回执时改走普通 status/fetch，COMPLETED 且输出齐全也走普通 fetch。
 独占记录绑定 manifest SHA-256、集群/作业身份、存在输出哈希、确认缺失项、结束证据和 ag 版本；记录与本地字节不符时 facts/父 chk 均拒绝。
 已有不完整取回记录拒绝普通 fetch、重复 --incomplete 和 --add-missing，两个显式选项互斥；缺失文件不能被后续补放后静默升级成正常结果。
 失败保留 `.partial`，验证全部通过后独占发布；本地发布失败仅撤回本次已创建的链接，暂存字节仍保留。远端无写入。

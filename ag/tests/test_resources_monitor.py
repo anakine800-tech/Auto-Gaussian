@@ -437,7 +437,7 @@ def test_display_name_prepared_and_submit_summary_only(cfg, tmp_path, monkeypatc
     assert len(summaries) == 1
     assert 'Cluster: 更新后的显示名（default）' in summaries[0]
     assert '%mem 由 ag 自动填写：42 GB（规则 R1）' in summaries[0]
-    assert '资源参考' in summaries[0] and '无参考' in summaries[0]
+    assert '资源参考' in attempt.summary(cfg, m) and '资源参考' not in summaries[0]
     assert (path / 'manifest.json').read_bytes() == before
     record = json.loads((path / 'submission.json').read_text())
     assert record['cluster'] == 'default' and 'display_name' not in record

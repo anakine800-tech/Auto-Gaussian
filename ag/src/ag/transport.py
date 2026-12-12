@@ -68,7 +68,7 @@ class Result:
 
 class Transport(Protocol):
     def run(self, command: remote.Command) -> Result: ...
-    def upload(self, local: Path, manifest: dict, name: str) -> None: ...
+    def upload(self, local: Path, manifest: dict, name: str | tuple[str, ...]) -> None: ...
     def download(self, manifest: dict, name: str, local: Path) -> None: ...
 
 
@@ -90,7 +90,14 @@ def require_ok(result, operation):
 def run_probes(transport, command):
     response = transport.run(command)
     sections = command.parse(require_ok(response, command.operation))
-    return {name: Result(code, output, response.stderr) for name, (code, output) in sections.items()}
+    results = {name: Result(code, output, response.stderr) for name, (code, output) in sections.items()}
+    if response.openssh_kex_notice:
+        # The batch shares one SSH stderr stream. Preserve the original
+        # classification after redaction, but only for successful sections.
+        for result in results.values():
+            if result.returncode == 0:
+                result._kex_notice_stderr = result.stderr
+    return results
 
 
 def redact_stderr(value, cfg):
@@ -149,7 +156,8 @@ READ_OPERATIONS = frozenset({'identity', 'queues', 'nodes', 'jobs', 'root_check'
                             'output_observation', 'completion_marker', 'session_processes',
                             'slurm_jobs', 'slurm_accounting', 'slurm_find', 'slurm_history',
                             'pbs_evidence_version', 'pbs_evidence_server', 'pbs_evidence_job',
-                            'slurm_partitions', 'slurm_tools', 'storage_usage', 'pbs_inventory', 'doctor_probes'})
+                            'slurm_partitions', 'slurm_tools', 'storage_usage', 'pbs_inventory', 'doctor_probes',
+                            'pbs_target_probes', 'upload_metadata'})
 
 
 class SSHTransport:
@@ -364,10 +372,22 @@ class SSHTransport:
     def upload(self, local, manifest, name):
         if self.read_only:
             raise ValueError('Read-only transport refuses uploads')
-        require_ok(self.run(remote.upload_check(self.cfg, manifest, name)), 'upload precheck')
-        dest = remote.attempt_dir(self.cfg, manifest) + '/' + remote.filename(name)
+        if isinstance(name, tuple):
+            # create_attempt has exclusively created and checked the private
+            # upload directory. The basenames are also the SFTP targets.
+            names = tuple(remote.filename(item) for item in name)
+            if not names or len(set(names)) != len(names):
+                raise ValueError('Expected unique upload filenames')
+            sources = [Path(local) / item for item in names]
+            dest = remote.upload_dir(self.cfg, manifest) + '/'
+        else:
+            require_ok(self.run(remote.upload_check(self.cfg, manifest, name)), 'upload precheck')
+            sources = [Path(local)]
+            dest = remote.attempt_dir(self.cfg, manifest) + '/' + remote.filename(name)
+        if any(source.is_symlink() or not source.is_file() for source in sources):
+            raise ValueError('Upload sources must be regular, non-symlink files')
         require_ok(self._perform_with_cleanup(lambda: self._logged_execute(
-            ['scp', *self.options, str(local), self.cfg['ssh']['host'] + ':' + dest],
+            ['scp', *self.options, *(str(source.absolute()) for source in sources), self.cfg['ssh']['host'] + ':' + dest],
             60 + self.extra_connect_seconds, 'upload', 1)), 'upload')
 
     def download(self, manifest, name, local):

@@ -7,7 +7,7 @@ import pytest
 from ag import attempt, autonomy_submission, config, confirm, monitor, node_targeting, remote, route, state, submit
 from ag.transport import Result
 from test_core import cfg
-from test_node_targeting import OwnListFake, nodes, queue_site, snapshot, targeted
+from test_node_targeting import OwnListFake, nodes, pbs_step_count, queue_site, snapshot, targeted
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def test_remaining_slots_admission_and_routing(remaining, monkeypatch, total, us
     fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {m['pbs_job_name']}\n    job_state = Q\n")
     monkeypatch.setattr(confirm, 'confirm', lambda _: True)
     submit.submit(cfg, [m['attempt_id']], fake)
-    assert fake.calls.count(remote.pbs_own_jobs()) == 3  # one sample and both fresh checks
+    assert pbs_step_count(fake, 'own_jobs') == 3  # one sample and both fresh checks
     assert fake.operations().count('submit') == 1 and state.read(path)['node_placement']['state'] == 'pending'
     assert attempt.read_manifest(path) == m and attempt.verified_files(cfg, path, m) == original
 
@@ -241,7 +241,7 @@ def test_owner_proof_with_real_transport_diagnostics(remaining, monkeypatch, std
         fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {m['pbs_job_name']}\n    job_state = Q\n")
         monkeypatch.setattr(confirm, 'confirm', lambda _: True)
         submit.submit(cfg, [m['attempt_id']], fake)
-        assert fake.calls.count(remote.pbs_own_jobs()) == 3 and fake.operations().count('submit') == 1
+        assert pbs_step_count(fake, 'own_jobs') == 3 and fake.operations().count('submit') == 1
     else:
         assert 'occupied_queue_account' not in proof and 'occupied_queue_error' in proof
         assert bool(proof.get('occupied_queue_notice')) is (stdout == 'local-error')
@@ -257,6 +257,9 @@ def test_empty_only_queue_verification_with_transport_notice(remaining, monkeypa
     fake.node_text += nodes().replace('compute-a', 'compute-b')
     queue = ssh_result(cfg, monkeypatch, fake.queue_text, KEX_NOTICE + extra)
     run = fake.run
+    probe_reply = fake.probe_reply
+    monkeypatch.setattr(fake, 'probe_reply',
+                        lambda command, step: queue if step == 'queues' else probe_reply(command, step))
     def observe(command):
         if command == remote.queues():
             fake.calls.append(command)
@@ -274,7 +277,7 @@ def test_empty_only_queue_verification_with_transport_notice(remaining, monkeypa
         monkeypatch.setattr(confirm, 'confirm', lambda _: True)
         fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {m['pbs_job_name']}\n    job_state = Q\n")
         submit.submit(cfg, [m['attempt_id']], fake)
-        assert fake.calls.count(remote.queues()) == 3 and fake.operations().count('submit') == 1
+        assert pbs_step_count(fake, 'queues') == 3 and fake.operations().count('submit') == 1
 
 
 @pytest.mark.parametrize('mode,occupied,refusal', [
