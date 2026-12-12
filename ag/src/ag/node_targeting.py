@@ -11,7 +11,7 @@ from string import Template
 from ag import capacity, pbs, remote
 from ag.config import (RESOURCE_TIERS, committed_cap, optional_resource_caps, scheduler_kind,
                        select_cluster, shared_clusters)
-from ag.transport import SSHTransport, require_ok, run_probes
+from ag.transport import SSHTransport, TransportError, require_ok, run_probes
 
 # Append the whole node without changing existing option order or the default.
 FRACTIONS = ('1/2', '1/4', '1')
@@ -295,6 +295,8 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
         try:
             held = _unobserved_cores(cfg, own, username, claimed, live_names,
                                      shared_account_server=server if shared_account else None)
+        except TransportError:
+            raise
         except (ValueError, OSError) as exc:
             raise ValueError('Shared-account local reservations could not be verified') from exc
         result = dict(occupied_queue_account=dict(server=server, committed=running + queued + held,

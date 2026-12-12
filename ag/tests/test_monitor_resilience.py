@@ -1400,3 +1400,45 @@ def test_retry_between_watch_publication_and_first_reload(cfg, multi, identity, 
             assert result['sampled_at'] == snapshot['sampled_at'] and result['ok'] is True
     if not preserve:
         assert result['sampled_at'] is None and result['ok'] is None
+
+
+def test_admission_read_waits_for_previous_and_latest_publication(cfg, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import fcntl
+    from threading import Event
+
+    root = monitor.cache_dir(cfg)
+    first = monitor.empty_snapshot(cfg, interval=60)
+    second = dict(first, sampled_at=(datetime.fromisoformat(first['sampled_at']) + timedelta(seconds=60)).isoformat())
+    monitor.publish(root, first)
+    replacing, release, waiting = Event(), Event(), Event()
+    replace_snapshot, flock = monitor._replace_snapshot, fcntl.flock
+
+    def interrupt(folder, name, contents):
+        replace_snapshot(folder, name, contents)
+        if name == 'previous.json':
+            replacing.set()
+            assert release.wait(5), 'Reader never reached the held publishing lock'
+
+    def observed_flock(fd, operation):
+        if operation == fcntl.LOCK_SH:
+            waiting.set()
+        return flock(fd, operation)
+
+    def read():
+        with monitor.check_admission_generations():
+            return [json.loads(item) for item in monitor.admission_snapshots((root,))[root]]
+
+    monkeypatch.setattr(monitor, '_replace_snapshot', interrupt)
+    monkeypatch.setattr(fcntl, 'flock', observed_flock)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        publishing = executor.submit(monitor.publish, root, second)
+        try:
+            assert replacing.wait(5)
+            reader = executor.submit(read)
+            assert waiting.wait(5)
+            assert not reader.done()
+        finally:
+            release.set()
+        publishing.result(timeout=5)
+        assert reader.result(timeout=5) == [first, second]

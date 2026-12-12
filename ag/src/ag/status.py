@@ -77,16 +77,38 @@ def core_breakdown(jobs, username):
     return running, total - running
 
 
-def check_local_inventory(cfg):
-    # Validate local identities before using scheduler occupancy for submit.
-    for _ in attempt.local_records(cfg['local']['studies_root'],
-                                   cfg.get('_cluster', 'default'), scheduler_kind(cfg)):
-        pass
+def check_local_inventory(cfg, *, paths=None):
+    name = cfg.get('_cluster', 'default')
+    scheduler = scheduler_kind(cfg)
+    if paths is None:
+        # doctor and explicit callers keep the complete local examination.
+        if scheduler == 'slurm':
+            budget.shared_ledgers(cfg, full=True)
+        else:
+            for _ in attempt.local_records(cfg['local']['studies_root'], name, scheduler):
+                pass
+        return
+    # Reserved Slurm entries and live PBS account holds are checked by their
+    # respective accounting paths; do not scan unrelated historical Attempts.
+    for path in paths:
+        if attempt.local_record(path, name, scheduler) is None:
+            raise ValueError(f'Attempt {path.name}: local inventory cluster mismatch')
+    if scheduler == 'pbs':
+        from ag import autonomy_submission, node_targeting
+        if node_targeting.account_servers(cfg):
+            return  # The complete PBS proof covers active and historical writers.
+        # An open manual submit can have reached its permanent local claim
+        # before the scheduler sees it. Check that exact record as well.
+        active = autonomy_submission.registered_submission_paths(cfg, writing_only=True)
+        for path in sorted(active.difference(paths)):
+            claim = study.local_path(path.parent.parent, path / '.submit-claim')
+            if claim.exists():
+                attempt.local_record(path, name, scheduler)
 
 
-def inventory(transport, cfg=None):
+def inventory(transport, cfg=None, *, paths=None):
     if cfg is not None:
-        check_local_inventory(cfg)
+        check_local_inventory(cfg, paths=paths)
     if cfg is not None and scheduler_kind(cfg) == 'slurm':
         username = require_ok(transport.run(remote.identity()), 'identity').strip()
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', username):
@@ -589,7 +611,7 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
         if current.get('unknown_outcome') == 'unknown_pending_reconcile':
             from ag.autonomy_submission import check_unknown_identity
             check_unknown_identity(cfg, path, m)
-        username, jobs, _ = inventory(transport, cfg)
+        username, jobs, _ = inventory(transport, cfg, paths=(path,))
         if collect and identity[2] != username:
             raise ValueError('UNKNOWN live account differs from the configured identity')
         matches = {j['job_id'] for j in jobs if j['name'] == m['attempt_id'] and j['owner'] == username}

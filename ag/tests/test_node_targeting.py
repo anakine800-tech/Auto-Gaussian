@@ -1765,3 +1765,57 @@ def test_ambiguous_queue_columns_leave_empty_only_waiting_unverified():
                                   include_total=True, include_waiting=True)
     pbs.observe_empty_queue(dict(queue='batch', server='fixture', empty_only=['compute-b']), [row], queues, [])
     assert row['empty_only_waiters_checked'] is None
+
+
+def test_manual_writer_history_reuses_validated_reads_and_retains_foreign_unknown(targeted, monkeypatch, tmp_path):
+    from ag import _autonomy_store as disk
+    from ag import autonomy_submission as accounting
+
+    cfg, args = targeted
+    queue_site(cfg)
+    monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+    old = deepcopy(cfg)
+    del old['node_targeting']
+    old['local']['studies_root'] = str(tmp_path / 'other-studies')
+    old['_config_dir'] = str(tmp_path / 'other-config')
+    Path(old['_config_dir']).mkdir()
+    study.init(old, 'peer-study')
+    root = study.locate(old, 'peer-study')
+    manifest = attempt.prepare(old, **(args | dict(study_name='peer-study', target_node=None)))
+    fake = Fake(old)
+    fake.qsub = Result(255)
+    monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+    with pytest.raises(submit.UnknownSubmission):
+        submit.submit(old, [manifest['attempt_id']], fake)
+
+    identity = accounting.study_identity(root)
+    registration = Path.home() / '.config/ag/manual-writers' / identity['study_key']
+    for index in range(512):
+        writer = f'{index:032x}'
+        raw = disk.encode(dict(schema='ag-manual-writer/2', writer_id=writer, study_path=str(root),
+                               started_at=1, action='status', attempt_ids=[manifest['attempt_id']], **identity))
+        (registration / (writer + '.claim.json')).write_bytes(raw)
+        (registration / (writer + '.complete.json')).write_bytes(disk.encode(dict(
+            schema='ag-manual-writer-complete/1', writer_id=writer,
+            claim_sha256=sha256(raw).hexdigest(), finished_at=2)))
+
+    reads = []
+    original = accounting._read_file
+
+    def capture(path):
+        if path.parent == registration:
+            reads.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(accounting, '_read_file', capture)
+    selected = config.select_cluster(cfg)
+    assert nt._unobserved_cores(selected, {}, 'fixture', None, []) == 24
+    assert len(reads) >= 1024
+    reads.clear()
+    assert nt._unobserved_cores(selected, {}, 'fixture', None, []) == 24
+    assert len(reads) == 1  # Read only the group location seed again.
+    assert len(list(registration.glob('*.complete.json'))) == 514
+
+    (registration / (f'{511:032x}' + '.complete.json')).write_bytes(b'{}')
+    with pytest.raises(ValueError, match='writer evidence'):
+        nt._unobserved_cores(selected, {}, 'fixture', None, [])

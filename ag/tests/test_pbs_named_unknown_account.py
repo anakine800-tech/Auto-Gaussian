@@ -121,3 +121,113 @@ def test_unmapped_foreign_entry_cannot_disambiguate_unknown_name(
     local, peer = sorted(placements, key=lambda p: p['cluster'])
     assert local['state'] == expected and local['job_id'] is None
     assert peer['unmapped_manual_account'] and peer['cores'] == 8
+
+
+@pytest.mark.parametrize(('phase', 'outcome'), [
+    (phase, outcome) for phase in ('confirmation', 'upload')
+    for outcome in ('success', 'continued_rotation', 'capacity', 'identity', 'ssh', 'bad_generation')
+] + [('explicit', 'success'), ('explicit', 'identity'), ('upload', 'upload_hash'), ('upload', 'bad_sample_shape')])
+def test_pbs_admission_resamples_only_an_exact_publication(actual_unknown_resolution, tmp_path, monkeypatch, phase, outcome):
+    cfg, source, old, saved, clock, _ = actual_unknown_resolution
+    autonomy.resolve_attempt(cfg, 'smoke', source.name, 'Synthetic explicit manual resolution')
+    cfg['resources'].update(max_cores=32, max_committed_cores=32, max_queued_cores=32)
+    cfg['resources']['tiers']['general'] = dict(cores=24, mem_gb=48)
+    cfg['node_targeting'] = policy()
+    study.init(cfg, 'candidate')
+    snapshot(cfg)
+    candidate_input = tmp_path / 'candidate.gjf'
+    from test_core import INPUT
+    candidate_input.write_text(INPUT.replace('nprocshared=8', 'nprocshared=24'))
+    manifest = attempt.prepare(cfg, study_name='candidate', template='gaussian', input_path=candidate_input,
+        target_node='compute-a', tier='general', label='named', walltime='00:10:00', method_basis='Synthetic')
+    queue_site(cfg)
+    for offset in (1, 60, 60):
+        clock[0] += offset
+        unknown_monitor_sample(cfg, saved, clock[0])
+
+    from ag import monitor
+    from ag.transport import TransportError
+    fake = ConfirmedOwnerFake(cfg, 'manual-injection', old['pbs_job_name'])
+    fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {manifest['pbs_job_name']}\n    job_state = Q\n")
+    path = attempt.find(cfg, manifest['attempt_id'])
+    authorization = {}
+    if phase == 'explicit':
+        from ag import approval
+        approved = approval.create(cfg, 'candidate', [path.name], 'Synthetic approval')
+        authorization['approval_id'] = approved['id']
+        monkeypatch.setattr(confirm, 'confirm', lambda _: pytest.fail('Unexpected dialog for explicit approval'))
+    else:
+        monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+    original_scan = autonomy_submission._scan_reservations
+    target_probe = 2 if phase == 'upload' else 1
+    rotations = []
+
+    if outcome == 'upload_hash':
+        upload = fake.upload
+        fake.upload_corrupt = True
+
+        def corrupt_upload(*args):
+            upload(*args)
+            rotations.append(target_probe)
+            clock[0] += 1
+            unknown_monitor_sample(cfg, saved, clock[0])
+
+        fake.upload = corrupt_upload
+
+    def rotate_after_read(*args, **kwargs):
+        records = original_scan(*args, **kwargs)
+        probe = len(fake.live_owner_checks)
+        if kwargs.get('pbs_dirs') is None or probe != target_probe + len(rotations):
+            return records
+        if rotations and outcome != 'continued_rotation':
+            return records
+        rotations.append(probe)
+        clock[0] += 1
+        if outcome == 'bad_sample_shape':
+            import json
+            from datetime import datetime, timezone
+            root = monitor.cache_dir(cfg)
+            sample = json.loads((root / 'latest.json').read_text())
+            sample['interval_seconds'] = True
+            sample['sampled_at'] = datetime.fromtimestamp(clock[0], timezone.utc).isoformat()
+            monitor.publish(root, sample, record_history=False)
+        else:
+            unknown_monitor_sample(cfg, saved, clock[0])
+        if outcome == 'capacity':
+            fake.appeared = True
+        elif outcome == 'identity':
+            fake.owner = 'synthetic-other-user'
+        elif outcome == 'ssh':
+            fake.fail = 'pbs_target_probes'
+        elif outcome == 'bad_generation':
+            (monitor.cache_dir(cfg) / 'latest.json').write_text('{')
+        return records
+
+    monkeypatch.setattr(autonomy_submission, '_scan_reservations', rotate_after_read)
+    if outcome == 'success':
+        submit.submit(cfg, [path.name], fake, **authorization)
+        expected_upload, expected_submit, expected_probes = 1, 1, 3
+    else:
+        expected_error = {
+            'continued_rotation': 'Monitor snapshot generation advanced',
+            'capacity': 'limit exceeded',
+            'identity': 'live login account changed',
+            'ssh': 'Synthetic interrupted connection',
+            'bad_generation': 'outside a continuous generation',
+            'bad_sample_shape': 'outside a continuous generation',
+            'upload_hash': 'Uploaded file hash mismatch',
+        }[outcome]
+        with pytest.raises(TransportError if outcome == 'ssh' else ValueError, match=expected_error):
+            submit.submit(cfg, [path.name], fake, **authorization)
+        expected_upload = int(phase == 'upload')
+        expected_submit = 0
+        expected_probes = target_probe + int(outcome not in ('bad_generation', 'bad_sample_shape', 'upload_hash'))
+        assert state.read(path)['state'] == ('failed_presubmit' if expected_upload else 'prepared')
+    assert fake.operations().count('upload') == expected_upload
+    assert fake.operations().count('submit') == expected_submit
+    assert fake.operations().count('pbs_target_probes') == expected_probes
+    assert (path / '.submit-claim').exists() == bool(expected_upload)
+    assert rotations == ([target_probe, target_probe + 1] if outcome == 'continued_rotation' else [target_probe])
+    assert state.read(source)['state'] == 'unknown'
+    if phase == 'explicit':
+        assert (path.parent.parent / 'approvals' / f"{authorization['approval_id']}.used").exists() == bool(expected_upload)

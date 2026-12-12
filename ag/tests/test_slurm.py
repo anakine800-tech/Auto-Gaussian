@@ -678,3 +678,105 @@ def test_status_other_queue_errors_stop(multi, tmp_path, monkeypatch, queue):
         status.check(multi, p, fake)
     assert (p / 'status.json').read_bytes() == before
     assert fake.operations() == ['identity', 'slurm_jobs']
+
+
+@pytest.mark.parametrize('record_state', ['active', 'closed', 'interrupted'])
+def test_live_budget_reads_only_reservations_and_registered_orphans(multi, tmp_path, monkeypatch, record_state):
+    from ag import autonomy, locks
+    from ag import _autonomy_store as disk
+
+    held, _, fake = submitted(multi, tmp_path, monkeypatch, label='held')
+    fake.qsub = Result(255)
+    unknown, _ = prepare(multi, tmp_path, label='unknown')
+    with pytest.raises(submit.UnknownSubmission):
+        submit.submit(multi, [unknown.name], fake)
+    ledger = budget.read(fake.cfg)
+    assert budget.unobserved_cores(fake.cfg, [], ledger) == 16
+    target, _ = prepare(multi, tmp_path, label='orphan')
+    historical, _ = prepare(multi, tmp_path, label='history')
+    # A damaged unrelated historical record is an explicit doctor concern.
+    (historical / 'status.json').write_text('{')
+
+    scanned = []
+    original = attempt.local_records
+
+    def scan(*args, **kwargs):
+        scanned.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(attempt, 'local_records', scan)
+    assert status.inventory(fake, fake.cfg, paths=(target,))[2] == 0
+    assert budget.read(fake.cfg) == ledger
+    assert set(ledger['attempts']) == {held.name, unknown.name}
+    if record_state == 'interrupted':
+        # An interrupted writer lost its flock and could not publish completion.
+        from ag.autonomy_submission import study_identity
+        identity = study_identity(target.parent.parent)
+        writer = '1' * 32
+        with disk.manual_writers(identity['study_key']) as store:
+            store.exclusive(writer + '.claim.json', disk.encode(dict(
+                schema='ag-manual-writer/2', writer_id=writer, study_path=str(target.parent.parent),
+                started_at=1, action='submit', attempt_ids=[target.name], **identity)))
+        locks.claim(target / '.submit-claim')
+    else:
+        with autonomy.manual_write_guard(multi, 'water', action='submit', attempt_ids=[target.name]):
+            locks.claim(target / '.submit-claim')
+            if record_state == 'active':
+                with pytest.raises(ValueError, match='claimed Attempt missing from budget ledger'):
+                    budget.read(fake.cfg)
+    with pytest.raises(ValueError, match='claimed Attempt missing from budget ledger'):
+        budget.read(fake.cfg)
+    assert scanned == []
+    with pytest.raises(ValueError, match='cannot read budget'):
+        status.inventory(fake, fake.cfg)
+    assert len(scanned) == 1
+
+
+@pytest.mark.parametrize('damage', ['missing', 'corrupt', 'settled_hold', 'rejected_hold', 'reserved_without_hash'])
+def test_missing_or_corrupt_budget_reconciles_history_without_writing(multi, tmp_path, monkeypatch, damage):
+    path, _, fake = submitted(multi, tmp_path, monkeypatch)
+    ledger = budget.ledger_path(fake.cfg)
+    if damage == 'missing':
+        ledger.unlink()
+    elif damage == 'corrupt':
+        ledger.write_text('{')
+    else:
+        inconsistent = budget.read(fake.cfg)
+        row = inconsistent['attempts'][path.name]
+        if damage == 'reserved_without_hash':
+            del row['bundle_sha256']
+        else:
+            row['state'] = damage.removesuffix('_hold')
+        budget.write(fake.cfg, inconsistent)
+    before = ledger.read_bytes() if ledger.exists() else None
+    original = attempt.local_records
+    scanned = []
+
+    def scan(*args, **kwargs):
+        for record in original(*args, **kwargs):
+            scanned.append(record[0])
+            yield record
+
+    monkeypatch.setattr(attempt, 'local_records', scan)
+    with pytest.raises(ValueError):
+        budget.read(fake.cfg)
+    assert len(scanned) == 1
+    after = ledger.read_bytes() if ledger.exists() else None
+    assert after == before
+
+
+@pytest.mark.parametrize('damage', ['no_ids', 'claim_symlink'])
+def test_registered_budget_candidate_rejects_empty_or_redirected_evidence(multi, tmp_path, monkeypatch, damage):
+    from ag import autonomy
+
+    _, _, fake = submitted(multi, tmp_path, monkeypatch, label='held')
+    path, _ = prepare(multi, tmp_path, label='orphan')
+    before = budget.ledger_path(fake.cfg).read_bytes()
+    ids = [path.name] if damage == 'claim_symlink' else []
+    with autonomy.manual_write_guard(multi, 'water', action='submit', attempt_ids=ids):
+        if damage == 'claim_symlink':
+            (path / '.submit-claim').symlink_to(path / 'manifest.json')
+        message = 'Manual submit has no Attempt identities' if damage == 'no_ids' else 'Symbolic links'
+        with pytest.raises(ValueError, match=message):
+            budget.read(fake.cfg)
+    assert budget.ledger_path(fake.cfg).read_bytes() == before
