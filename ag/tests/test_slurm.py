@@ -732,7 +732,7 @@ def test_live_budget_reads_only_reservations_and_registered_orphans(multi, tmp_p
     assert len(scanned) == 1
 
 
-@pytest.mark.parametrize('damage', ['missing', 'corrupt', 'settled_hold', 'rejected_hold'])
+@pytest.mark.parametrize('damage', ['missing', 'corrupt', 'settled_hold', 'rejected_hold', 'reserved_without_hash'])
 def test_missing_or_corrupt_budget_reconciles_history_without_writing(multi, tmp_path, monkeypatch, damage):
     path, _, fake = submitted(multi, tmp_path, monkeypatch)
     ledger = budget.ledger_path(fake.cfg)
@@ -742,7 +742,11 @@ def test_missing_or_corrupt_budget_reconciles_history_without_writing(multi, tmp
         ledger.write_text('{')
     else:
         inconsistent = budget.read(fake.cfg)
-        inconsistent['attempts'][path.name]['state'] = damage.removesuffix('_hold')
+        row = inconsistent['attempts'][path.name]
+        if damage == 'reserved_without_hash':
+            del row['bundle_sha256']
+        else:
+            row['state'] = damage.removesuffix('_hold')
         budget.write(fake.cfg, inconsistent)
     before = ledger.read_bytes() if ledger.exists() else None
     original = attempt.local_records

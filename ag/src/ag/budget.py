@@ -62,9 +62,10 @@ def _load(cfg, path):
     for aid, row in value['attempts'].items():
         if (not isinstance(row, dict) or row.get('state') not in ('reserved', 'settled', 'rejected')
                 or any(type(row.get(k)) is not int or row[k] < 0 for k in ('used', 'reserved'))
-                or row['state'] != 'reserved' and row['reserved'] != 0
-                or not isinstance(row.get('bundle_sha256'), str)
-                or not re.fullmatch(r'[0-9a-f]{64}', row['bundle_sha256'])):
+                or (row['state'] != 'reserved' and row['reserved'] != 0)
+                or (row['state'] == 'reserved' and
+                    (not isinstance(row.get('bundle_sha256'), str)
+                     or not re.fullmatch(r'[0-9a-f]{64}', row['bundle_sha256'])))):
             raise ValueError(f'Attempt {aid}: invalid budget ledger entry; cannot infer available credit')
     return value
 

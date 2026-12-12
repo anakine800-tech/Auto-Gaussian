@@ -611,7 +611,7 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
         if current.get('unknown_outcome') == 'unknown_pending_reconcile':
             from ag.autonomy_submission import check_unknown_identity
             check_unknown_identity(cfg, path, m)
-        username, jobs, _ = inventory(transport, cfg)
+        username, jobs, _ = inventory(transport, cfg, paths=(path,))
         if collect and identity[2] != username:
             raise ValueError('UNKNOWN live account differs from the configured identity')
         matches = {j['job_id'] for j in jobs if j['name'] == m['attempt_id'] and j['owner'] == username}
