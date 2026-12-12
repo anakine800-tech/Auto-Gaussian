@@ -96,6 +96,12 @@ def test_remounted_owned_reservation_is_only_read_for_pbs(cfg, mounts, prepared,
         records.read_reservations(cfg)
     with pytest.raises(ValueError, match='moved, copied or replaced'):
         records.verified_authorization(path, saved['authorization'])
+    from ag import budget
+    root_cfg = dict(cfg, clusters={'default': cfg, 'batch': dict(cfg, scheduler='slurm', partition='fixture')})
+    batch = config.select_cluster(root_cfg, 'batch')
+    ledger = dict(cluster='batch', attempts={})
+    budget.write(batch, ledger)
+    assert budget.read(batch) == ledger
     assert snapshot(Path.home()) == before
 
 
@@ -159,3 +165,30 @@ def test_rechecks_directory_used_for_registry_enumeration(cfg, prepared, selecto
     monkeypatch.setattr(records._EvidenceReads, 'directory', replace)
     with pytest.raises(ValueError, match='directory changed'):
         records.read_pbs_reservations(cfg)
+
+
+def test_inventory_and_slurm_ledger_do_not_rebind_closed_pbs_writer(cfg, mounts, tmp_path, monkeypatch):
+    from ag import attempt, budget, state, status, submit
+    from test_core import Fake, INPUT, allow
+
+    devices, _ = mounts
+    study.init(cfg, 'historical')
+    root = study.locate(cfg, 'historical')
+    devices[root] = 1
+    source = tmp_path / 'water.gjf'
+    source.write_text(INPUT)
+    manifest = attempt.prepare(cfg, method_basis='Synthetic method', study_name='historical',
+        template='gaussian', input_path=source, tier='simple', walltime='00:10:00', label='sp')
+    allow(monkeypatch)
+    fake = Fake(cfg)
+    submit.submit(cfg, [manifest['attempt_id']], fake)
+    path = attempt.find(cfg, manifest['attempt_id'])
+    state.write(path, 'finished', job_id='default:123.fixture')
+    devices[root] = 0
+
+    status.check_local_inventory(config.select_cluster(cfg), paths=())
+    root_cfg = dict(cfg, clusters={'default': cfg, 'batch': dict(cfg, scheduler='slurm', partition='fixture')})
+    batch = config.select_cluster(root_cfg, 'batch')
+    ledger = dict(cluster='batch', attempts={})
+    budget.write(batch, ledger)
+    assert budget.read(batch) == ledger

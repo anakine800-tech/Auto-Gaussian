@@ -628,10 +628,30 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
 
 def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False, manual=False,
                         sections=None):
+    from ag.monitor import MonitorGenerationChanged, check_admission_generations
+
+    def check(observation):
+        nonlocal username
+        with check_admission_generations():
+            result = node_targeting.fresh_check(cfg, manifest, transport, username, claimed, manual=manual,
+                                                sections=observation)
+            if result is not None:
+                username = result[0]
+            return result
+
     phase = 'after upload, before qsub' if claimed else 'after confirmation'
     try:
-        return node_targeting.fresh_check(cfg, manifest, transport, username, claimed, manual=manual,
-                                          sections=sections)
+        try:
+            return check(sections)
+        except MonitorGenerationChanged as first:
+            # Includes the complete live PBS probes and a new local reservation
+            # read. Upload metadata was verified before this call.
+            try:
+                return check(None)
+            except MonitorGenerationChanged:
+                raise first
+            except (ValueError, TransportError) as failure:
+                raise failure from first
     except ValueError as exc:
         if queue_handoff and str(exc).startswith(('Target capacity changed', 'Target node unavailable:', 'PBS shared-account core limit',
                                                   'PBS shared-account queued core limit')):
@@ -774,17 +794,18 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         dialog = authorization is not None and authorization['method'] == 'dialog'
         compact_pbs = not is_slurm and autonomous_run is None and not dialog
         first_manifest = prepared[0][1]
+        paths = [path for path, _, _ in prepared]
         target_probes = not is_slurm and ('node_target' in first_manifest or node_targeting.account_servers(cfg))
         ledgers = budget.shared_ledgers(cfg) if is_slurm else None
         budget_ledger = ledgers[cfg['_cluster']] if is_slurm else None
         account = None
         if compact_pbs and target_probes:
-            status.check_local_inventory(cfg)
+            status.check_local_inventory(cfg, paths=paths)
             username, jobs, account = _fresh_target_check(cfg, first_manifest, transport, None,
                                                            claimed=False, manual=True)
             used = status.occupied(jobs, username)
         else:
-            username, jobs, used = status.inventory(transport, cfg)
+            username, jobs, used = status.inventory(transport, cfg, paths=paths)
         if autonomous_run is not None:
             autonomous_run.live = (username, jobs)
         attachments = {}
@@ -997,9 +1018,9 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 dispatch_command = dispatch(cfg, m, uploaded=names)
                 if autonomous_run is not None:
                     if target_probes:
-                        status.check_local_inventory(cfg)
+                        status.check_local_inventory(cfg, paths=(path,))
                     else:
-                        live_user, live_jobs, _ = status.inventory(transport, cfg)
+                        live_user, live_jobs, _ = status.inventory(transport, cfg, paths=(path,))
                     autonomous_run.live = (live_user, live_jobs)
                     autonomous_run.boundary('dispatch')
                 else:

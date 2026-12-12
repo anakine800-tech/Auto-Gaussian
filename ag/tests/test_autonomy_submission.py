@@ -3213,3 +3213,19 @@ def test_bound_pbs_placement_connection_loss_keeps_round_available(t186_driver_f
             action='observe', plan_sha256=context['plan_sha256'])
     assert status.check(cfg, path, fake, publication=publish)['node_placement']['state'] == 'verified'
     assert fake.operations().count('submit') == 2
+
+
+@pytest.mark.parametrize('actual_unknown_resolution', ['slurm'], indirect=True)
+def test_existing_budget_detects_owned_claim_missing_from_ledger(actual_unknown_resolution, monkeypatch):
+    from ag import attempt, budget, config
+
+    cfg, path, _, _, _, _ = actual_unknown_resolution
+    selected = config.select_cluster(cfg)
+    empty = dict(cluster='default', attempts={})
+    budget.write(selected, empty)
+    before = budget.ledger_path(selected).read_bytes()
+    monkeypatch.setattr(attempt, 'local_records', lambda *args: pytest.fail('Full-scan fallback on a valid ledger'))
+    assert (path / '.submit-claim').exists()
+    with pytest.raises(ValueError, match='claimed Attempt missing from budget ledger'):
+        budget.read(selected)
+    assert budget.ledger_path(selected).read_bytes() == before

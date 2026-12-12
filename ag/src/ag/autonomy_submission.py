@@ -340,11 +340,13 @@ def _file_metadata(path):
 
 class _EvidenceReads:
     """Internal read receipt: hashes are computed outside publication locks."""
-    def __init__(self):
+    def __init__(self, *, diagnostic=False):
+        self.diagnostic = diagnostic
         self.files = {}
         self.directories = {}
         self.identities = {}
         self.journals = {}
+        self.writer_groups = {}
 
     def remember(self, path, before, after, data=None):
         path = Path(path).absolute()
@@ -383,14 +385,20 @@ class _EvidenceReads:
                 _require(_fingerprint(os.fstat(fd)) == expected, 'Evidence directory changed before publication')
             finally:
                 os.close(fd)
+        for path, expected in self.writer_groups.items():
+            fd = disk.directory(path)
+            try:
+                _require(_writer_group_stamp(fd) == expected, 'Manual writer evidence changed before publication')
+            finally:
+                os.close(fd)
         for path, expected in self.files.items():
             if path not in skip:
                 _require(_file_metadata(path) == expected, 'Evidence file changed before publication')
 
 
 @contextmanager
-def _capture_reads():
-    captured = _EvidenceReads()
+def _capture_reads(*, diagnostic=False):
+    captured = _EvidenceReads(diagnostic=diagnostic)
     token = _CAPTURE_READS.set(captured)
     try:
         yield captured
@@ -430,7 +438,7 @@ class _ReservationAudit:
             row['location'] = str(path)
         self.records.append(row)
         try:
-            with _capture_reads() as reads:
+            with _capture_reads(diagnostic=True) as reads:
                 self.reads.append((source, path, reads))
                 metadata_error = None
                 if source == 'attempt':
@@ -1099,43 +1107,68 @@ def _terminal_absence(cfg, manifest, report, *, account_sha256, cluster=None, si
                             cluster or manifest.get('cluster', 'default'), max(since, report['terminal_since']))
 
 
-def _monitor_folder(cfg, name, *, unbound=False):
-    root = Path(cfg['local']['studies_root']) / '.ag-monitor'
-    named, legacy = root / name, root
+def _monitor_folder(cfg, name, legacy, named, *, unbound, pairs):
     if name != 'default':
         return named
+
+    def present(folder, index):
+        if pairs is not None:
+            return pairs[folder][index] is not None
+        return os.path.lexists(folder / ('previous.json', 'latest.json')[index])
+
     if unbound:
-        present = []
-        for directory in (named, legacy):
-            if any(os.path.lexists(directory / f) for f in ('latest.json', 'previous.json')):
-                present.append(directory)
-            else:
-                _remember_absence(directory / 'latest.json')
-        _require(len(present) <= 1, 'Ambiguous monitor snapshots')
-        if present:
-            return present[0]
+        present_folders = []
+        for folder in (named, legacy):
+            if present(folder, 1) or present(folder, 0):
+                present_folders.append(folder)
+            elif pairs is None:
+                _remember_absence(folder / 'latest.json')
+        _require(len(present_folders) <= 1, 'Ambiguous monitor snapshots')
+        if present_folders:
+            return present_folders[0]
     else:
-        _require(not ((named / 'latest.json').exists() and (legacy / 'latest.json').exists()),
-                 'Ambiguous monitor snapshots')
+        _require(not (present(named, 1) and present(legacy, 1)), 'Ambiguous monitor snapshots')
     return named if 'clusters' in cfg else legacy
 
 
-def _monitor_absence(cfg, manifest, job_id, account_sha256, name, since, *, status_deadline=None):
-    """Read adjacent monitor generations, checking their metadata across the entire read."""
+def _monitor_pair(cfg, name, *, unbound):
+    from ag import monitor
+    legacy = Path(cfg['local']['studies_root']).absolute() / '.ag-monitor'
+    named = legacy / name
+    folders = (legacy, named) if name == 'default' else (named,)
+    pairs = monitor.admission_snapshots(folders)
+    if pairs is not None:
+        folder = _monitor_folder(cfg, name, legacy, named, unbound=unbound, pairs=pairs)
+        return pairs[folder]
+
+    # The explicit audit remains lock-free and uses its optimistic receipt.
+    reads = _CAPTURE_READS.get()
+    guard = nullcontext() if reads is not None and reads.diagnostic else monitor.snapshot_directories(folders)
+    with guard:
+        folder = _monitor_folder(cfg, name, legacy, named, unbound=unbound, pairs=None)
+        paths = [folder / name for name in ('previous.json', 'latest.json')]
+        present = [path for path in paths if os.path.lexists(path)]
+        for missing in (path for path in paths if path not in present):
+            _remember_absence(missing)
+        before = [_file_metadata(path) for path in present]
+        raws = {path: _read_file(path) for path in present}
+        _require(before == [_file_metadata(path) for path in present], 'Monitor pair changed during reading')
+        return tuple(raws.get(path) for path in paths)
+
+
+def _monitor_absence(cfg, manifest, job_id, account_sha256, name, since, *, status_deadline=None, pair=None):
+    """Read adjacent monitor generations as a single local observation."""
     from ag import autonomy, route
     try:
-        folder = _monitor_folder(cfg, name, unbound=job_id is None)
-        previous, latest = folder / 'previous.json', folder / 'latest.json'
-        paths = [previous, latest]
-        if status_deadline is not None and not os.path.lexists(previous):
-            _remember_absence(previous)
-            paths = [latest]
         entry = _entries(cfg)[name]
         _require(account_identity(entry) == account_sha256,
                  'Monitor entry no longer belongs to the reservation account')
-        before = [_file_metadata(path) for path in paths]
-        raws = [_read_file(path) for path in paths]
-        _require(before == [_file_metadata(path) for path in paths], 'Monitor pair changed during reading')
+        if pair is None:
+            pair = _monitor_pair(cfg, name, unbound=job_id is None)
+        previous, latest = pair
+        raws = [latest] if status_deadline is not None and previous is None else pair
+        if any(raw is None for raw in raws):
+            return None
         scheduler = manifest.get('scheduler', 'pbs')
         expected_job = submission.raw_job(manifest, job_id) if job_id is not None else None
         expected_name = manifest['attempt_id'] if scheduler == 'slurm' else manifest['pbs_job_name']
@@ -1403,17 +1436,16 @@ def _unknown_accounting(cfg, path, record, manifest, report, consumed, resolutio
     account = record['account_sha256']
     observations = []
     for alias in sorted(aliases):
-        folder = _monitor_folder(cfg, alias, unbound=True)
         if 'observations' in resolution:
             # Every peer must still provide both complete post-dispatch
             # inventories. A missing cache cannot release an autonomous hold.
             pair = _monitor_absence(cfg, manifest, None, account, alias, consumed['boundary_failure']['at'])
         else:
-            if not any(os.path.lexists(folder / f) for f in ('previous.json', 'latest.json')):
-                _remember_absence(folder / 'latest.json')
+            current_pair = _monitor_pair(cfg, alias, unbound=True)
+            if current_pair == (None, None):
                 continue
             pair = _monitor_absence(cfg, manifest, None, account, alias, resolution['at'],
-                                    status_deadline=observed + 600 if fresh else None)
+                                    status_deadline=observed + 600 if fresh else None, pair=current_pair)
         if pair is None:
             return None
         observations.append(pair)
@@ -2364,6 +2396,129 @@ def _claimed_study_path(raw):
     return path
 
 
+# Repeated checks in one process can avoid reopening immutable writer files.
+# The cache is usable only with this exact directory and every file unchanged.
+_WRITER_EVIDENCE = {}
+
+
+def _writer_group_stamp(fd):
+    with os.scandir(fd) as entries:
+        files = sorted((item.name, _fingerprint(item.stat(follow_symlinks=False))) for item in entries)
+    return _fingerprint(os.fstat(fd)), tuple(files)
+
+
+class _WriterLocations:
+    """Writer evidence used only to locate possible Attempt records.
+
+    Account attribution remains with the PBS directory validator. An old
+    device ID in this locator cannot authorize, release, or deduplicate a job.
+    """
+    writer_path = _PbsDirectories.writer_path
+
+    def __init__(self, key):
+        self.key = key
+
+    def identity(self, path):
+        return dict(study_key=self.key, study_device=None, study_inode=None)
+
+    def matches(self, path, record, raw, source):
+        return (record['study_key'] == self.key
+                and all(type(record[name]) is int and record[name] >= 0
+                        for name in ('study_device', 'study_inode')))
+
+
+def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False):
+    from ag.autonomy import _manual_writer_records
+    stamp = _writer_group_stamp(writers.fd)
+    key = location, type(binding)
+    directory = binding.identity(path)
+    identity = {name: directory[name] for name in ('study_key', 'study_device', 'study_inode')}
+    cached = _WRITER_EVIDENCE.get(key)
+    if cached is not None and cached[:2] == (directory, stamp):
+        rows = cached[2]
+        if not allow_stale:
+            for writer, row in rows.items():
+                if row['closed']:
+                    continue
+                fd = writers.open(writer + '.claim.json', os.O_RDONLY)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise ValueError('Unfinished manual writer has no live owner; inspect manual-writers and explicitly release-writer')
+                finally:
+                    os.close(fd)
+    else:
+        rows = _manual_writer_records(writers, path, identity, pbs_dirs=binding, allow_stale=allow_stale)
+        _require(stamp == _writer_group_stamp(writers.fd), 'Manual writer evidence changed during reading')
+        # A prior APFS mount generation can require live FSEvents or retirement
+        # verification. Never cache that result for account attribution.
+        if isinstance(binding, _WriterLocations) or all(
+                row['claim']['study_device'] == identity['study_device'] for row in rows.values()):
+            if len(_WRITER_EVIDENCE) >= 128:
+                _WRITER_EVIDENCE.clear()
+            _WRITER_EVIDENCE[key] = directory, stamp, rows
+    _CAPTURE_READS.get().writer_groups[location] = stamp
+    return rows
+
+
+def registered_submission_paths(cfg, *, known=(), writing_only=False):
+    """Locate submission claims via durable registration instead of a root walk.
+
+    The Slurm ledger checks closed writers as well. Every manual submit
+    registration exists before the permanent submit claim.
+    """
+    root = Path(cfg['local']['studies_root']).absolute()
+    candidates = set()
+    with _capture_reads() as reads:
+        with ExitStack() as stack:
+            try:
+                registry = stack.enter_context(_registry('manual-writers'))
+            except FileNotFoundError:
+                registry = None
+            if registry is not None:
+                location = Path.home() / '.config/ag/manual-writers'
+                reads.directory(location, registry.fd)
+                for key in os.listdir(registry.fd):
+                    with disk.manual_writers(key) as writers:
+                        _require(writers is not None, 'Manual writer registration disappeared')
+                        group = location / key
+                        reads.directory(group, writers.fd)
+                        seeds = sorted(n for n in os.listdir(writers.fd) if n.endswith('.claim.json'))
+                        _require(bool(seeds), 'Manual study registration has no claim')
+                        path = _claimed_study_path(_read_file(group / seeds[0]))
+                        _require(sha256(str(path).encode()).hexdigest() == key,
+                                 'Manual study location does not match its registry key')
+                        if path.parent != root:
+                            continue
+                        rows = _manual_writer_rows(writers, group, path, binding=_WriterLocations(key), allow_stale=True)
+                        ids = set()
+                        legacy = False
+                        for row in rows.values():
+                            if writing_only and row['closed']:
+                                continue
+                            claim = row['claim']
+                            if claim['schema'] == 'ag-manual-writer/1':
+                                legacy = True
+                            elif claim['action'] == 'submit':
+                                _require(bool(claim['attempt_ids']), 'Manual submit has no Attempt identities')
+                                ids.update(claim['attempt_ids'])
+                        if legacy:
+                            # Version 1 did not record Attempt IDs. Reconcile
+                            # just this registered study with complete coverage.
+                            legacy_attempts = path / 'attempts'
+                            fd = disk.directory(legacy_attempts)
+                            try:
+                                reads.directory(legacy_attempts, fd)
+                                ids.update(name for name in os.listdir(fd) if not name.startswith('.'))
+                            finally:
+                                os.close(fd)
+                        candidates.update(path / 'attempts' / aid for aid in ids.difference(known))
+    return candidates
+
+
 def _pbs_manual_study(writers, location, key, pbs_dirs, group, *, diagnostic_only):
     from ag.autonomy import _manual_writer_records
     _require(writers is not None, 'Manual writer registration disappeared')
@@ -2392,17 +2547,26 @@ def _pbs_manual_study(writers, location, key, pbs_dirs, group, *, diagnostic_onl
     group.update(required_studies_root=str(path.parent), stage='study_identity')
     identity = study_identity(path)
     group['stage'] = 'writer_evidence'
-    writers_here = _manual_writer_records(writers, path, identity, pbs_dirs=pbs_dirs,
-                                         diagnostic_only=diagnostic_only)
+    if diagnostic_only:
+        writers_here = _manual_writer_records(writers, path, identity, pbs_dirs=pbs_dirs, diagnostic_only=True)
+    else:
+        writers_here = _manual_writer_rows(writers, location, path, binding=pbs_dirs)
     group['stage'] = 'attempt_directories'
-    os.close(disk.directory(path / 'attempts'))
-    for row in writers_here.values():
-        claim = row['claim']
-        if claim.get('action') == 'submit':
-            _require(bool(claim['attempt_ids']), 'Manual submit has no Attempt identities')
-            for aid in claim['attempt_ids']:
-                group['attempt_id'] = aid
-                os.close(disk.directory(path / 'attempts' / aid))
+    fd = disk.directory(path / 'attempts')
+    try:
+        checked = set()
+        for row in writers_here.values():
+            claim = row['claim']
+            if claim.get('action') == 'submit':
+                _require(bool(claim['attempt_ids']), 'Manual submit has no Attempt identities')
+                for aid in claim['attempt_ids']:
+                    if aid not in checked:
+                        group['attempt_id'] = aid
+                        info = os.stat(aid, dir_fd=fd, follow_symlinks=False)
+                        _require(stat.S_ISDIR(info.st_mode), 'Manual submission Attempt directory is redirected')
+                        checked.add(aid)
+    finally:
+        os.close(fd)
     group.update(stage='registered_study_verified', attempt_id=None)
     return path
 

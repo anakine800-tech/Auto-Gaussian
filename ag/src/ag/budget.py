@@ -5,7 +5,7 @@ make the same credit available for another job. Callers serialize with the
 existing submission lock; reconciliation takes that same lock.
 """
 from datetime import date
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
@@ -31,41 +31,133 @@ def ledger_path(cfg):
     return Path(cfg['_config_dir']) / ('budget-' + cluster_name(cfg['_cluster']) + '.json')
 
 
-def read(cfg):
-    path = ledger_path(cfg)
+def _require_covered(path, manifest, current, job, rows):
+    from ag import study
+    if manifest['attempt_id'] in rows:
+        return
+    claim = study.local_path(path.parent.parent, path / '.submit-claim')
+    if claim.exists():
+        reason = 'claimed Attempt'
+    elif job is not None or current['state'] != 'prepared':
+        reason = 'submission trace'
+    else:
+        return
+    raise ValueError(f'Attempt {path.name} (study {manifest["study_id"]}): {reason} missing from budget ledger; human reconciliation required')
+
+
+def _check_history(cfg, rows):
+    from ag import attempt
+    for path, m, current, job in attempt.local_records(cfg['local']['studies_root'], cfg['_cluster'], scheduler_kind(cfg)):
+        if rows is not None:
+            _require_covered(path, m, current, job, rows)
+
+
+def _load(cfg, path):
+    from ag._autonomy_store import decode
     if path.is_symlink():
         raise ValueError('Budget ledger must not be a symbolic link')
-    try:
-        contents = path.read_text()
-    except FileNotFoundError:
-        missing = True
-        value = dict(cluster=cfg['_cluster'], attempts={})
-    else:
-        missing = False
-        value = json.loads(contents)
-    if value.get('cluster') != cfg['_cluster'] or not isinstance(value.get('attempts'), dict):
+    value = decode(path.read_text())
+    if not isinstance(value, dict) or value.get('cluster') != cfg['_cluster'] or not isinstance(value.get('attempts'), dict):
         raise ValueError('Invalid cluster budget ledger')
     for aid, row in value['attempts'].items():
         if (not isinstance(row, dict) or row.get('state') not in ('reserved', 'settled', 'rejected')
-                or any(type(row.get(k)) is not int or row[k] < 0 for k in ('used', 'reserved'))):
+                or any(type(row.get(k)) is not int or row[k] < 0 for k in ('used', 'reserved'))
+                or row['state'] != 'reserved' and row['reserved'] != 0
+                or not isinstance(row.get('bundle_sha256'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', row['bundle_sha256'])):
             raise ValueError(f'Attempt {aid}: invalid budget ledger entry; cannot infer available credit')
-    # A missing ledger is empty only for a never-submitted entry. Scan every
-    # local study so deletion cannot silently release another study's cores.
-    # Existing partial-ledger claim checks remain in force; never reconstruct.
+    return value
+
+
+def _reservation(cfg, aid, row):
     from ag import attempt
+    path = attempt.find(cfg, aid)
+    record = attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
+    if record is None:
+        raise ValueError(f'Attempt {aid}: budget/core reservation cluster mismatch')
+    manifest = record[0]
+    if (manifest['bundle_sha256'] != row['bundle_sha256'] or type(manifest['cores']) is not int
+            or manifest['cores'] < 1 or row['reserved'] != requested(manifest)):
+        raise ValueError(f'Attempt {aid}: budget/core reservation identity differs from the frozen manifest')
+    return path, *record
+
+
+def _owned_submission_paths(cfg, rows):
+    from ag import attempt, study, autonomy_submission as accounting
+    from ag import _autonomy_store as disk
+
+    root = str(Path(cfg['local']['studies_root']).absolute())
+    location = Path.home() / '.config/ag/autonomy-reservations'
+    candidates = set()
+    with accounting._capture_reads() as reads:
+        with ExitStack() as stack:
+            try:
+                store = stack.enter_context(accounting._registry(location.name))
+            except FileNotFoundError:
+                return candidates
+            reads.directory(location, store.fd)
+            for name in os.listdir(store.fd):
+                raw = accounting._read_file(location / name)
+                record = disk.decode(raw)
+                if (not isinstance(record, dict) or record.get('schema') != accounting.RESERVATION_SCHEMA
+                        or not isinstance(record.get('studies_root'), str)
+                        or not isinstance(record.get('attempt_id'), str)):
+                    raise ValueError('Invalid autonomous reservation index evidence')
+                if record['studies_root'] != root or record['attempt_id'] in rows:
+                    continue
+                path = study.local_path(root, Path(root) / study.identifier(record['study_id']) /
+                                        'attempts' / study.identifier(record['attempt_id']))
+                if name != accounting._filename(path) or raw != disk.encode(record):
+                    raise ValueError('Invalid autonomous reservation index identity')
+                # A named sibling can be historical PBS data on an older
+                # APFS mount. Only recheck directory binding for this ledger.
+                if attempt.read_manifest(path).get('cluster', 'default') == cfg['_cluster']:
+                    candidates.add(accounting._record_path(record))
+    return candidates
+
+
+def read(cfg, *, full=False):
+    from ag import attempt, autonomy_submission
     try:
-        for path, m, current, job in attempt.local_records(
-                cfg['local']['studies_root'], cfg['_cluster'], scheduler_kind(cfg)):
-            claim = path / '.submit-claim'
-            if (claim.exists() or claim.is_symlink()) and m['attempt_id'] not in value['attempts']:
-                raise ValueError(f'Attempt {path.name} (study {m["study_id"]}): claimed Attempt missing from budget ledger; human reconciliation required')
-            if missing and ((path / 'submission.json').exists() or job is not None or current['state'] != 'prepared'):
-                raise ValueError(f'Attempt {path.name} (study {m["study_id"]}): submission trace missing from budget ledger; human reconciliation required')
+        value = _load(cfg, ledger_path(cfg))
+    except FileNotFoundError:
+        # An absent ledger is empty only when no submission evidence exists.
+        try:
+            _check_history(cfg, {})
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+            raise ValueError(f'Cluster {cfg["_cluster"]}: budget ledger missing; {redact_stderr(exc, cfg)}；'
+                             '从备份或原配置目录找回该入口的台账；找不到则停止并交给负责人核对') from None
+        return dict(cluster=cfg['_cluster'], attempts={})
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
-        if not missing:
-            raise
-        raise ValueError(f'Cluster {cfg["_cluster"]}: budget ledger missing; {redact_stderr(exc, cfg)}；'
-                         '从备份或原配置目录找回该入口的台账；找不到则停止并交给负责人核对') from None
+        # Diagnose against all available local records, but never use them to
+        # synthesize a valid or empty ledger when the on-disk ledger is damaged.
+        try:
+            _check_history(cfg, None)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as history:
+            raise exc from history
+        raise
+
+    rows = value['attempts']
+    if full:
+        _check_history(cfg, rows)
+    try:
+        for aid, row in rows.items():
+            if row['state'] == 'reserved':
+                _reservation(cfg, aid, row)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+        if not full:
+            try:
+                _check_history(cfg, rows)
+            except (OSError, ValueError, KeyError, AttributeError, TypeError) as history:
+                raise exc from history
+        raise
+    if not full:
+        candidates = autonomy_submission.registered_submission_paths(cfg, known=rows)
+        candidates.update(_owned_submission_paths(cfg, rows))
+        for path in sorted(candidates):
+            record = attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
+            if record is not None:
+                _require_covered(path, *record, rows)
     return value
 
 
@@ -161,20 +253,14 @@ def unobserved_cores(cfg, jobs, ledger, *, exclude=None):
     Reserve still-unsettled local jobs absent from the queue. An UNKNOWN job
     without a bound ID is conservatively counted until read-only reconciliation.
     """
-    from ag import attempt, autonomy_submission, submission
+    from ag import autonomy_submission, submission
     study_states = {}
     visible = {job['job_id']: job for job in jobs}
     cores = 0
     for aid, row in ledger['attempts'].items():
         if row['state'] != 'reserved' or aid == exclude:
             continue
-        path = attempt.find(cfg, aid)
-        record = attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
-        if record is None:
-            raise ValueError(f'Attempt {aid}: budget/core reservation cluster mismatch')
-        m, local, job = record
-        if m['bundle_sha256'] != row['bundle_sha256']:
-            raise ValueError(f'Attempt {path.name} (study {m["study_id"]}): budget/core reservation identity mismatch')
+        path, m, local, job = _reservation(cfg, aid, row)
         observed = visible.get(job)
         if observed is not None and observed.get('name') != m['attempt_id']:
             raise ValueError(f'Attempt {aid}: scheduler/core reservation identity mismatch')
@@ -192,7 +278,7 @@ def unobserved_cores(cfg, jobs, ledger, *, exclude=None):
     return cores
 
 
-def shared_ledgers(cfg):
+def shared_ledgers(cfg, *, full=False):
     """Read peers only, under submit's existing config-directory lock.
 
     A missing ledger may start empty only without any local submission trace.
@@ -201,7 +287,7 @@ def shared_ledgers(cfg):
     ledgers = {}
     for name, entry in shared_clusters(cfg).items():
         try:
-            ledgers[name] = read(entry)
+            ledgers[name] = read(entry, full=full)
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             raise ValueError(f'Cluster {name}: cannot read budget-{name}.json ({redact_stderr(exc, entry)})') from None
     return ledgers

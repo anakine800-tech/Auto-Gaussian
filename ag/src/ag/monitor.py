@@ -1,6 +1,7 @@
 """Read-only scheduler sampling; all writes stay in the local monitor cache."""
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -225,23 +226,144 @@ def _replace_snapshot(root, name, data):
             temporary.unlink()
 
 
-def _snapshot_bytes(fd, name):
+def _snapshot_bytes(fd, name, *, single_link=False):
     try:
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return None
     with os.fdopen(handle, 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or single_link and info.st_nlink != 1:
             raise ValueError('Invalid monitor snapshot file')
         return stream.read()
+
+
+@contextmanager
+def snapshot_lock(root, *, exclusive=False):
+    """Use the same directory inode for publication and short local reads."""
+    from ag._autonomy_store import directory
+    fd = directory(root)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def snapshot_directories(folders):
+    # Default readers may consult both layouts. Acquire parent before child;
+    # publishers take only one lock and do not acquire any study/machine lock.
+    with ExitStack() as stack:
+        opened = {}
+        for folder in sorted(folders):
+            try:
+                opened[folder] = stack.enter_context(snapshot_lock(folder))
+            except FileNotFoundError:
+                opened[folder] = None
+        yield opened
+
+
+class MonitorGenerationChanged(ValueError):
+    """The publisher advanced a coherent snapshot pair during PBS admission."""
+
+
+_ADMISSION_GENERATIONS = ContextVar('monitor_admission_generations', default=None)
+
+
+def _snapshot_collection(folders):
+    from ag.autonomy_submission import _fingerprint
+    names = ('previous.json', 'latest.json')
+
+    def stamp(fd, name):
+        try:
+            return _fingerprint(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        except FileNotFoundError:
+            return None
+
+    with snapshot_directories(folders) as opened:
+        snapshots = {}
+        for folder, fd in opened.items():
+            if fd is None:
+                snapshots[folder] = (None, (None, None), (None, None))
+                continue
+            opened_dir = os.fstat(fd)
+            identity = opened_dir.st_dev, opened_dir.st_ino
+            before = tuple(stamp(fd, name) for name in names)
+            pair = tuple(_snapshot_bytes(fd, name, single_link=True) for name in names)
+            current_dir = folder.lstat()
+            if (not stat.S_ISDIR(current_dir.st_mode)
+                    or (current_dir.st_dev, current_dir.st_ino) != identity
+                    or before != tuple(stamp(fd, name) for name in names)
+                    or any((info is None) != (raw is None) for info, raw in zip(before, pair))):
+                raise ValueError('Monitor snapshot files changed outside publication')
+            snapshots[folder] = (identity, before, pair)
+        return snapshots
+
+
+def admission_snapshots(folders):
+    """Reuse one coherent local collection for each entry within the live check."""
+    captured = _ADMISSION_GENERATIONS.get()
+    if captured is None:
+        return None
+    folders = tuple(folders)
+    if folders not in captured:
+        captured[folders] = _snapshot_collection(folders)
+    return {folder: saved[2] for folder, saved in captured[folders].items()}
+
+
+def _published_successor(old, new):
+    # A simple replacement, deletion, interrupted publish or changed account
+    # is not evidence of a benign rotation. Match the exact predecessor.
+    if (old[0] is None or old[0] != new[0] or old[2][1] is None
+            or old[2][1] != new[2][0] or new[2][1] is None):
+        return False
+    if any(before is not None and before[:2] == after[:2] for before, after in zip(old[1], new[1])):
+        return False  # A publisher replaces both names, never rewrites either inode.
+    try:
+        from ag._autonomy_store import decode
+        previous, latest = map(decode, new[2])
+        for snapshot in (previous, latest):
+            interval = snapshot['interval_seconds']
+            account = snapshot['account_sha256']
+            if (snapshot['schema'] != 'ag-monitor/1' or snapshot['ok'] is not True
+                    or any(snapshot.get(field) for field in ('error', 'config_removed', 'config_warning'))
+                    or type(interval) is not int or not 30 <= interval <= 600
+                    or not isinstance(snapshot['own']['jobs'], list)
+                    or not isinstance(account, str) or re.fullmatch(r'[0-9a-f]{64}', account) is None
+                    or snapshot['cluster']['scheduler'] != 'pbs'):
+                return False
+        return (previous['account_sha256'] == latest['account_sha256']
+                and previous['cluster'].get('name', 'default') == latest['cluster'].get('name', 'default')
+                and approval.timestamp(previous['sampled_at']) < approval.timestamp(latest['sampled_at']))
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+@contextmanager
+def check_admission_generations():
+    captured = {}
+    token = _ADMISSION_GENERATIONS.set(captured)
+    try:
+        yield
+        rotated = False
+        for folders, before in captured.items():
+            after = _snapshot_collection(folders)
+            for folder, old in before.items():
+                if old != after[folder]:
+                    if not _published_successor(old, after[folder]):
+                        raise ValueError('Monitor snapshot evidence changed outside a continuous generation')
+                    rotated = True
+        if rotated:
+            raise MonitorGenerationChanged('Monitor snapshot generation advanced during PBS admission')
+    finally:
+        _ADMISSION_GENERATIONS.reset(token)
 
 
 def publish(root, snapshot, *, record_history=True):
     # Once and watch may finish together. Serialize only local publication so
     # their previous/latest generations cannot interleave; never hold over sampling.
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with snapshot_lock(root, exclusive=True) as fd:
         for name in ('latest.json', 'previous.json', 'history.jsonl', 'history.1.jsonl'):
             if (root / name).is_symlink():
                 raise ValueError('Monitor cache must not contain symbolic links')
@@ -295,8 +417,6 @@ def publish(root, snapshot, *, record_history=True):
         if history.stat().st_size > HISTORY_BYTES:
             os.replace(history, root / 'history.1.jsonl')
             history.touch(exist_ok=False)
-    finally:
-        os.close(fd)
 
 
 def empty_snapshot(cfg, interval=None):
