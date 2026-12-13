@@ -26,6 +26,7 @@ class Site(Fake):
         super().__init__(selected)
         self.log = log
         self.jobs = {}
+        self.departed_manifests = {}
         self.mode = 'Q'
         self.drop_cancel = False
         self.before_cancel = None
@@ -41,6 +42,7 @@ class Site(Fake):
             if self.drop_cancel:
                 self.drop_cancel = False
                 raise SSHConnectionError('synthetic timeout')
+            self.departed_manifests.update(self.jobs)
             self.jobs.clear()
             return Result()
         if op == 'pbs_evidence_version' or op == 'pbs_evidence_server':
@@ -54,7 +56,11 @@ class Site(Fake):
                           f"    Job_Owner = fixture@fixture\n    job_state = {self.mode}\n"
                           f"    ctime = {self.queued_at}\n    qtime = {self.queued_at}\n{self.counter}")
         if op == 'output_observation':
-            return Result(stdout=''.join(name + ' absent\n' for name in remote.output_names(active)))
+            manifests = self.departed_manifests | self.jobs
+            matches = [manifest for manifest in manifests.values()
+                       if command == remote.output_observation(self.cfg, manifest)]
+            assert len(matches) == 1, 'File observation must identify one simulated Attempt'
+            return Result(stdout=''.join(name + ' absent\n' for name in remote.output_names(matches[0])))
         if op == 'slurm_jobs':
             if not active:
                 return Result()
