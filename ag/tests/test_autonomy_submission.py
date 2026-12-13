@@ -1563,11 +1563,12 @@ def t186_driver_factory(cfg, tmp_path, monkeypatch):
             local['resources']['tiers']['simple']['mem_gb'] = 16
             local['routing']['ladder'][0].update(nodes=['compute-a'], node_fraction='1/2')
             node_opts = dict(target_node='compute-a', node_fraction='1/2')
-            candidates = node_targeting.candidates
-            def fixed_time(*args, **kwargs):
-                kwargs.setdefault('now', datetime.fromtimestamp(at[0], timezone.utc))
-                return candidates(*args, **kwargs)
-            monkeypatch.setattr(node_targeting, 'candidates', fixed_time)
+            read_node_rows = node_targeting._cached_node_rows
+
+            def read_at_fixture_time(selected, cluster, now=None):
+                return read_node_rows(selected, cluster, now or datetime.fromtimestamp(at[0], timezone.utc))
+
+            monkeypatch.setattr(node_targeting, '_cached_node_rows', read_at_fixture_time)
         config_path = directory / 'config.toml'
         config_path.write_text('Synthetic config parsed by a fixed local test loader\n')
         local['_config_path'] = str(config_path)
@@ -3212,3 +3213,19 @@ def test_bound_pbs_placement_connection_loss_keeps_round_available(t186_driver_f
             action='observe', plan_sha256=context['plan_sha256'])
     assert status.check(cfg, path, fake, publication=publish)['node_placement']['state'] == 'verified'
     assert fake.operations().count('submit') == 2
+
+
+@pytest.mark.parametrize('actual_unknown_resolution', ['slurm'], indirect=True)
+def test_existing_budget_detects_owned_claim_missing_from_ledger(actual_unknown_resolution, monkeypatch):
+    from ag import attempt, budget, config
+
+    cfg, path, _, _, _, _ = actual_unknown_resolution
+    selected = config.select_cluster(cfg)
+    empty = dict(cluster='default', attempts={})
+    budget.write(selected, empty)
+    before = budget.ledger_path(selected).read_bytes()
+    monkeypatch.setattr(attempt, 'local_records', lambda *args: pytest.fail('Full-scan fallback on a valid ledger'))
+    assert (path / '.submit-claim').exists()
+    with pytest.raises(ValueError, match='claimed Attempt missing from budget ledger'):
+        budget.read(selected)
+    assert budget.ledger_path(selected).read_bytes() == before

@@ -75,7 +75,7 @@ def test_monitor_and_submit_accounting(mixed, tmp_path, monkeypatch, capsys, clu
 @pytest.mark.parametrize('cluster', ['default', 'batch'])
 @pytest.mark.parametrize('damage', ['manifest-json', 'missing-manifest', 'cluster', 'scheduler',
                                    'status-json', 'job-format', 'job-prefix', 'submission'])
-def test_damaged_attempt_identified_before_confirmation(mixed, tmp_path, monkeypatch, cluster, damage):
+def test_only_explicit_inventory_and_status_examine_unrelated_damage(mixed, tmp_path, monkeypatch, cluster, damage):
     multi, _ = mixed
     damaged, m = prepare(multi, tmp_path, cluster, 'broken')
     target, _ = prepare(multi, tmp_path, cluster, 'next')
@@ -97,8 +97,12 @@ def test_damaged_attempt_identified_before_confirmation(mixed, tmp_path, monkeyp
     monkeypatch.setattr(monitor, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
     snapshot = monitor.sample(selected, fake)
     assert not snapshot['ok'] and damaged.name in snapshot['error']
-    monkeypatch.setattr('ag.confirm.confirm', lambda _: pytest.fail('damage must fail before confirmation'))
     with pytest.raises(ValueError, match=damaged.name):
+        status.inventory(fake, selected)
+    with pytest.raises(ValueError, match=damaged.name):
+        status.inventory(fake, selected, paths=(damaged,))
+    monkeypatch.setattr('ag.confirm.confirm', lambda _: False)
+    with pytest.raises(submit.UserCancelled):
         submit.submit(multi, [target.name], fake)
     assert not (target / '.submit-claim').exists()
     assert 'submit' not in fake.operations()
@@ -243,3 +247,21 @@ def test_unknown_cluster_record_fails_both_cluster_scans(mixed):
             monitor.observation(cfg, fake, 'fixture')
         with pytest.raises(ValueError, match=path.name):
             status.inventory(fake, cfg)
+
+
+@pytest.mark.parametrize('cluster', ['default', 'batch'])
+def test_inflight_claim_integrity_still_blocks_a_different_submit(mixed, tmp_path, monkeypatch, cluster):
+    from ag import autonomy, locks
+
+    multi, _ = mixed
+    inflight, _ = prepare(multi, tmp_path, cluster, 'inflight')
+    target, _ = prepare(multi, tmp_path, cluster, 'next')
+    _, fake = scheduler(multi, cluster)
+    monkeypatch.setattr('ag.confirm.confirm', lambda _: pytest.fail('must refuse before confirmation'))
+    with autonomy.manual_write_guard(multi, 'water', action='submit', attempt_ids=[inflight.name]):
+        locks.claim(inflight / '.submit-claim')
+        (inflight / 'status.json').write_text('{')
+        with pytest.raises(ValueError, match=inflight.name):
+            submit.submit(multi, [target.name], fake)
+    assert not (target / '.submit-claim').exists()
+    assert not fake.calls

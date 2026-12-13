@@ -53,7 +53,7 @@ def render(cfg, manifest, input_name):
     from ag.config import for_manifest, crest_executable
     cfg = for_manifest(cfg, manifest)
     m = manifest
-    from ag.node_targeting import validate_binding
+    from ag.node_targeting import slurm_denied_nodes, validate_binding
     validate_binding(cfg, m)
     if not re.fullmatch(r'\d{2,4}:[0-5]\d:[0-5]\d', m['walltime']) or not int(m['walltime'].replace(':', '')):
         raise ValueError('walltime must be positive HH:MM:SS')
@@ -63,8 +63,8 @@ def render(cfg, manifest, input_name):
     mdopt = m['template'] == 'crest' and '--mdopt' in m['template_params']
     if mdopt:
         p = parameters('crest', {k: v for k, v in m['template_params'].items() if k != '--mdopt'})
-    if m['template'] == 'multiwfn' and (m.get('cluster') != 'default' or m.get('scheduler') != 'pbs'):
-        raise ValueError('Multiwfn is supported only on default PBS')
+    if m['template'] == 'multiwfn' and m.get('scheduler') != 'pbs':
+        raise ValueError('Multiwfn is supported only on PBS')
     if m['template'] == 'formchk' and m.get('scheduler') != 'pbs':
         raise ValueError('FormChk is supported only on PBS')
     work = attempt_dir(cfg, m)
@@ -101,11 +101,18 @@ def render(cfg, manifest, input_name):
         for key in ('partition', 'account', 'qos'):
             if key in cfg:
                 header += f"#SBATCH --{key}={slurm_token(cfg[key])}\n"
-    if 'node_target' in m:
-        target = m['node_target']['name']
+        if 'node_target' in m:
+            header += f"#SBATCH --nodelist={slurm_token(m['node_target']['name'])}\n"
+        elif denied := slurm_denied_nodes(cfg):
+            header += '#SBATCH --exclude=' + ','.join(slurm_token(node) for node in denied) + '\n'
+    elif 'node_target' in m:
+        binding = m['node_target']
+        target = binding['name']
         header = header.replace(f'nodes=1:ppn={m["cores"]}', f'nodes={target}:ppn={m["cores"]}')
-        # Include the fraction/capacity in the hash, not merely the node name.
-        header += f"# AG target fraction={m['node_target']['fraction']} slots={m['node_target']['slots']}\n"
+        # Freeze the exact CPU layout and queue request with the script.
+        fraction = f"fraction={binding['fraction']} " if binding['fraction'] is not None else ''
+        flags = ''.join(f' {key}=true' for key in ('allow_queue', 'manual_node') if binding.get(key))
+        header += f"# AG target {fraction}slots={binding['slots']}{flags}\n"
         values['target_node'] = target
     program_template = 'gaussian.pbs' if m['template'] == 'gaussian-cp' else f"{m['template']}.pbs"
     if (m.get('scheduler') == 'slurm' and m['template'] in ('gaussian', 'gaussian-cp')
@@ -120,7 +127,7 @@ def render(cfg, manifest, input_name):
                                   else '"' + executable + '"')
         values['multiwfn_pipeline'] = pipeline(m)
     body = (TEMPLATES / '_guard.sh').read_text() + (TEMPLATES / program_template).read_text()
-    if 'node_target' in m:
+    if m.get('scheduler') != 'slurm' and 'node_target' in m:
         body = (TEMPLATES / 'node-target.pbs').read_text() + body
     # Substitute only the scheduler-specific inputs; PBS scripts retain their
     # original bytes so prepared PBS bundles remain verifiable after upgrade.

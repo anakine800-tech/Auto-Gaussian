@@ -1,6 +1,6 @@
 # 提交确认摘要
 
-从 `ag prepare` 的输出和已审阅的 study 信息填表，不手算替代其 bundle 值。手动模式只展示本次要提交的 Attempt；表内不留未知值。若准备后改动输入，重新 prepare 一个新 Attempt 并重新核验摘要。实时总核数由 `ag` 在提交时复核。
+从 `ag prepare` 的输出和已审阅的 study 信息填表，bundle 以 ag 的冻结记录为准。负责人要求预览或准备越出已批准范围时，只展示本次拟提交的 Attempt。缺失字段说明依据。若准备后改动输入，重新 prepare 一个新 Attempt 并核验其摘要与授权。实时总核数由 `ag` 在提交时复核。
 
 已启用自主模式按 [AGENTS](../../../AGENTS.md#自主运行)以已确认计划约束替代逐次展示，但仍逐 Attempt 保存下列完整摘要、输入与 bundle 的完整哈希并核验授权；表内短哈希仅便于阅读。当前旧规则不能启用自主模式，以下聊天批准与 Mac 点击说明保留当前手动 CLI 语义。
 
@@ -23,14 +23,25 @@ CREST / xTB 没有 Gaussian route，明确写“不适用”并列完整程序�
 ag 不限制运行中的核数：集群空闲时，排队作业可能同时运行，最多 <T> 核。以上数字由 ag 获取，Slurm 包含本地台账中尚未被调度器显示的预留。
 若当前工具不能提供可靠的总核数，报告缺口，不能以估计的 0 代填；不要绕过 ag 查询。
 
-同一卡片、同一方法才合并为一张批量摘要；每个 Attempt 一行。若总核数超过上限，拆成可容纳的批次，待先前作业完成后再按适用模式核验下一批授权；手动模式重新展示并确认。
+同一卡片、同一方法才合并为一张批量摘要，每个 Attempt 一行。若总核数超过上限，拆成可容纳的批次，待先前作业完成后再核验下一批授权。
 
 3D 预览：http://localhost:<端口>/#/<study>/<attempt>（查看器启动方式见前端 README）
 
-负责人在本 study 当前会话明确批准后，先执行 `ag approve --study <study_id> --attempt <id> --quote "<负责人逐字原话>"`，批次重复 `--attempt`，再执行 `ag submit <id> ... --approval <批准ID>`。
+负责人在本 study 当前会话明确下达计算意图、覆盖本次提交范围后，记录逐字原话和范围，凭批准 ID 直接提交。负责人要求先查看或范围不足时，先展示上表并等待决定。
 
-不得自行生成批准记录、概括原话或扩大 Attempt 范围；只批准点名或原话明确覆盖的 Attempt，含糊时先问清楚。跨会话或跨 study 转述无效。有效期默认 24 小时且不得超过 24 小时；整条批准只消费一次，提交部分成员也会消耗整条。记录、输入、集群、核数或 study 不匹配即停止，不回退弹框。
+```sh
+ag approve --range --study '<STUDY>' --quote '<负责人逐字原话>' \
+  --cluster '<CLUSTER>' --template gaussian --max-cores-per-job 8 \
+  --max-walltime 04:00:00 --max-attempts 2 --hours 4 --json
+ag submit '<ATTEMPT>' --approval '<APPROVAL_ID>'
+```
 
-批次中途失败或停止，已消费的批准不恢复，剩余成员不能继续沿用。先停止并报告；只有仍为 prepared 且没有 `.submit-claim` 的成员，才可在重新展示摘要、取得新批准后提交，或改由负责人点击 Mac 对话框提交。已有 claim 的成员不能重提，不自动继续批次。摘要随每个 Attempt 的 claim 独占存档，未 claim 成员不预写摘要。
+`--cluster` 和 `--template` 可重复。只有明确允许指定节点或放宽输入时才分别使用 `--allowed-node CLUSTER:NODE` 或 `--allow-relaxed`。在范围、有效期和剩余额度内可复用同一批准。每个提交的 Attempt 独占登记一个名额，已登记名额不恢复。
 
-当前手动模式下，负责人明确设定且本 study 在名单内的长期规则，可用 `ag submit <id> ... --policy <规则名>`，逐项核对模板、集群、核数和 walltime；不得自行写入或扩展规则。未指定批准/规则时仍用 Mac 人工确认。上述手动提交方式都展示并存档摘要，保留两次核数检查。手动取消按 [Study 技能](../SKILL.md)第 4 步取得独立授权，再用 `ag cancel` 核验确切作业绑定。
+也可继续用 `ag approve --study <study_id> --attempt <id> --quote "<负责人逐字原话>"` 生成 `ag-approval/1`。其批次重复 `--attempt`，提交部分成员也会消费整条批准。
+
+不得自行授权、概括原话或扩大覆盖范围，含糊时先问清楚。跨会话或跨 study 转述无效。有效期最长 24 小时。明确选用的批准失效或不匹配时停止。
+
+批次中途失败或停止时先报告。剩余仍为 prepared 且无 `.submit-claim` 的成员，按实际剩余额度或取得新授权后方可提交。摘要随每个 Attempt 的 claim 独占存档，已有 claim 的成员不得重提。
+
+负责人明确设定匹配的长期规则时，可用 `ag submit <id> ... --policy <规则名>`。未指定批准或规则时仍由负责人亲手点击 Mac 确认。提交均归档摘要并复核核数。手动取消按 [Study 技能](../SKILL.md)取得独立授权，再用 `ag cancel` 核验确切作业绑定。

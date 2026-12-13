@@ -1,5 +1,7 @@
 """Offline lifecycle tests. All remote effects use the recording fake below."""
+from base64 import b64encode
 from hashlib import sha256
+import re
 import json
 from pathlib import Path
 import subprocess
@@ -44,18 +46,69 @@ def prepared(cfg, tmp_path):
     return attempt.find(cfg, m['attempt_id']), m
 
 
-def batch_reply(command, replies):
+def batch_reply(command, replies, *, connection_stderr=''):
     tag = 'AG_' + command.nonce
     lines = [f'{tag} BEGIN']
     for step in command.steps:
         result = replies[step]
-        lines.extend((f'{tag} {step} OUT', result.stdout, f'{tag} {step} RC {result.returncode}'))
+        if command.capture_stderr:
+            retained = step in command.encoded_output
+            encoded_kind = 'BOTH64' if retained else 'ERR64'
+            raw = '' if retained else result.stdout
+            def packet(data):
+                return b64encode(data.encode('utf-8', errors='surrogateescape')).decode()
+            encoded = (packet(f'{result.stderr}\n' + packet(f'{result.stdout}\n{result.returncode}'))
+                       if retained else packet(f'{result.stderr}\n{result.returncode}'))
+            lines.extend((f'{tag} {step} OUT', raw, f'{tag} {step} {encoded_kind}', encoded))
+        else:
+            lines.extend((f'{tag} {step} OUT', result.stdout, f'{tag} {step} RC {result.returncode}'))
     lines.append(f'{tag} END\n')
-    diagnostics = [r for r in replies.values() if r.stderr]
-    result = Result(stdout='\n'.join(lines), stderr=''.join(r.stderr for r in diagnostics))
+    diagnostics = [r for r in replies.values() if r.stderr] if not command.capture_stderr else []
+    result = Result(stdout='\n'.join(lines), stderr=connection_stderr + ''.join(r.stderr for r in diagnostics))
     if len(diagnostics) == 1 and diagnostics[0].openssh_kex_notice:
         result._kex_notice_stderr = result.stderr
     return result
+
+
+def fixture_batch(command, dispatch, calls=None, *, record=None):
+    """Project fixture replies into a batch without counting separate calls."""
+    from ag.transport import SSHConnectionError
+    before = len(calls) if calls is not None else None
+    replies, notice = {}, ''
+    try:
+        for step, component in zip(command.steps, command.commands, strict=True):
+            if step.startswith('accounting_'):
+                queue = replies['queue']
+                absent = (queue.stdout == '' if not queue.returncode else
+                          len([name for name in command.steps if name.startswith('accounting_')]) == 1
+                          and queue.returncode != 255 and 'Invalid job id specified' in queue.stderr)
+                if not absent:
+                    replies[step] = Result()
+                    continue
+            optional = (command.operation == 'monitor_probes'
+                        and (step in ('nodes', 'storage') or step.startswith('partition_')))
+            try:
+                child = dispatch(component)
+            except (SSHConnectionError, subprocess.TimeoutExpired) as exc:
+                if not optional:
+                    raise
+                child = Result(124, stderr=str(exc))
+            if child.returncode < 0 or (child.returncode == 255 and not optional):
+                return child
+            if child.openssh_kex_notice:
+                notice = child.stderr
+                child = Result(child.returncode, child.stdout)
+            replies[step] = child
+        batch = batch_reply(command, replies, connection_stderr=notice)
+        if notice:
+            # The fixture child had already classified this exact original
+            # OpenSSH diagnostic before redaction; keep that provenance.
+            batch._kex_notice_stderr = batch.stderr
+        return batch
+    finally:
+        if calls is not None:
+            del calls[before:]
+            calls.append(command if record is None else record)
 
 
 class Fake:
@@ -90,6 +143,8 @@ class Fake:
 
     def run(self, command):
         assert isinstance(command, remote.Command)
+        if isinstance(command, remote.ProbeBatch) and command.capture_stderr:
+            return fixture_batch(command, self.run, self.calls)
         self.calls.append(command)
         if command.operation == self.fail:
             raise TransportError('Synthetic interrupted connection')

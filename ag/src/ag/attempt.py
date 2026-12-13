@@ -2,6 +2,7 @@
 from hashlib import sha256
 from datetime import datetime
 from contextlib import nullcontext
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import re
 import stat
 from ag import __version__, cards, crest_input, gaussian_input, journal, render, state, study
 from ag.config import (select_cluster, for_manifest, scheduler_kind, cluster_name,
-                       shared_cap_summary, RESOURCE_TIERS, resolve_tier, validate_walltime)
+                       shared_cap_summary, RESOURCE_TIERS, prepare_resources, validate_job_resources, validate_walltime)
 from ag.locks import claim
 from ag.remote import filename
 
@@ -69,8 +70,13 @@ def local_record(path, cluster=None, scheduler=None):
         raise ValueError(f'Attempt {path.name} (study {path.parent.parent.name}): invalid local record ({exc})') from exc
 
 
+def _path_order(path):
+    study_id = path.parent.parent.name
+    return study_id, study.attempt_order(study_id, path.name)
+
+
 def local_records(root, cluster=None, scheduler=None):
-    for path in sorted(Path(root).glob('*/attempts/*')):
+    for path in sorted(Path(root).glob('*/attempts/*'), key=_path_order):
         if path.is_dir():
             record = local_record(path, cluster, scheduler)
             if record is not None:
@@ -93,9 +99,9 @@ def find(cfg, attempt_id):
 def all_attempts(cfg, name=None):
     root = Path(cfg['local']['studies_root'])
     scope = study.locate(cfg, name) if name else None
-    paths = sorted((scope / 'attempts').glob('*') if scope else root.glob('*/attempts/*'))
+    paths = (scope / 'attempts').glob('*') if scope else root.glob('*/attempts/*')
     result = []
-    for path in paths:
+    for path in sorted(paths, key=_path_order):
         if not path.is_dir():
             continue
         record = local_record(path, cfg.get('_cluster'),
@@ -213,10 +219,14 @@ def prepare(cfg, *, study_name, autonomous=None, **kwargs):
         raise
 
 
-def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, label, params=None, parents=None, method_basis, constraints=None, cluster='default', card=None, parent_chk=None, analysis=None, grid=None, fragments=None, transport=None, target_node=None, node_fraction=None, publication=None, relaxed_input=False, include_files=None):
+def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, label, method_basis,
+             params=None, parents=None, constraints=None, cluster='default', card=None,
+             parent_chk=None, analysis=None, grid=None, fragments=None, transport=None,
+             target_node=None, node_fraction=None, publication=None, relaxed_input=False,
+             include_files=None, cores=None, mem_gb=None, allow_queue=False, replacement_of=None):
     from ag import node_targeting
     cfg = select_cluster(cfg, cluster)
-    tier = resolve_tier(cfg, tier)
+    tier, resource = prepare_resources(cfg, tier, cores, mem_gb)
     if 'allowed_templates' in cfg and template not in cfg['allowed_templates']:
         allowed = ', '.join(cfg['allowed_templates']) or '(none)'
         raise ValueError(f'Cluster {cluster}: template {template} is not allowed; allowed_templates: {allowed}')
@@ -225,9 +235,11 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
     if not (s / 'study.md').is_file() or not (s / 'attempts').is_dir():
         raise ValueError('Initialize the study first')
     study.identifier(label)
-    binding = node_targeting.prepare(cfg, cluster, template, tier, target_node, node_fraction,
-                                     manual=publication is None)
-    resource = cfg['resources']['tiers'][tier]
+    if (replacement_of is not None
+            and find(cfg, replacement_of).parent.parent != s):
+        raise ValueError('Replacement Attempt must belong to this study')
+    binding = node_targeting.prepare(cfg, cluster, tier, resource, target_node, node_fraction,
+                                     allow_queue=allow_queue, manual=publication is None, transport=transport)
     if type(relaxed_input) is not bool:
         raise ValueError('relaxed_input must be an explicit boolean')
     if relaxed_input and template != 'gaussian':
@@ -353,7 +365,7 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
                                       location='XYZ --chrg/--uhf parameters')
         # Retain the existing parser/resource checks and summary normalization;
         # the preflight above reports new errors against XYZ, not this wrapper.
-        synthetic = f'%nprocshared={resource["cores"]}\n%mem=1GB\n# HF/STO-3G\n\nxyz\n\n{charge} {multiplicity}\n' + '\n'.join(rows[2:]) + '\n\n'
+        synthetic = f'%nprocshared={resource["cores"]}\n%mem=1MB\n# HF/STO-3G\n\nxyz\n\n{charge} {multiplicity}\n' + '\n'.join(rows[2:]) + '\n\n'
         science = gaussian_input.validate(synthetic, **resource)
         if mdopt:
             science['n_frames'] = len(frames)
@@ -398,16 +410,14 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
         program_files['constraints.inp'] = constraint_data
     with publication() if publication is not None else nullcontext():
         # O_EXCL reserves the numeric sequence, even with concurrent different labels.
-        for number in range(1, 1000):
+        for number in count(1):
+            sequence = f'{number:03d}'
+            attempt_id = study.identifier(f'{s.name}-{sequence}-{label}')
             try:
-                claim(s / 'attempts' / f'.sequence-{number:03}')
+                claim(s / 'attempts' / f'.sequence-{sequence}')
                 break
             except FileExistsError:
                 continue
-        else:
-            raise ValueError('Study sequence exhausted')
-        attempt_id = f'{s.name}-{number:03}-{label}'
-        study.identifier(attempt_id)
         m = dict(schema='ag-attempt/1', cluster=cluster, scheduler=scheduler_kind(cfg), attempt_id=attempt_id, study_id=s.name, label=label,
                  template=template, template_params=params, tier=tier, **resource, walltime=walltime,
                  pbs_job_name='ag' + sha256(attempt_id.encode()).hexdigest()[:12],
@@ -417,6 +427,8 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
             m['crest_output_set'] = 'diagnostics-v1'
         if binding is not None:
             m['node_target'] = binding
+        if replacement_of is not None:
+            m['replacement_of'] = replacement_of
         if attachment is not None:
             m['parent_chk'] = attachment
         if auto_nprocshared is not None:
@@ -440,7 +452,10 @@ def _prepare(cfg, *, study_name, template, input_path, tier=None, walltime, labe
         with (path / 'manifest.json').open('x') as handle:
             json.dump(m, handle, indent=2, ensure_ascii=False)
         state.write(path, 'prepared', initial=True)
-        journal.append(s, 'prepare', attempt_id, detail={'bundle_sha256': m['bundle_sha256']})
+        detail = {'bundle_sha256': m['bundle_sha256']}
+        if replacement_of is not None:
+            detail['replacement_of'] = replacement_of
+        journal.append(s, 'prepare', attempt_id, detail=detail)
         return m
 
 
@@ -474,9 +489,12 @@ def _bound_resources(cfg, m):
     validate_walltime(cfg, m['walltime'])
     from ag.node_targeting import validate_binding
     validate_binding(cfg, m)
-    resource = cfg['resources']['tiers'].get(m['tier'])
-    if not resource or any(m[k] != resource[k] for k in ('cores', 'mem_gb')):
-        raise ValueError('Resource configuration changed since preparation')
+    resource = {key: m[key] for key in ('cores', 'mem_gb')}
+    if m['tier'] != 'custom':
+        configured = cfg['resources']['tiers'].get(m['tier'])
+        if not configured or any(configured[key] != value for key, value in resource.items()):
+            raise ValueError('Resource configuration changed since preparation')
+    validate_job_resources(cfg, **resource)
     return cfg, resource
 
 
@@ -603,8 +621,6 @@ def recheck_submission(cfg, path, m, files, *, after_dialog=False):
     if read_manifest(path) != m:
         raise ValueError('Inputs changed during confirmation')
     cfg, _ = _bound_resources(cfg, m)
-    if m['cores'] > cfg['resources']['max_cores']:
-        raise ValueError('Single job exceeds max_cores')
     if after_dialog or 'parent_chk' in m or m['template'] == 'multiwfn':
         # A long wait or an external scientific source merits revalidation.
         if verified_files(cfg, path, m) != files:
@@ -636,6 +652,8 @@ def summary(cfg, m, *, files=None, include_resource_references=True):
     if m.get('scheduler') == 'slurm':
         destination += f"\n\nPartition: {cfg.get('partition', 'scheduler default')}"
     destination += node_summary(m)
+    if 'replacement_of' in m:
+        destination += f"\n\nReplacement of: {m['replacement_of']}"
     shared_text = shared_cap_summary(cfg)
     if shared_text:
         destination += '\n\n' + shared_text
@@ -730,7 +748,7 @@ def resource_references(cfg, target):
         return title + '：无参考'
     root = Path(cfg['local']['studies_root'])
     candidates = []
-    for path in sorted(root.glob('*/attempts/*')):
+    for path in sorted(root.glob('*/attempts/*'), key=_path_order):
         try:
             study.local_path(root, path)
             if not path.is_dir():
@@ -753,7 +771,8 @@ def resource_references(cfg, target):
             row = (f"- {m['study_id']} / {m['attempt_id']} | 集群 {m.get('cluster', 'default')} | "
                    f"档位 {m.get('tier', '未知')} / {m.get('cores', '未知')} 核 | "
                    f"{atoms} 原子 | 实际耗时 {elapsed} | termination: {facts['termination']}")
-            candidates.append((abs(atoms - count), m['study_id'], m['attempt_id'], row))
+            order = study.attempt_order(m['study_id'], m['attempt_id'])
+            candidates.append((abs(atoms - count), m['study_id'], order, row))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return title + ('：\n\n' + '\n'.join(row[-1] for row in sorted(candidates)[:5])

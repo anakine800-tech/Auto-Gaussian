@@ -347,7 +347,7 @@ def test_exact_new_commands_and_write_transport_policy(cfg, parent, tmp_path, mo
         f'{remote.path_checks(target)} && set -C && '
         f'python3 -c {shlex.quote(SCRIPT)} copy {shlex.quote(source)} {shlex.quote(target)}')
     assert READ_OPERATIONS == frozenset({'pbs_inventory', 'pbs_target_probes', 'upload_metadata',
-        'doctor_probes', 'identity', 'queues', 'nodes', 'jobs', 'root_check', 'executable',
+        'doctor_probes', 'status_probes', 'fetch_probes', 'monitor_probes', 'identity', 'queues', 'nodes', 'jobs', 'root_check', 'executable',
         'metadata', 'parent_chk_metadata', 'output_exists', 'listing', 'receipt', 'output_observation',
         'completion_marker', 'session_processes', 'slurm_jobs', 'slurm_accounting', 'slurm_find',
         'slurm_history', 'slurm_partitions', 'slurm_tools', 'storage_usage', 'parent_chk_environment',

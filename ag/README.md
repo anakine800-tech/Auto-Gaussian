@@ -42,11 +42,11 @@ ln -s '<REPO_ROOT>/skills-next/<SKILL_NAME>' "$HOME/.codex/skills/<SKILL_NAME>"
 
 - 入口的 `ssh.connect_timeout_seconds` 接受 15–60 的整数，默认 15。比默认值多出的秒数也加到命令总超时、上传超时和下载无进展阈值。慢链路可参照[采样与连接说明](../docs/OPERATIONS.md#6-采样间隔建议)。
 - PBS 与 Slurm 的 `resources.max_cores` 限制单作业。`max_committed_cores` 约束运行加排队，缺省取单作业上限。同组入口共享最小总上限及最小已配置 `max_queued_cores`，本人非 ag 作业、挂起及适用的本地预留也计入。`scheduler_max_running_cores` 记录由调度器执行的运行上限。`budget_core_hours` 仅供旧配置兼容，已有 Slurm 台账随配置一起迁移。
-- `resources.tiers` 配置 `mini`、`simple`、`general`、`complex`，可增补 `max` 和 `ultra`。新 `prepare` 可用所选入口的 `resources.default_tier`，显式 `--tier` 优先。入口可设 `resources.max_walltime`，prepare 和 submit 均核对。PBS 的 `resources.pbs_max_mem_gb` 缺省 120，显式取 120–200 的整数。
+- `resources.tiers` 配置 `mini`、`simple`、`general`、`complex`，可增补 `max` 和 `ultra`。新 `prepare` 可用所选入口的 `resources.default_tier`，显式 `--tier` 优先。入口可设 `resources.max_walltime`，prepare 和 submit 均核对。PBS 的 `resources.pbs_max_mem_gb` 缺省 120 GiB，可配置任意正整数作为单作业内存上限。
 - 入口的 `allowed_templates` 省略时允许全部，空列表禁止新 prepare。仅列 `gaussian` 或 `gaussian-cp` 时可省略 `programs.xtb`；仍须配置真实 `programs.gaussian.g16root`。独立安装的 CREST 可用 `programs.crest.executable`，此时 prepare 建立 Attempt 前会只读核验远端路径。
   [资源规则](../docs/DEVELOPING.md#提交流程规范顺序) · [资源档位与回退](../CHANGELOG.md#v461) · [独立 CREST 与台账迁移](../CHANGELOG.md#v440)
 
-路由建议读取本机正式 monitor 快照，结合入口配置、用户额度和同一节点的容量。有效快照须成功且在采样间隔的三倍内。可在 `routing.studies."<study>"` 按 study 覆盖配置顺序。省略 `--walltime` 的建议不核对请求时长。选择后用 `prepare --cluster` 固定入口，`ag cluster` 用于本地构象聚类。
+路由建议读取本机正式 monitor 快照，结合入口配置、用户额度和同一节点的容量。有效快照须成功且在采样间隔的三倍内。可在 `routing.studies."<study>"` 按 study 覆盖配置顺序。自主路由共用 `routing.max_queued_jobs` 限制全机兜底排队作业数，缺省为 2，设为 0 时关闭兜底排队。省略 `--walltime` 的建议不核对请求时长。选择后用 `prepare --cluster` 固定入口，`ag cluster` 用于本地构象聚类。
 
 ```bash
 ag clusters --json --verify-studies-root '<STUDIES_ROOT>'
@@ -63,20 +63,39 @@ ag prepare --study '<STUDY_ID>' --cluster '<CLUSTER>' \
   --template gaussian --input '<INPUT_GJF>' --card opt-freq \
   --tier simple --walltime 01:00:00 --label optfreq \
   --method-basis '<方法依据>'
-ag approve --study '<STUDY_ID>' --attempt '<ATTEMPT_ID>' --quote '<负责人逐字原话>'
+ag approve --range --study '<STUDY_ID>' --quote '<负责人逐字原话>' \
+  --cluster '<CLUSTER>' --template gaussian --max-cores-per-job 8 \
+  --max-walltime 01:00:00 --max-attempts 2 --hours 4
 ag submit '<ATTEMPT_ID>' --approval '<批准ID>'
 ```
 
 `prepare` 要求 `--method-basis`。填写文献 DOI 与位置、已有方案及来源（注明没有文献先例且精度未经验证）、或兜底方法声明。
-展示结构、立体警告、电荷和多重度、完整 route、方法依据、资源、远程目录及哈希后再取得授权。
-普通严格 Gaussian 和 Gaussian CP 输入缺少 `%nprocshared` 时可按档位补齐。缺少 `%mem` 时可填入
-`min(核数 × 2, floor(档位内存 × 0.85))` GB。显式资源仍须匹配档位及内存上限。授权使用补齐后冻结的字节。
+在负责人明确授权的计算范围内可直接提交。完整结构、立体警告、电荷和多重度、route、方法依据、资源、目录和哈希保存在 `submission-summary.json`。负责人要求预览或需要越出批准范围时先展示摘要。
+手动 `prepare` 可用 `--cores N` 和 `--mem-gb M` 指定单作业的核数与 GiB 内存。
+只给一项时，另一项取显式 `--tier` 或所选入口的 `resources.default_tier`。两项都给时可省略档位。
+定制申请在 manifest 记为 `tier: "custom"`，实际核数、内存、时限与输入字节随包冻结。
+普通严格 Gaussian 和 Gaussian CP 缺少 `%nprocshared` 时按最终核数补齐。缺少 `%mem` 时按 R1 填入
+`min(核数 × 2, floor(申请内存 × 0.85))` GB。输入中已有的资源值须符合最终申请。
+
+`--target-node NODE` 接受一个确切 PBS 或 Slurm 节点。PBS 启动守卫核对节点及核位，
+Slurm 脚本使用 `--nodelist`。具名 prepare 先核对节点总规格、禁投清单与作业上限，
+节点被占用时仍可生成准备包。PBS 在消费授权前和上传后核对实时准入。
+准备时给出 `--allow-queue`，可在站点策略支持的 PBS 节点申请排队，即使余量为零。
+站点只准空节点的限制、节点总规格、核位证据及全账号额度仍适用。无具名策略的 PBS 手动选择须有正式监控快照中的确切规格。
+Slurm 入口可设 `denied_nodes = ["<NODE>"]`，禁投节点不能点名，无定向脚本以 `--exclude` 排除。
+自定义资源与 PBS 显式排队使用手动提交授权。
+
+同一 study 内 Attempt 的序号显示为 001 至 999，随后为 1000、1001 等。
+替代准备包可用 `--replacement-of '<ATTEMPT_ID>'`，让 manifest 和 journal 记录同 study 的被替代 Attempt。
+替代包走独立编号与授权。提交时可用 `--wait-reason '<已知原因>'` 记录准备、授权核验和派发之间的等待原因。
+缺少原因时 journal 记为 `unknown`。已明确拒单的具名 PBS 作业在本机状态和 journal 中保存目标节点与脱敏后的诊断。
 同 study、同集群的父 checkpoint 复用须声明 `--parent-chk`，并核对因来源和取向而异的科学限制。
 [父力常数检查](#严格-gaussian-输入读取父力常数) · [父 checkpoint 报告](../docs/parent-chk-report.md)
 
-`approve` 记录最长 24 小时的一次性提交批准，可重复 `--attempt` 形成批次。
-提交可用 `--approval`、显式选择 `--policy`，或在两者均省略时请负责人点击 Mac 对话框。
-具名节点及放宽输入须在手动提交规则内明确允许。详见[手动提交核验顺序](../docs/DEVELOPING.md#提交流程规范顺序)
+`ag approve --range` 记录最长 24 小时的范围批准。可重复 `--cluster` 与 `--template`，在名单、时限和余额内可换入口或创建后继 Attempt。每次提交独占消费一个名额。具名节点需 `--allowed-node CLUSTER:NODE`，该入口须绑定获准节点；未列出节点的入口仅允许无定向提交。放宽输入需 `--allow-relaxed`。
+
+`ag approve --study <STUDY> --attempt <ID> --quote '<负责人逐字原话>'` 仍生成原一次性批准，可重复 `--attempt` 形成批次。提交可用 `--approval` 或显式选择 `--policy`，两者均省略时请负责人点击 Mac 对话框。
+详见[手动提交核验顺序](../docs/DEVELOPING.md#提交流程规范顺序)
 与[按节点及输入类型的授权](#具名-pbs-节点与放宽输入的提交授权)。
 
 ## 手动取消
@@ -105,16 +124,32 @@ set_at = "<含时区的 ISO 时间>"
 `studies`、`clusters` 和 `allowed_states` 是精确名单。可选 `expires_at` 须有效。
 允许的状态为 `submitted`、`running`、`stalled`，以及有调度器残留证据时的 `scheduler_residue`。
 显式选用的批准或规则校验失败即拒绝。`--approval` 与 `--policy` 互斥，提交批准与自主规则不授予手动取消权限。
-核对确切绑定、状态与授权后，先消费一次性批准的 `.used`（如适用），再独占创建永久 `.cancel-claim`。
-响应不明须保留声明并用 `ag status` 核对。取消回执须和调度器结束证据分别判断。
-[T240 已合并实现及验证范围](../docs/DEVELOPING.md#手动取消核验顺序)
+核对确切绑定、状态与授权后，先消费一次性批准的 `.used`（如适用），再独占创建本次取消声明。
+再次取消前用升级后的 `ag status <ATTEMPT_ID>` 查询，须在上次取消结果后成功确认同一作业仍活跃或在队。随后用新的取消批准、重新核验的显式取消策略或 Mac 点击派发一次。失败、缺席或旧字段不能充作活跃证据。原 `.cancel-claim` 与逐次声明均保留。
+[手动取消核验顺序](../docs/DEVELOPING.md#手动取消核验顺序)
+
+## 批量状态查询
+
+`ag status <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json` 按输入顺序返回状态列表。也可用
+`ag status --study <STUDY>` 查询该 study。普通的已绑定 Attempt 在一个只读探针中查询调度器、回执和声明输出。
+同一入口的多个已绑定 Attempt 共用一条队列查询。批量队列无法安全拆分时逐单执行确切查询。
+待核清的 UNKNOWN、自主观察以及已有取消声明的 Attempt 按各自核验顺序查询。取消复核使用取得锁后读取的原始确切队列证据。
+
+批量查询遇到单项失败时继续其余 Attempt。失败项含 `attempt_id`、`error` 和 `cli_exit_code`。
+任何项仍为 UNKNOWN 时命令返回 3，否则返回本批最高的 CLI 错误码。Slurm 的 `exit_code` 是作业退出码。
+PBS 的观察窗口和旧作业的追加证据见[状态速查](../docs/DEVELOPING.md#状态速查)。
 
 ## 监控与容量快照
+
+`ag overview --json` 汇总所有配置入口的现有监控缓存、本机 study 的运行状态与锁，以及当前 ag 可执行路径、Python 解释器、导入位置、版本、可识别的 Git 提交和 Skills 链接。以模块方式运行时，`ag_executable` 为 null，解释器仍可核对。用 `--study <STUDY>` 缩小 study 范围。只读取本地，不发起 SSH 或重新采样。
+
+`ag nodes --cluster '<ENTRY>' --json` 从缓存读取具名节点，入口未启用时返回 `disabled`，无新鲜快照时返回 `cache_unavailable`，均可用于持久批查。实际具名提交另核对节点准入。
 
 `ag monitor --watch 30` 在前台只读采样并保存 `ag-monitor/1`。间隔为 30–600 秒，单入口可配置
 `monitor_interval_seconds`。省略该字段时 PBS 用 watch 间隔，Slurm 至少 60 秒。
 多集群快照保存到 study 根下的 `.ag-monitor/<CLUSTER>/latest.json`。旧单集群读取 `.ag-monitor/latest.json`，
-两个 default 来源并存时须核查歧义。前端读取保存的快照。采样失败保留 `last_ok_at` 对应的旧证据，
+两个 default 来源并存时须核查歧义。每个入口合并调度器和当次可选硬件或存储查询，并发入口独立发布。
+快入口到期后可继续采样，即使另一入口仍在等待。前端读取原 `ag-monitor/1` 快照。采样失败保留 `last_ok_at` 对应的旧证据，
 无新鲜证据时容量为未知。服务部署、退避和恢复见[运维文档](../docs/OPERATIONS.md#3-常驻服务及回退)。
 
 `ag monitor --retry '<ENTRY>' --track --json` 为运行中的 watch 登记一次本地追踪请求。
@@ -134,6 +169,18 @@ Slurm 作业明细只含本人，另提供分区汇总及用于容量判断的�
 [时区与内存精度](../docs/redesign-tasks/T148-pbs-monitor-accuracy.md)、
 [退避与旧缓存](../docs/redesign-tasks/T127-monitor-resilience.md)和
 [具名节点说明](../docs/T145-node-targeting.md)。
+
+## 积压与实测耗时
+
+`ag backlog --study <STUDY> --json` 按 study 列出已结束未取回、已取回未完成审阅、审阅完成且尚无已准备后继的 Attempt。
+可以用可重复的 `--needs-successor <ATTEMPT_ID>` 确认后继需求，用可重复的 `--archived <ATTEMPT_ID>` 列出明确归档项。
+这两个选项只影响本次报告。后继尚未准备且需求未知的项单独显示。年龄以能核对的退出回执、本地生命周期日志、
+不完整取回回执或审阅文件的修改时间计算，缺证据时显示未知。
+
+`ag timings --study <STUDY> --json` 按入口、申请核数、计算类型和基组规模汇总历史实测运行小时。
+每组显示样本数、中位数、范围和样本来源。优先采用已确认的 Slurm 终态记账耗时或与确切作业绑定的程序起止回执。
+`basis_scale` 使用明确记录的基函数数，或可核对的基组及函数类型，缺失以 `null` 表示。
+两个命令均只读取本机文件，可省略 `--study` 汇总所有 study。
 
 ## 提交阶梯与整节点（T185）
 
@@ -186,10 +233,11 @@ request 包含 study_key、study_id、template、job_class、walltime、round_id
 逐格核验后，只有排序可能优于最佳合格候选的未知快照才阻止推荐；低优先格失效保留诊断，不阻断已核实的首选。小体系沿用非 queue、入口顺序、已占用节点、格序的排序，未知占用仅按最靠前的可能排序作比较，不作为容量证据。评估原作业自身的当前定位仍须核实。
 CPU 和精确内存必须在同一节点满足；全部本人作业、共享入口最小额度、单作业上限和时限限制继续生效。
 父 chk 候选仅限父入口，无合规空位时只能在该入口限额内排队。小体系在配置入口顺序内优先使用已有占用且有容量的节点。
-主体系仅支持 Gaussian；gaussian-cp、multiwfn 排除具名节点入口，multiwfn 仍仅支持 default PBS；CREST/xTB 沿用旧建议模式。
+主体系仅支持 Gaussian。自主阶梯的具名入口仍使用 Gaussian 计划，CREST/xTB 沿用原自主建议模式。
+手动 Multiwfn 可选配置了程序且允许模板的 PBS 入口。
 
-具名 Gaussian 的 `prepare --node-fraction 1` 使用整节点，核数等于注册 slots，内存为每核 2 GB，
-仍须精确匹配档位、max_cores 与节点总规格。默认 `1/2`、可选 `1/4` 和旧脚本/bundle 字节保持不变。
+具名 PBS 的 `prepare --node-fraction 1` 绑定整节点的 CPU slots，`1/2` 和 `1/4` 分别绑定一半和四分之一。
+内存按档位或手动申请核对。旧档位默认 `1/2`，脚本与 bundle 仍按原字节核验。
 选择必须先于 prepare；prepare 后入口、节点与资源不可变，路由建议不授权提交。
 `ag nodes` 可列出整节点；`ag clusters` 比例元数据复用 `node_targeting.FRACTIONS`，依次返回 `1/2`、`1/4`、`1`，默认仍为 `1/2`。本单不扩展前端工作。
 T185 的开发期待办、v4.8.0 先合并后验证的经过和监督确认，见[该版发布说明](../CHANGELOG.md#v480)。
@@ -383,6 +431,10 @@ journal、取回标记或 facts；不主动调用 `ag status`。后续 fetch/fac
 这些快照。SSH 经现有 transport 记录到脱敏 ssh-log，操作类别为 `output_observation`。
 
 ## 取回输出：fetch
+
+一次可运行 `ag fetch <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json`，附加选项对本批各项生效。
+单项继续返回一个对象，多项按输入顺序返回列表。失败项含 `attempt_id`、`error` 和 `cli_exit_code`，其余项继续取回。
+每项在下载前后分别批查声明文件。取回时逐文件核对 SHA-256，下载暂存内容通过校验后才独占发布。
 
 `ag fetch <ATTEMPT_ID> --json` 成功后自动在本地调用 `build_facts(refresh=False)`，
 `--incomplete` 成功后也会解析，并保留不完整结果标记及原状态。新增的 `facts` 字段报告
@@ -1164,7 +1216,7 @@ ag fetch CHILD
 ## Multiwfn 非共价相互作用分析
 
 `ag prepare --template multiwfn --analysis igm|igmh --grid low|medium|high --fragments <CSV>`
-在 default PBS 运行固定版本 Multiwfn 2026.10.1。IGM 接收最多 50 帧 XYZ；IGMH 复用正常结束
+在已配置 `programs.multiwfn` 且允许该模板的 PBS 入口运行固定版本 Multiwfn 2026.10.1。IGM 接收最多 50 帧 XYZ；IGMH 复用正常结束
 Gaussian 父 Attempt 的 chk，作业内 formchk，fchk 留远程。片段 2–4 个，由人确认。
 `ag fetch <Attempt> --no-facts` 后用 `ag nci-report <Attempt> --out analyses/<new>.json`，
 输出原子/原子对贡献、片段汇总、版本与输入输出哈希；不代表相互作用能量分解。

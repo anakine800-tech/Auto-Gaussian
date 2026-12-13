@@ -733,6 +733,9 @@ def test_unobserved_active_state_holds_global_queue_slot_until_running_readback(
     result = choose(ladder, placements=[p, other])
     assert selected(result) is None
     assert 'global_queue_limit' in result['candidates'][0]['reasons']
+    raw['routing']['max_queued_jobs'] = 3
+    assert selected(choose(ladder, placements=[p, other]))['cell_id'] == 'queue'
+    raw['routing']['max_queued_jobs'] = 2
     for name in ('batch', 'batch-test'):
         observe(snaps, p, entry=name)
     assert selected(choose(ladder, placements=[p, other]))

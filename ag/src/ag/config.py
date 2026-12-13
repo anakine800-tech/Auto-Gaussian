@@ -11,6 +11,7 @@ import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 RESOURCE_TIERS = ('mini', 'simple', 'general', 'complex', 'max', 'ultra')
+DEFAULT_ROUTING_QUEUE_LIMIT = 2
 
 
 class ConfigError(ValueError):
@@ -159,7 +160,10 @@ def validate_routing(cfg):
     section = cfg['routing']
     if not isinstance(section, dict):
         raise ConfigError('routing must be a table')
-    orders({k: v for k, v in section.items() if k not in ('studies', 'ladder')})
+    orders({k: v for k, v in section.items() if k not in ('studies', 'ladder', 'max_queued_jobs')})
+    maximum = section.get('max_queued_jobs', DEFAULT_ROUTING_QUEUE_LIMIT)
+    if type(maximum) is not int or maximum < 0:
+        raise ConfigError('routing.max_queued_jobs must be a nonnegative integer')
     studies = section.get('studies', {})
     if not isinstance(studies, dict):
         raise ConfigError('routing.studies must be a table')
@@ -380,6 +384,28 @@ def resolve_tier(cfg, tier=None):
     return tier
 
 
+def validate_job_resources(cfg, cores, mem_gb):
+    if type(cores) is not int or cores < 1:
+        raise ConfigError('cores must be a positive integer')
+    if cores > cfg['resources']['max_cores']:
+        raise ConfigError('Single job exceeds max_cores')
+    if type(mem_gb) is not int or mem_gb < 1:
+        raise ConfigError('mem_gb must be a positive integer')
+    if scheduler_kind(cfg) == 'pbs' and mem_gb > cfg['resources'].get('pbs_max_mem_gb', 120):
+        raise ConfigError('Single job exceeds resources.pbs_max_mem_gb')
+
+
+def prepare_resources(cfg, tier=None, cores=None, mem_gb=None):
+    custom = cores is not None or mem_gb is not None
+    if tier is not None or cores is None or mem_gb is None:
+        tier = resolve_tier(cfg, tier)
+        base = cfg['resources']['tiers'][tier]
+        cores = base['cores'] if cores is None else cores
+        mem_gb = base['mem_gb'] if mem_gb is None else mem_gb
+    validate_job_resources(cfg, cores, mem_gb)
+    return 'custom' if custom else tier, dict(cores=cores, mem_gb=mem_gb)
+
+
 def walltime_seconds(value):
     """Reuse the existing positive-duration parser for local resource advice."""
     from ag.approval import walltime_seconds as parse
@@ -499,8 +525,8 @@ def validate_cluster(cfg):
     if 'pbs_max_mem_gb' in cfg['resources']:
         if scheduler != 'pbs':
             raise ConfigError('resources.pbs_max_mem_gb is only supported for PBS')
-        if type(memory_limit) is not int or not 120 <= memory_limit <= 200:
-            raise ConfigError('resources.pbs_max_mem_gb must be an integer from 120 to 200')
+        if type(memory_limit) is not int or memory_limit < 1:
+            raise ConfigError('resources.pbs_max_mem_gb must be a positive integer')
     if 'max_walltime' in cfg['resources']:
         _max_walltime_seconds(cfg['resources']['max_walltime'])
     tiers = cfg['resources']['tiers']
@@ -532,10 +558,12 @@ def validate_cluster(cfg):
                 raise ConfigError('allowed_templates contains an unknown template') from exc
 
     if scheduler == 'slurm':
+        from ag.node_targeting import slurm_denied_nodes
+        slurm_denied_nodes(cfg)
         for key in ('partition', 'account', 'qos'):
             if key in cfg and (not isinstance(cfg[key], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', cfg[key])):
                 raise ConfigError(f'Invalid Slurm {key}')
-        allowed = {'scheduler', 'ssh', 'remote', 'programs', 'resources', 'partition', 'account', 'qos', 'expires', 'allowed_templates', 'display_name', 'display_order', 'monitor_interval_seconds', 'relay_group'}
+        allowed = {'scheduler', 'ssh', 'remote', 'programs', 'resources', 'partition', 'account', 'qos', 'expires', 'allowed_templates', 'display_name', 'display_order', 'monitor_interval_seconds', 'relay_group', 'denied_nodes'}
         if set(cfg) - allowed:
             raise ConfigError('Unsupported Slurm configuration field')
     if 'expires' in cfg:

@@ -1,4 +1,5 @@
 """The complete remote command allowlist. No caller-supplied shell programs."""
+from base64 import b64decode
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 import re
@@ -19,33 +20,106 @@ class Command:
 class ProbeBatch(Command):
     nonce: str
     steps: tuple[str, ...]
+    capture_stderr: bool = False
+    encoded_output: tuple[str, ...] = ()
+    commands: tuple[Command, ...] = ()
 
     def parse(self, output):
         """Accept exactly the requested sections, preserving each payload's newlines."""
+        return {name: (code, stdout) for name, (code, stdout, _) in self.parse_sections(output).items()}
+
+    def parse_sections(self, output):
         frames = ('\n' + output).split('\nAG_' + self.nonce + ' ')
         if (len(frames) != 2 * len(self.steps) + 3 or frames[:2] != ['', 'BEGIN']
                 or frames[-1] != 'END\n'):
             raise ValueError(f'Invalid {self.operation} envelope')
         results = {}
         for index, step in enumerate(self.steps):
-            section, rc = frames[2 + 2 * index:4 + 2 * index]
+            section, trailer = frames[2 + 2 * index:4 + 2 * index]
             header, newline, data = section.partition('\n')
-            match = re.fullmatch(re.escape(step) + r' RC (0|[1-9][0-9]{0,2})', rc)
-            if header != step + ' OUT' or not newline or not match or int(match[1]) > 255:
-                raise ValueError(f'Invalid {self.operation} section: {step}')
-            results[step] = (int(match[1]), data)
+            stderr = ''
+            if self.capture_stderr:
+                retained = step in self.encoded_output
+                label, separator, payload = trailer.partition('\n')
+                encoded_kind = 'BOTH64' if retained else 'ERR64'
+                if header != f'{step} OUT' or label != f'{step} {encoded_kind}' or not newline or not separator:
+                    raise ValueError(f'Invalid {self.operation} section: {step}')
+                raw = self._decode_packet(payload, step)
+                if retained:
+                    stderr, sep, encoded_output = raw.rpartition('\n')
+                    if not sep or data:
+                        raise ValueError(f'Invalid {self.operation} retained section: {step}')
+                    data, sep, code = self._decode_packet(encoded_output, step).rpartition('\n')
+                else:
+                    stderr, sep, code = raw.rpartition('\n')
+                if not sep:
+                    raise ValueError(f'Missing {self.operation} section exit code: {step}')
+            else:
+                match = re.fullmatch(re.escape(step) + r' RC (.*)', trailer)
+                if header != step + ' OUT' or not newline or not match:
+                    raise ValueError(f'Invalid {self.operation} section: {step}')
+                code = match[1]
+            if not re.fullmatch(r'(0|[1-9][0-9]{0,2})', code) or int(code) > 255:
+                raise ValueError(f'Invalid {self.operation} section exit code: {step}')
+            results[step] = (int(code), data, stderr)
         return results
 
+    def _decode_packet(self, payload, step):
+        if re.fullmatch(r'[A-Za-z0-9+/=\n]+', payload):
+            try:
+                return b64decode(payload.replace('\n', ''), validate=True).decode('utf-8', errors='surrogateescape')
+            except ValueError as exc:
+                raise ValueError(f'Invalid {self.operation} section: {step}') from exc
+        raise ValueError(f'Invalid {self.operation} section: {step}')
 
-def _probe_batch(operation, steps, setup=()):
+
+def _probe_batch(operation, steps, setup=(), *, framed=False, text_overrides=None, retain=(), timeout=60):
     nonce = secrets.token_hex(8)
     tag = 'AG_' + nonce
     lines = [f"printf '{tag} BEGIN\\n'", *setup]
+    if framed:
+        lines.append('exec 3>&1')
     for name, command in steps.items():
-        lines += [f"printf '{tag} {name} OUT\\n'", command,
-                  f"printf '\\n{tag} {name} RC %d\\n' \"$?\""]
+        if not framed:
+            lines += [f"printf '{tag} {name} OUT\\n'", command,
+                      f"printf '\\n{tag} {name} RC %d\\n' \"$?\""]
+            continue
+        text = (text_overrides or {}).get(name, command.text)
+        # Parse each fixed body outside the command substitution. Some POSIX
+        # shells misparse case-pattern ')' nested inside its compound pipeline.
+        lines += [f'ag_probe_step() {{\n{text}\n}}', f"printf '{tag} {name} OUT\\n'"]
+        if name in retain:
+            # Keep both byte streams separate. FD 4 carries stderr to the
+            # outer encoder. The last line inside that packet is the encoded
+            # stdout and exit code, available to subsequent fixed steps.
+            lines += [r"""ag_packet=$(
+    {
+        ag_encoded=$(
+            {
+                (ag_probe_step) 2>&4
+                printf '\n%d' "$?"
+            } | base64
+        ) || exit 1
+        printf '\n'
+        printf '%s' "$ag_encoded" | tr -d '\n'
+    } 4>&1 | base64
+) || exit 1""",
+                      f'ag_{name}_packet=$ag_packet',
+                      f"printf '\\n{tag} {name} BOTH64\\n%s\\n' \"$ag_packet\""]
+        else:
+            # Stream stdout directly, including malformed bytes. Only base64
+            # is stored in shell variables, never the receipt or job text.
+            lines += [r"""ag_packet=$(
+    {
+        (ag_probe_step) 2>&1 >&3
+        printf '\n%d' "$?"
+    } | base64
+) || exit 1""",
+                      f"printf '\\n{tag} {name} ERR64\\n%s\\n' \"$ag_packet\""]
     lines.append(f"printf '{tag} END\\n'")
-    return ProbeBatch(operation, 'sh -c ' + quote('\n'.join(lines)), nonce=nonce, steps=tuple(steps))
+    return ProbeBatch(operation, 'sh -c ' + quote('\n'.join(lines)), timeout,
+                      nonce=nonce, steps=tuple(steps), capture_stderr=framed,
+                      encoded_output=tuple(retain), commands=tuple(steps.values()) if framed else ())
 
 
 def path_checks(path):
@@ -312,13 +386,20 @@ def cancel(job):
     return Command('cancel', 'qdel ' + quote(job_id(job)))
 
 
-def _observation(cfg, manifest, mode, names):
+def _observation_runtime():
     from ag.observation_remote import SCRIPT
+    return f'python3 -I -S -B -c {quote(SCRIPT)}'
+
+
+def _observation_args(cfg, manifest, mode, names):
     directory = attempt_dir(cfg, manifest)
-    arguments = ' '.join(quote(filename(name)) for name in names)
+    return ' '.join([mode, quote(directory), *(quote(filename(name)) for name in names)])
+
+
+def _observation(cfg, manifest, mode, names):
     # No installation, arbitrary shell input, procfs or weaker fallback.
-    text = (f'if ag_python=$(command -v python3); then python3 -I -S -B -c {quote(SCRIPT)} '
-            f'{mode} {quote(directory)} {arguments}; else '
+    args = _observation_args(cfg, manifest, mode, names)
+    text = (f'if command -v python3 >/dev/null; then {_observation_runtime()} {args}; else '
             "printf 'observation runtime PYTHON_MISSING\\n' >&2; exit 1; fi")
     if len(text.encode()) >= 64 * 1024:
         raise ValueError('Observation command exceeds 64 KiB; shorten configured path')
@@ -369,25 +450,32 @@ def output_observation(cfg, manifest):
                    _observation(cfg, manifest, 'output', output_names(manifest)))
 
 
-def incomplete_output_observation(cfg, manifest, name):
-    """Strict, read-only presence check for one declared output.
+def _incomplete_output_text(directory, name, *, hashed=False):
+    p = directory + '/' + filename(name)
+    q, parent = quote(p), quote(directory)
+    return (f'{path_checks(p)} && test -d {parent} && test -x {parent} && '
+            f'if test -e {q}; then test -f {q} && test -r {q} && '
+            f"stat -c '%s %y' -- {q}" + (f' && sha256sum -- {q}' if hashed else '') + '; else '
+            f"test ! -L {q} && test -d {parent} && test -x {parent} && printf 'absent\\n'; fi")
 
-    T47: test ! -e alone mistakes an inaccessible parent for a missing file.
-    Keep the existing status observer unchanged; reuse its read-only operation
-    category, not its weaker absence test. Nonzero means unverifiable.
-    """
+
+def incomplete_output_observation(cfg, manifest, name):
+    """Nonzero means unverifiable; do not mistake an inaccessible parent for absence."""
     filename(name)
     if name not in output_names(manifest):
         raise ValueError('Expected a declared output filename')
+    return Command('output_observation', _incomplete_output_text(attempt_dir(cfg, manifest), name))
+
+
+def fetch_probes(cfg, manifest, names, *, incomplete=False):
+    names = _upload_names(names)
+    if not names or not set(names).issubset(output_names(manifest)):
+        raise ValueError('Expected declared outputs for fetch verification')
     directory = attempt_dir(cfg, manifest)
-    p = directory + '/' + name
-    q, parent = quote(p), quote(directory)
-    return Command('output_observation',
-                   f'{path_checks(p)} && test -d {parent} && test -x {parent} && '
-                   f'if test -e {q}; then test -f {q} && test -r {q} && '
-                   f"stat -c '%s %y' -- {q}; else "
-                   f"test ! -L {q} && test -d {parent} && test -x {parent} && "
-                   "printf 'absent\\n'; fi")
+    steps = {f'file_{i}': (Command('output_observation', _incomplete_output_text(directory, name, hashed=True))
+                          if incomplete else metadata(cfg, manifest, name))
+             for i, name in enumerate(names)}
+    return _probe_batch('fetch_probes', steps, framed=True)
 
 
 def log_snapshot(cfg, manifest, max_bytes):
@@ -527,6 +615,106 @@ def storage_usage(cfg):
     root = contained(cfg, cfg['remote']['ag_root'])
     # du's default does not follow encountered symlinks; reject root symlinks.
     return Command('storage_usage', f'{path_checks(root)} && test -d {quote(root)} && du -s -k -- {quote(root)}')
+
+
+def _status_queue(cfg, jobs_):
+    slurm = scheduler_kind(cfg) == 'slurm'
+    if len(jobs_) == 1:
+        return slurm_jobs(jobs_[0]) if slurm else jobs(jobs_[0])
+    if slurm:
+        selector = ','.join(slurm_job_id(job) for job in jobs_)
+        return Command('slurm_jobs', f"squeue -h -j {selector} -r --local -o '%i|%.200j|%.64u|%T|%C|%M|%P'")
+    selector = ' '.join(quote(job_id(job)) for job in jobs_)
+    return Command('jobs', 'qstat -f ' + selector)
+
+
+def status_probes(cfg, observations):
+    if not observations:
+        raise ValueError('Status requires at least one bound Attempt')
+    slurm = scheduler_kind(cfg) == 'slurm'
+    steps = {'identity': identity()} if slurm else {}
+    text = {}
+    for i, (manifest, _) in enumerate(observations):
+        for section, name in (('start', 'ag-start.json'), ('exit', 'ag-exit.json')):
+            key = f'{section}_{i}'
+            steps[key] = receipt(cfg, manifest, name)
+            text[key] = 'ag_observe ' + _observation_args(cfg, manifest, 'receipt', [name])
+    steps['queue'] = _status_queue(cfg, [job for _, job in observations])
+    if slurm:
+        setup_accounting = r"""ag_queue_is_absent() {
+    ag_encoded=$(printf '%s\n' "$ag_queue_packet" | base64 -d | tail -n 1)
+    ag_code=$(printf '%s\n' "$ag_encoded" | base64 -d | tail -n 1)
+    case "$ag_code" in
+        (0) test "$ag_encoded" = "$(printf '\n0' | base64)";;
+        (255|'') return 1;;
+        (*) test "$1" -eq 1 && {
+            printf '%s\n' "$ag_queue_packet" | base64 -d | grep -Fq 'Invalid job id specified'
+        };;
+    esac
+}"""
+        for i, (_, job) in enumerate(observations):
+            key = f'accounting_{i}'
+            steps[key] = slurm_accounting(job)
+            # Only proven absence starts an accounting query. A successful
+            # mixed queue provides active rows; unobserved IDs in that mixed
+            # result are rechecked using their exact selector.
+            text[key] = f'if ag_queue_is_absent {len(observations)}; then {steps[key].text}; fi'
+    for i, (manifest, _) in enumerate(observations):
+        key = f'output_{i}'
+        steps[key] = output_observation(cfg, manifest)
+        text[key] = 'ag_observe ' + _observation_args(cfg, manifest, 'output', output_names(manifest))
+    setup = ('ag_observe() { if command -v python3 >/dev/null; then '
+             + _observation_runtime() + ' "$@"; else '
+             "printf 'observation runtime PYTHON_MISSING\\n' >&2; return 1; fi; }",)
+    if slurm:
+        setup += (setup_accounting,)
+    return _probe_batch('status_probes', steps, setup, framed=True,
+                        text_overrides=text, retain=('queue',) if slurm else ())
+
+
+def monitor_probes(cfg, username, *, own=False, storage_timeout=None):
+    overrides = {}
+    if scheduler_kind(cfg) == 'pbs':
+        steps = {'jobs': jobs(), 'queues': queues(), 'nodes': nodes()}
+        if own:
+            steps['own_jobs'] = pbs_own_jobs()
+            overrides['own_jobs'] = '(\n' + steps['own_jobs'].text + '\n)'
+    else:
+        steps = {'jobs': slurm_jobs(user=username)}
+        partition = cfg.get('partition')
+        if partition:
+            steps.update(partition_jobs=slurm_partition_jobs(partition),
+                         partition_hardware=slurm_partition_hardware(partition),
+                         partition_allocmem=slurm_partition_allocmem(partition),
+                         nodes=slurm_partition_nodes(partition))
+    # Scope tool stalls to optional evidence, as with independent calls.
+    # The transport still treats loss of the shared SSH response as a whole
+    # batch failure, regardless of how many tools printed rows first.
+    setup = ('''ag_monitor_limit() {
+    ag_seconds=$1
+    shift
+    if command -v timeout >/dev/null; then
+        timeout -k 5 "$ag_seconds" "$@"
+    else
+        "$@"
+    fi
+}''',)
+    limit = 65  # Allow framing and checked return after the required queries.
+    for name in ('nodes', 'partition_jobs', 'partition_hardware', 'partition_allocmem'):
+        if name in steps:
+            command = steps[name]
+            overrides[name] = f'ag_monitor_limit {command.timeout} {command.text}'
+            limit += command.timeout + 5
+    if storage_timeout is not None:
+        if type(storage_timeout) is not int or storage_timeout < 1:
+            raise ValueError('Invalid storage timeout')
+        root = contained(cfg, cfg['remote']['ag_root'])
+        # Localize timeout/unsupported timeout to the optional storage section.
+        steps['storage'] = Command('storage_usage', storage_usage(cfg).text, storage_timeout)
+        overrides['storage'] = (f'{path_checks(root)} && test -d {quote(root)} && '
+                                f'ag_monitor_limit {storage_timeout} du -s -k -- {quote(root)}')
+        limit += storage_timeout + 5
+    return _probe_batch('monitor_probes', steps, setup, framed=True, text_overrides=overrides, timeout=limit)
 
 
 def pbs_evidence_version():

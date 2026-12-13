@@ -93,7 +93,8 @@ def test_approval_submission_and_audit(cfg, prepared, tmp_path, capsys, batch):
         assert saved['method'] == 'approval' and saved['quote'] == QUOTE
         assert saved['approval_id'] == value['id'] and saved['record_sha256'] == approval.digest(value)
         archive = json.loads((path / 'submission-summary.json').read_text())
-        assert archive['summary'].strip() == stderr.strip()
+        assert archive['summary'].startswith(stderr.strip() + '\n')
+        assert attempt.read_manifest(path)['bundle_sha256'] in archive['summary']
         assert archive['authorization'] == saved
         assert path.name in stderr
         assert (path / '.submit-claim').exists()

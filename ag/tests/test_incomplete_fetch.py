@@ -59,9 +59,13 @@ class IncompleteFake:
         self.after_download = lambda: None
 
     def run(self, command):
-        self.calls.append(command)
+        from test_core import fixture_batch
         if self.failure == command.operation:
+            self.calls.append(command)
             return Result(255, stderr='synthetic connection failure')
+        if isinstance(command, remote.ProbeBatch) and command.capture_stderr:
+            return fixture_batch(command, self.run, self.calls)
+        self.calls.append(command)
         if command.operation == 'output_observation':
             if 'ag_meta=' in command.text:
                 data = self.files[remote.output_names(self.manifest)[0]]
@@ -70,7 +74,13 @@ class IncompleteFake:
                 name = next(n for n in remote.output_names(self.manifest)
                             if ('/' + n) in command.text)
                 data = self.files.get(name)
-                return Result(stdout='absent\n' if data is None else f'{len(data)} {MTIME}\n')
+                if data is None:
+                    return Result(stdout='absent\n')
+                output = f'{len(data)} {MTIME}\n'
+                if 'sha256sum -- ' in command.text:
+                    path = shlex.split(command.text.partition('sha256sum -- ')[2].partition('; else')[0])[0]
+                    output += f'{sha256(data).hexdigest()}  {path}\n'
+                return Result(stdout=output)
             return Result(stdout=''.join(
                 f'{name} absent\n' if name not in self.files else f'{name} {len(self.files[name])} {MTIME}\n'
                 for name in remote.output_names(self.manifest)))
@@ -213,7 +223,7 @@ def test_no_publication_on_download_failure(cfg, interrupted, failure):
     elif failure == 'appear':
         fake.after_download = lambda: fake.files.update({'job.pbs.out': b'new'})
     elif failure == 'ssh':
-        fake.after_download = lambda: setattr(fake, 'failure', 'metadata')
+        fake.after_download = lambda: setattr(fake, 'failure', 'fetch_probes')
     elif failure == 'active':
         fake.after_download = lambda: setattr(fake, 'queue', Result(stdout=job_text(manifest, state_='R')))
     else:
@@ -290,10 +300,10 @@ def test_slurm_refuses_without_terminal_evidence(multi, slurm_finished, failure)
 def test_local_collision_rolls_back_own_links_keeps_stage(cfg, interrupted, monkeypatch):
     path, _, fake = interrupted
     original = fetch.os.link
-    def collide(source, target):
+    def collide(source, target, **options):
         if Path(target).name.startswith('fetch-incomplete-'):
             raise FileExistsError('synthetic record collision')
-        return original(source, target)
+        return original(source, target, **options)
     monkeypatch.setattr(fetch.os, 'link', collide)
     with pytest.raises(FileExistsError):
         fetch.fetch(cfg, path, fake, incomplete=True)
@@ -350,7 +360,7 @@ def test_strict_command_present_gnu_stat(cfg, prepared):
     fake = type('Local', (), {'run': lambda self, command: Result(*(
         lambda p: (p.returncode, p.stdout, p.stderr))(
         subprocess.run(['sh', '-c', command.text], capture_output=True, text=True)))})()
-    observed = fetch._presence(cfg, manifest, fake)
+    observed = fetch._presence(fetch._remote_outputs(cfg, manifest, fake, incomplete=True))
     assert observed['water.log']['size'] == 5 and observed['job.pbs.out'] is None
 
 
@@ -614,6 +624,12 @@ def test_slurm_exact_query_ssh_failure_never_retries(multi, slurm_finished, monk
     path, manifest, fake = slurm_finished
     selected = config.for_manifest(multi, manifest)
     commands = []
+    names = remote.output_names(manifest)
+    probe = remote.fetch_probes(selected, manifest, names, incomplete=True)
+    def make_probe(cfg, m, outputs, *, incomplete):
+        assert (cfg, m, outputs, incomplete) == (selected, manifest, names, True)
+        return probe
+    monkeypatch.setattr(remote, 'fetch_probes', make_probe)
     def execute(self, argv, timeout):
         command = argv[-1]
         commands.append(command)
@@ -623,16 +639,15 @@ def test_slurm_exact_query_ssh_failure_never_retries(multi, slurm_finished, monk
             return Result(255, stderr='Invalid job id specified')
         if command == remote.identity().text:
             return Result(stdout='fixture\n')
-        for name in remote.output_names(manifest):
-            if command == remote.incomplete_output_observation(selected, manifest, name).text:
-                return fake.run(remote.incomplete_output_observation(selected, manifest, name))
+        if command == probe.text:
+            return fake.run(probe)
         pytest.fail('unexpected command after failed exact query')
     monkeypatch.setattr(SSHTransport, '_execute', execute)
     monkeypatch.setattr('ag.transport.time.sleep', lambda *a: pytest.fail('must not retry'))
     before = (path / 'status.json').read_bytes()
     with pytest.raises(TransportError):
         fetch.fetch(multi, path, SSHTransport(selected, read_only=True), incomplete=True)
-    assert commands.count(remote.slurm_jobs('123').text) == 1
+    assert commands == [probe.text, remote.identity().text, remote.slurm_jobs('123').text]
     assert remote.slurm_accounting('123').text not in commands
     assert (path / 'status.json').read_bytes() == before
     assert_unpublished(path)
@@ -738,7 +753,7 @@ def test_cancelled_rechecks_end_evidence_and_hashes(cancelled, failure, late):
             fake.queue = Result(stdout=job_text(manifest, state_='R'))
             fake.slurm_queue = Result(stdout=f"123|{manifest['attempt_id']}|fixture|RUNNING|8|00:00|fixture\n")
         elif failure == 'ssh':
-            fake.failure = 'metadata' if late else 'receipt'
+            fake.failure = 'fetch_probes' if late else 'receipt'
         elif failure == 'hash':
             if late:
                 fake.files['water.log'] = b'x' * len(fake.files['water.log'])

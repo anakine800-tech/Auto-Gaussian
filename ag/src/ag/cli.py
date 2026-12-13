@@ -1,8 +1,9 @@
 """ag command line, with optional T2/T5 subcommand registration."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import sys
 from ag import __version__
@@ -10,7 +11,7 @@ from ag.config import load_config, select_cluster, for_manifest, RESOURCE_TIERS
 
 
 CONFIG_COMMANDS = ('pbs-retirement', 'init', 'prepare', 'approve', 'approve-cancel', 'submit', 'status', 'fetch', 'snapshot',
-                   'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes')
+                   'cancel', 'list', 'doctor', 'monitor', 'review', 'clusters', 'nodes', 'overview', 'backlog', 'timings')
 
 
 def autonomous_args(args):
@@ -114,11 +115,167 @@ class ObservationTransport:
         raise ValueError('Observation cannot upload remote files')
 
 
+def _approve(cfg, args, approval):
+    scoped = (args.cluster, args.template, args.max_cores_per_job, args.max_walltime, args.max_attempts)
+    if not args.range:
+        if any(option is not None for option in scoped) or args.allowed_node or args.allow_relaxed:
+            raise ValueError('Scope options require --range')
+        return approval.create(cfg, args.study, args.attempt, args.quote, args.hours)
+    nodes = {}
+    for item in args.allowed_node:
+        cluster, separator, node = item.partition(':')
+        if not separator or not cluster or not node:
+            raise ValueError('--allowed-node requires CLUSTER:NODE')
+        nodes.setdefault(cluster, []).append(node)
+    return approval.create_range(cfg, args.study, args.quote, clusters=args.cluster, templates=args.template,
+                                 max_cores_per_job=args.max_cores_per_job, max_walltime=args.max_walltime,
+                                 max_attempts=args.max_attempts, allowed_nodes=nodes or None,
+                                 allow_relaxed=args.allow_relaxed, hours=args.hours)
+
+
+def _observation_options(transport, observation):
+    if observation is None:
+        return transport, {}
+    if 'check' in observation:
+        transport = ObservationTransport(transport, observation['check'])
+    return transport, {'publication': observation['publication']}
+
+
+def _item_error(id_, exc):
+    return dict(attempt_id=id_, error=str(exc), cli_exit_code=(
+        1 if isinstance(exc, (ValueError, FileExistsError)) else 2))
+
+
+def _status_command(cfg, args, make_transport):
+    from ag import attempt, cancel, status
+    from ag.config import scheduler_kind
+
+    ids = getattr(args, 'ids', None)
+    id_ = getattr(args, 'id', None)
+    ids = ids or ([id_] if id_ else [])
+    if ids and args.study:
+        raise ValueError('Use an Attempt ID or --study, not both')
+    ids = ids or [row['attempt_id'] for row in attempt.all_attempts(cfg, args.study)]
+    results = [None] * len(ids)
+
+    def observe(index, path, selected, observation, prefetched=None):
+        transport = make_transport(selected, read_only=True)
+        transport, options = _observation_options(transport, observation)
+        transport = status.StatusQueueTransport(transport)
+        if prefetched is not None:
+            options['prefetched'] = prefetched
+        result = cancel.observe_status(selected, path, transport, **options)
+        results[index] = dict(attempt_id=ids[index], **result)
+
+    def collect_error(index, exc):
+        if len(ids) == 1:
+            raise exc
+        results[index] = _item_error(ids[index], exc)
+
+    # A claimed Attempt must enter the T251 lock before its exact queue query.
+    # Lease-bound observations retain their existing per-operation checks.
+    share = len(ids) > 1 and not any(getattr(args, key, None) for key in ('run', 'token', 'plan_sha256'))
+    groups = {}
+    for index, id_ in enumerate(ids):
+        try:
+            path = attempt.find(cfg, id_)
+            selected = for_manifest(cfg, attempt.read_manifest(path))
+            if (share and not os.path.lexists(path / '.cancel-claim')
+                    and not os.path.lexists(path.parent.parent / 'autonomy')):
+                kind = scheduler_kind(selected)
+                manifest, current, job = attempt.local_record(path, selected['_cluster'], kind)
+                if (job is not None and status.can_share(current, kind)
+                        and current.get('node_placement', {}).get('state') != 'mismatch'):
+                    groups.setdefault(selected['_cluster'], []).append((index, path, selected, manifest, current, job))
+                    continue
+            with observation_context(args, path, action='observe') as observation:
+                observe(index, path, selected, observation)
+        except (ValueError, OSError, KeyError) as exc:
+            collect_error(index, exc)
+
+    for group in groups.values():
+        with ExitStack() as stack:
+            ready = []
+            for index, path, selected, manifest, current, job in group:
+                try:
+                    observation = stack.enter_context(observation_context(args, path, action='observe'))
+                    ready.append((index, path, selected, manifest, current, job, observation))
+                except (ValueError, OSError, KeyError) as exc:
+                    collect_error(index, exc)
+            queues = {}
+            if len(ready) > 1 and len({item[5] for item in ready}) == len(ready):
+                transport = make_transport(ready[0][2], read_only=True)
+                if hasattr(transport, 'record_to'):
+                    transport.record_to([item[1] for item in ready if item[6] is None])
+                try:
+                    queues = status.probe_status(ready[0][2], [(item[3], item[5]) for item in ready], transport)
+                except ValueError:
+                    # Discard a damaged envelope. An exact new read may isolate
+                    # malformed bytes specific to a different job.
+                    pass
+                except (OSError, KeyError) as exc:
+                    for index, *_ in ready:
+                        collect_error(index, exc)
+                    continue
+            for index, path, selected, manifest, current, job, observation in ready:
+                prefetched = (manifest, current, queues[job]) if job in queues else None
+                try:
+                    observe(index, path, selected, observation, prefetched=prefetched)
+                except (ValueError, OSError, KeyError) as exc:
+                    collect_error(index, exc)
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        print(status.format_status(results))
+    return max((row.get('cli_exit_code', 3 if row.get('state') == 'unknown' else 0) for row in results), default=0)
+
+
+def _fetch_command(cfg, args, make_transport, real_transport_type):
+    from ag import attempt, fetch
+
+    results = []
+    ids = getattr(args, 'ids', None) or [args.id]
+    incomplete = getattr(args, 'incomplete', False)
+    no_facts = getattr(args, 'no_facts', False)
+    for id_ in ids:
+        try:
+            path = attempt.find(cfg, id_)
+            manifest = attempt.read_manifest(path)
+            selected = for_manifest(cfg, manifest)
+            transport = make_transport(selected, read_only=True)
+            with observation_context(args, path, action='fetch') as observation:
+                # Preserve first-failure stop even when the observation
+                # wrapper hides the concrete SSH transport.
+                if incomplete and isinstance(transport, real_transport_type):
+                    transport = fetch._IncompleteSSHTransport(selected)
+                transport, options = _observation_options(transport, observation)
+                result = fetch.fetch(selected, path, transport, add_missing=args.add_missing,
+                                     incomplete=incomplete, **options)
+                skip = ('add-missing' if args.add_missing else
+                        'no-facts' if no_facts else
+                        'checkpoint-conversion' if manifest['template'] == 'formchk' else None)
+                result['facts'] = fetch.auto_facts(path, skip=skip, **options)
+            results.append(result)
+        except (ValueError, OSError, KeyError) as exc:
+            if len(ids) == 1:
+                raise
+            results.append(_item_error(id_, exc))
+    print(json.dumps(results[0] if len(ids) == 1 else results, ensure_ascii=False, indent=2))
+    return max((row.get('cli_exit_code', 0) for row in results), default=0)
+
+
 def core_command(args):
-    from ag import approval, attempt, cancel, doctor, fetch, snapshot, status, study, submit
+    from ag import approval, attempt, cancel, doctor, snapshot, study, submit
     from ag.transport import SSHTransport, _SSH_TRANSPORT_TYPE
     cfg = args.config
     command = args.command
+    if command == 'status':
+        return _status_command(cfg, args, SSHTransport)
+    if command == 'fetch':
+        return _fetch_command(cfg, args, SSHTransport, _SSH_TRANSPORT_TYPE)
+    if command in ('backlog', 'timings'):
+        from ag.backlog import run
+        return run(cfg, args)
     if command == 'monitor':
         from ag.monitor import run, retry
         if args.retry is not None:
@@ -136,6 +293,9 @@ def core_command(args):
     if command == 'clusters':
         from ag.clusters import describe
         result = describe(cfg, verify_studies_root=args.verify_studies_root)
+    elif command == 'overview':
+        from ag.overview import summarize
+        result = summarize(cfg, args.study)
     elif command == 'nodes':
         from ag.node_targeting import candidates
         result = candidates(cfg, args.cluster, live=args.live)
@@ -146,7 +306,7 @@ def core_command(args):
     elif command == 'init':
         result = study.init(cfg, args.directory)
     elif command == 'approve':
-        result = approval.create(cfg, args.study, args.attempt, args.quote, args.hours)
+        result = _approve(cfg, args, approval)
     elif command == 'approve-cancel':
         if len(args.attempt) != 1:
             raise ValueError('approve-cancel requires exactly one --attempt')
@@ -162,10 +322,12 @@ def core_command(args):
             params[key] = value
         result = attempt.prepare(cfg, study_name=args.study, template=args.template,
                                  autonomous=autonomous_args(args),
-                                 input_path=args.input, tier=args.tier, walltime=args.walltime,
+                                 input_path=args.input, tier=args.tier, cores=args.cores, mem_gb=args.mem_gb,
+                                 walltime=args.walltime,
                                  label=args.label, params=params, method_basis=args.method_basis,
                                  constraints=args.constraints, cluster=args.cluster, card=args.card,
                                  target_node=args.target_node, node_fraction=args.node_fraction,
+                                 allow_queue=args.allow_queue, replacement_of=args.replacement_of,
                                  relaxed_input=args.relaxed_input, include_files=args.include_file,
                                  parent_chk=args.parent_chk, analysis=args.analysis, grid=args.grid, fragments=args.fragments,
                                  parents=[dict(attempt_id=p, relation=r) for p, r in zip(args.parent, args.relation)])
@@ -181,33 +343,18 @@ def core_command(args):
         elif command == 'snapshot':
             path = snapshot.find(cfg, args.id, args.study)
             cfg = for_manifest(cfg, attempt.read_manifest(path))
-        elif command in ('fetch', 'cancel'):
+        elif command == 'cancel':
             cfg = for_manifest(cfg, attempt.read_manifest(attempt.find(cfg, args.id)))
         elif command == 'submit':
             cfg = submit.preflight(cfg, args.ids)
-        transport = None if command == 'status' else SSHTransport(cfg, read_only=command in ('doctor', 'fetch', 'snapshot'))
+        transport = SSHTransport(cfg, read_only=command in ('doctor', 'snapshot'))
         if command == 'doctor':
             result = doctor.doctor(cfg, transport)
             result['approval_policies'] = cfg.get('approval', {}).get('policies', {})
         elif command == 'submit':
             result = submit.submit(cfg, args.ids, transport, approval_id=args.approval,
-                                   policy_name=args.policy, autonomous=autonomous_args(args))
-        elif command == 'status':
-            if args.id and args.study:
-                raise ValueError('Use an Attempt ID or --study, not both')
-            ids = [args.id] if args.id else [a['attempt_id'] for a in attempt.all_attempts(cfg, args.study)]
-            result = []
-            for id_ in ids:
-                path = attempt.find(cfg, id_)
-                selected = for_manifest(cfg, attempt.read_manifest(path))
-                transport = SSHTransport(selected, read_only=True)
-                with observation_context(args, path, action='observe') as observation:
-                    options = {}
-                    if observation is not None:
-                        if 'check' in observation:
-                            transport = ObservationTransport(transport, observation['check'])
-                        options['publication'] = observation['publication']
-                    result.append(dict(attempt_id=id_, **status.check(selected, path, transport, **options)))
+                                   policy_name=args.policy, autonomous=autonomous_args(args),
+                                   wait_reason=getattr(args, 'wait_reason', None))
         elif command == 'snapshot':
             with observation_context(args, path, action='observe') as observation:
                 options = {}
@@ -216,38 +363,15 @@ def core_command(args):
                         transport = ObservationTransport(transport, observation['check'])
                     options['publication'] = observation['publication']
                 result = snapshot.capture(cfg, path, transport, max_bytes=args.max_bytes, **options)
-        elif command == 'fetch':
-            path = attempt.find(cfg, args.id)
-            with observation_context(args, path, action='fetch') as observation:
-                options = {}
-                if observation is not None:
-                    # Preserve incomplete-fetch's first-failure stop before
-                    # the observation proxy hides the concrete SSH type.
-                    if getattr(args, 'incomplete', False) and isinstance(transport, _SSH_TRANSPORT_TYPE):
-                        transport = fetch._IncompleteSSHTransport(cfg)
-                    if 'check' in observation:
-                        transport = ObservationTransport(transport, observation['check'])
-                    options['publication'] = observation['publication']
-                result = fetch.fetch(cfg, path, transport,
-                                     add_missing=args.add_missing, incomplete=getattr(args, 'incomplete', False), **options)
-                skip = ('add-missing' if args.add_missing else
-                        'no-facts' if getattr(args, 'no_facts', False) else None)
-                if skip is None and attempt.read_manifest(path)['template'] == 'formchk':
-                    skip = 'checkpoint-conversion'
-                result['facts'] = fetch.auto_facts(path, skip=skip, **options)
         else:
             result = cancel.cancel(cfg, attempt.find(cfg, args.id), transport,
                                    approval_id=args.approval, policy_name=args.policy)
-    if command == 'status' and not args.json:
-        print(status.format_status(result))
-    elif command == 'snapshot' and not args.json:
+    if command == 'snapshot' and not args.json:
         print(snapshot.format_snapshot(result))
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     if command == 'doctor' and result.get('ok') is False:
         return 2
-    if command == 'status' and any(r['state'] == 'unknown' for r in result):
-        return 3
     return 0
 
 
@@ -330,10 +454,15 @@ def register(subparsers):
             p.add_argument('--fragments', help='Multiwfn: fragment,atoms (2–4); gaussian-cp: fragment,atoms,charge,multiplicity (exactly 2)')
             p.add_argument('--card', help='Recipe name; capture its text, Skills Git commit and dirty state')
             p.add_argument('--constraints', help='xTB/CREST xcontrol file, bundled as constraints.inp')
-            p.add_argument('--target-node', help='Explicit PBS node; no automatic selection')
-            p.add_argument('--node-fraction', choices=('1/2', '1/4', '1'))
+            p.add_argument('--target-node', help='Exact PBS or Slurm node; no automatic selection')
+            p.add_argument('--node-fraction', choices=('1/2', '1/4', '1'), help='PBS CPU fraction')
+            p.add_argument('--allow-queue', action='store_true',
+                           help='Permit a named PBS request to queue when current node resources are occupied')
             p.add_argument('--tier', choices=RESOURCE_TIERS,
-                           help='Resource tier; omit only when the selected cluster configures resources.default_tier')
+                           help='Base tier; omit if both resources are given or the entry has a default tier')
+            p.add_argument('--cores', type=int, help='Override the scheduler CPU request')
+            p.add_argument('--mem-gb', type=int, help='Override the scheduler memory request in GiB')
+            p.add_argument('--replacement-of', metavar='ATTEMPT_ID', help='Link to an existing Attempt in this study')
             p.add_argument('--walltime', required=True)
             p.add_argument('--label', required=True)
             p.add_argument('--method-basis', required=True,
@@ -344,16 +473,30 @@ def register(subparsers):
                            'FormChk also accepts a verified cancelled parent')
             p.add_argument('--relation', action='append', default=[])
             p.add_argument('--param', action='append', default=[], help='Template option, e.g. --param=--gfn=2 or --param=--quick')
+        elif name == 'overview':
+            p.add_argument('--study', help='Limit the local study and lock summary to one study')
         elif name in ('approve', 'approve-cancel'):
             p.add_argument('--study', required=True)
-            p.add_argument('--attempt', action='append', required=True,
-                           help='Single Attempt ID' if name == 'approve-cancel' else None)
             p.add_argument('--quote', required=True, help='Verbatim explicit approval from the human in this study conversation')
             p.add_argument('--hours', type=float, default=24, help='Validity in hours, positive and at most 24')
+            if name == 'approve':
+                kind = p.add_mutually_exclusive_group(required=True)
+                kind.add_argument('--attempt', action='append')
+                kind.add_argument('--range', action='store_true', help='Approve a scope for future manual submissions')
+                p.add_argument('--cluster', action='append', help='Allowed configured cluster, repeatable')
+                p.add_argument('--template', action='append', help='Allowed program template, repeatable')
+                p.add_argument('--max-cores-per-job', type=int)
+                p.add_argument('--max-walltime')
+                p.add_argument('--max-attempts', type=int)
+                p.add_argument('--allowed-node', action='append', default=[], metavar='CLUSTER:NODE')
+                p.add_argument('--allow-relaxed', action='store_true')
+            else:
+                p.add_argument('--attempt', action='append', required=True, help='Single Attempt ID')
         elif name == 'submit':
             p.add_argument('ids', nargs='+')
+            p.add_argument('--wait-reason', help='Record the known reason for delay before dispatch')
             authorization = p.add_mutually_exclusive_group()
-            authorization.add_argument('--approval', help='Single-use approval ID in the same study')
+            authorization.add_argument('--approval', help='One-time or range approval ID in the same study')
             authorization.add_argument('--policy', help='Explicit machine-local approval policy name')
         elif name == 'snapshot':
             from ag.snapshot import DEFAULT_MAX_BYTES
@@ -367,7 +510,7 @@ def register(subparsers):
             authorization.add_argument('--approval', help='Single-use cancel approval for this Attempt')
             authorization.add_argument('--policy', help='Explicit machine-local cancel policy name')
         elif name == 'fetch':
-            p.add_argument('id')
+            p.add_argument('ids', nargs='+', metavar='ID')
             p.add_argument('--no-facts', action='store_true',
                            help='Skip automatic local facts parsing after successful fetch')
             mode = p.add_mutually_exclusive_group()
@@ -375,10 +518,15 @@ def register(subparsers):
                               help='Verify existing outputs and collect only missing files for a fetched Attempt')
             mode.add_argument('--incomplete', action='store_true',
                               help='Read-only fetch of available outputs after verified job termination')
-        elif name in ('status', 'list'):
+        elif name in ('status', 'list', 'backlog', 'timings'):
             p.add_argument('--study')
             if name == 'status':
-                p.add_argument('id', nargs='?')
+                p.add_argument('ids', nargs='*', metavar='ID')
+            if name == 'backlog':
+                p.add_argument('--archived', action='append', default=[], metavar='ID',
+                               help='Explicitly list a historical Attempt outside the active backlog; repeatable')
+                p.add_argument('--needs-successor', action='append', default=[], metavar='ID',
+                               help='Explicitly identify an Attempt that still needs a successor; repeatable')
 
 
 def main(argv=None):
@@ -427,7 +575,8 @@ def main(argv=None):
         if args.command == 'monitor' and args.track and (args.retry is None or not args.json):
             raise ValueError('--track requires --retry and --json')
         if args.command == 'autonomy' or (args.command in CONFIG_COMMANDS and not (args.command == 'review' and args.action == 'manifest')):
-            args.config = load_config(local_only=True) if args.command in ('review', 'approve', 'approve-cancel', 'autonomy') else load_config()
+            args.config = load_config(local_only=True) if args.command in (
+                'review', 'approve', 'approve-cancel', 'autonomy', 'overview', 'backlog', 'timings') else load_config()
             if getattr(args, 'pbs_node_policy', None) is not None:
                 args.config = _invocation_pbs_policy(args, args.config)
         return args.func(args)

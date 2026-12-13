@@ -70,9 +70,11 @@ def test_remaining_slots_admission_and_routing(remaining, monkeypatch, total, us
     if reason:
         assert reason in option['selectable_reason']
         assert any(reason in text for text in advice['clusters'][0]['reasons'])
-        with pytest.raises(ValueError, match=reason):
-            attempt.prepare(cfg, **args)
-        assert not list(Path(cfg['local']['studies_root']).rglob('manifest.json'))
+        manifest = attempt.prepare(cfg, **args)
+        monkeypatch.setattr(confirm, 'confirm', lambda _: True)
+        with pytest.raises(ValueError, match='after confirmation.*' + reason):
+            submit.submit(cfg, [manifest['attempt_id']], fake)
+        assert not (attempt.find(cfg, manifest['attempt_id']) / '.submit-claim').exists()
         return
     assert 'Local policy allows request' in option['selectable_reason']
     if assigned is None:
@@ -150,8 +152,14 @@ def test_remaining_policy_requires_verifiable_evidence(remaining, bad, reason):
     node = next(n for n in node_targeting.candidates(cfg)['nodes'] if n['name'] == 'compute-a')
     option = next(o for o in node['options'] if o['fraction'] == '1/4')
     assert not option['selectable'] and reason in option['selectable_reason']
-    with pytest.raises(ValueError):
-        attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))
+    request = args | dict(node_fraction='1/4')
+    if bad in ('denied', 'offline'):
+        with pytest.raises(ValueError):
+            attempt.prepare(cfg, **request)
+    else:
+        manifest = attempt.prepare(cfg, **request)
+        with pytest.raises(ValueError, match=reason):
+            node_targeting.fresh_check(config.select_cluster(cfg), manifest, fake)
     assert fake.operations().count('submit') == 0
 
 
@@ -245,8 +253,9 @@ def test_owner_proof_with_real_transport_diagnostics(remaining, monkeypatch, std
     else:
         assert 'occupied_queue_account' not in proof and 'occupied_queue_error' in proof
         assert bool(proof.get('occupied_queue_notice')) is (stdout == 'local-error')
+        m = attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))
         with pytest.raises(ValueError, match='reservations' if stdout == 'local-error' else 'login-account'):
-            attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))
+            node_targeting.fresh_check(config.select_cluster(cfg), m, fake)
         assert fake.operations().count('submit') == 0
 
 
@@ -268,12 +277,15 @@ def test_empty_only_queue_verification_with_transport_notice(remaining, monkeypa
     monkeypatch.setattr(fake, 'run', observe)
     publish(cfg, fake)
     request = args | dict(target_node='compute-b')
+    m = attempt.prepare(cfg, **request)
     if extra:
+        selected = config.select_cluster(cfg)
+        command = node_targeting.live_probes(selected, m)
+        sections = {step: fake.probe_reply(command, step) for step in command.steps}
         with pytest.raises(ValueError, match='waiting requests'):
-            attempt.prepare(cfg, **request)
+            node_targeting.fresh_check(selected, m, fake, sections=sections)
         assert fake.operations().count('submit') == 0
     else:
-        m = attempt.prepare(cfg, **request)
         monkeypatch.setattr(confirm, 'confirm', lambda _: True)
         fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {m['pbs_job_name']}\n    job_state = Q\n")
         submit.submit(cfg, [m['attempt_id']], fake)
@@ -307,10 +319,10 @@ def test_older_snapshot_missing_memory_lower_bound(remaining, mode, occupied, re
     assert option['selectable'] is (refusal is None)
     assert (route.suggest(cfg, 'gaussian', 'general')['recommendation'] is not None) is (refusal is None)
     if refusal:
-        with pytest.raises(ValueError, match=refusal):
-            attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))
-    else:
-        assert attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))['cores'] == 24
+        assert refusal in option['selectable_reason']
+    manifest = attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))
+    assert manifest['cores'] == 24
+    node_targeting.fresh_check(config.select_cluster(cfg), manifest, fake)
 
 
 def test_redacted_notice_does_not_cover_later_diagnostics(remaining, monkeypatch):
