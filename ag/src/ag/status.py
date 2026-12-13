@@ -1,5 +1,7 @@
 """Read-only scheduler observations and conservative unknown reconciliation."""
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+import os
 import re
 import json
 import time
@@ -7,7 +9,7 @@ from datetime import datetime, timezone
 from ag import attempt, journal, remote, state, slurm, submission, budget, study
 from ag.config import for_manifest, scheduler_kind, incomplete_observe_interval, PBS_SHORT_OBSERVATION_SECONDS
 from ag.transport import bound_transport
-from ag.transport import require_ok, run_probes, TransportError
+from ag.transport import Result, require_ok, run_probes, TransportError
 
 
 def parse_jobs(text):
@@ -128,7 +130,11 @@ def pbs_inventory(sections, *, jobs_operation='qstat'):
 
 
 def read_receipt(cfg, manifest, transport, name, job_id=None):
-    raw = require_ok(transport.run(remote.receipt(cfg, manifest, name)), 'completion receipt')
+    return _receipt(manifest, name, job_id, transport.run(remote.receipt(cfg, manifest, name)))
+
+
+def _receipt(manifest, name, job_id, result):
+    raw = require_ok(result, 'completion receipt')
     if raw == 'absent\n':
         return None
     if len(raw.encode()) > 4096:
@@ -165,7 +171,11 @@ def read_receipt(cfg, manifest, transport, name, job_id=None):
 
 
 def outputs(cfg, manifest, transport):
-    text = require_ok(transport.run(remote.output_observation(cfg, manifest)), 'output observation')
+    return _outputs(manifest, transport.run(remote.output_observation(cfg, manifest)))
+
+
+def _outputs(manifest, response):
+    text = require_ok(response, 'output observation')
     result = {}
     names = remote.output_names(manifest)
     for line in text.splitlines():
@@ -325,13 +335,114 @@ def _unknown_directory(cfg, manifest, current, evidence, transport, live_names):
     return approval.digest(evidence)
 
 
-def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
+@dataclass(frozen=True)
+class StatusProbe:
+    observed_at: float
+    queue: Result
+    start: Result
+    exit: Result
+    output: Result
+    identity: Result | None = None
+    accounting: Result | None = None
+
+
+class StatusQueueTransport:
+    """Deliver one raw batch result through T251's exact-command observer."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.delivery = None
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+    def for_cluster(self, cfg):
+        self.transport = bound_transport(self.transport, cfg)
+        return self
+
+    def deliver_status_queue(self, command, result, observe):
+        self.delivery = (command, result)
+        try:
+            return observe(command)
+        finally:
+            self.delivery = None
+
+    def run(self, command):
+        if self.delivery is not None and self.delivery[0] == command:
+            _, result = self.delivery
+            self.delivery = None
+            return result
+        return self.transport.run(command)
+
+
+def can_share(current, kind):
+    if kind == 'slurm':
+        return current['state'] in ('submitted', 'running', 'interrupted', 'finished', 'fetched', 'cancelled')
+    return current['state'] in ('submitted', 'running', 'stalled', 'interrupted',
+                                'awaiting_second_observation', 'finished', 'fetched', 'cancelled')
+
+
+def _shared_queue(cfg, entries, result):
+    """Split a successful multi-selector view. Ambiguity requires exact probes."""
+    ids = [job for _, job in entries]
+    if len(ids) == 1:
+        return {ids[0]: result}
+    if result.returncode or (result.stderr and not result.openssh_kex_notice):
+        return {}
+    is_slurm = scheduler_kind(cfg) == 'slurm'
+    rows = {}
+    if is_slurm:
+        blocks = result.stdout.splitlines(keepends=True)
+        row_id = lambda raw: raw.partition('|')[0].strip()
+    else:
+        blocks = re.split(r'(?m)(?=^Job Id:)', result.stdout)
+        row_id = lambda raw: raw.partition('\n')[0].partition(':')[2].strip()
+    for raw in blocks:
+        if not raw.strip():
+            continue
+        job = row_id(raw)
+        if job not in ids:
+            return {}
+        rows[job] = rows.get(job, '') + raw
+    # A Slurm mixed response is sufficient for exact active rows. Probe
+    # unobserved IDs individually unless the shared result is proven empty.
+    return {job: Result(stdout=rows.get(job, '')) for job in ids
+            if job in rows or (is_slurm and result.stdout == '')}
+
+
+def probe_status(cfg, entries, transport):
+    """One fixed remote batch, yielding independent observations by exact ID."""
+    command = remote.status_probes(cfg, entries)
+    if len(command.text.encode()) >= 64 * 1024:
+        if len(entries) == 1:
+            raise ValueError('Status probe exceeds 64 KiB; shorten configured path')
+        middle = len(entries) // 2
+        return {**probe_status(cfg, entries[:middle], transport), **probe_status(cfg, entries[middle:], transport)}
+    raw = run_probes(transport, command)
+    observed_at = time.time()
+    queues = _shared_queue(cfg, entries, raw['queue'])
+    return {job: StatusProbe(observed_at, queues[job], raw[f'start_{i}'], raw[f'exit_{i}'], raw[f'output_{i}'],
+                             raw.get('identity'), raw.get(f'accounting_{i}'))
+            for i, (_, job) in enumerate(entries) if job in queues}
+
+
+def _known_probe(cfg, manifest, current, job, path, transport, prefetched):
+    if prefetched is not None:
+        expected_manifest, expected_current, shared = prefetched
+        if (not os.path.lexists(path / '.cancel-claim')
+                and (manifest, current) == (expected_manifest, expected_current)):
+            return shared
+    return probe_status(cfg, [(manifest, job)], transport)[job]
+
+
+def check(cfg, path, transport, *, publication=None, reconcile_unknown=False, prefetched=None):
     m = attempt.read_manifest(path)
     cfg = for_manifest(cfg, m)
     attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
     transport = bound_transport(transport, cfg)
     if m.get('scheduler') == 'slurm':
-        return check_slurm(cfg, path, transport, m, publication=publication, reconcile_unknown=reconcile_unknown)
+        return check_slurm(cfg, path, transport, m, publication=publication,
+                           reconcile_unknown=reconcile_unknown, prefetched=prefetched)
     if hasattr(transport, 'record_to'):
         transport.record_to([path] if publication is None else [])
     m, current = attempt.read_manifest(path), state.read(path)
@@ -411,13 +522,14 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
                     return state.write(path, 'unknown', unknown_reconciliation=evidence, unknown_directory_idle=idle,
                                        note='No unique scheduler evidence; human review required')
                 return {**current, 'note': 'No unique scheduler evidence; remains unknown. Human review required.'}
-    if current['state'] not in ('submitted', 'running', 'stalled', 'interrupted', 'awaiting_second_observation', 'finished', 'fetched', 'cancelled'):
+    if not can_share(current, 'pbs'):
         with publish():
             return current
     job_id = submission.verified_job(path, m, current)
-    start = read_receipt(cfg, m, transport, 'ag-start.json', job_id)
-    end = read_receipt(cfg, m, transport, 'ag-exit.json', job_id)
-    result = transport.run(remote.jobs(job_id))
+    probe = _known_probe(cfg, m, current, job_id, path, transport, prefetched)
+    start = _receipt(m, 'ag-start.json', job_id, probe.start)
+    end = _receipt(m, 'ag-exit.json', job_id, probe.exit)
+    result = probe.queue
     job = None
     if not result.returncode:
         jobs = parse_jobs(result.stdout)
@@ -445,8 +557,8 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False):
     scheduler = job.get('job_state') if job else None
     details = {'scheduler_state': scheduler, 'scheduler_residue': False,
                'receipts': {'start': start, 'exit': end}, 'cput': job.get('resources_used.cput') if job else None}
-    observed = outputs(cfg, m, transport)
-    now = time.time()
+    observed = _outputs(m, probe.output)
+    now = probe.observed_at
     # T47: retain the first and latest inactive observations, without changing
     # lifecycle classification or the existing 60-second legacy completion rule.
     # A queue reappearance, receipt, or output change resets the stable
@@ -563,6 +675,9 @@ def format_status(results):
 
     lines = []
     for result in results:
+        if 'error' in result:
+            lines.append(f"{result['attempt_id']}: {result['error']}")
+            continue
         lines.append(f"{result['attempt_id']}: {result['state']}")
         if result.get('note'):
             lines.append(f"  {result['note']}")
@@ -587,7 +702,10 @@ def format_status(results):
 
 
 def _slurm_exact_queue(transport, job):
-    result = transport.run(remote.slurm_jobs(job))
+    return _slurm_queue_result(transport.run(remote.slurm_jobs(job)))
+
+
+def _slurm_queue_result(result):
     # Supported missing-job diagnostic is absence, never completion. SSH
     # failure and every other error still fail closed before any binding.
     if result.returncode and result.returncode != 255 and 'Invalid job id specified' in result.stderr:
@@ -595,7 +713,7 @@ def _slurm_exact_queue(transport, job):
     return slurm.parse_queue(require_ok(result, 'squeue exact job'))
 
 
-def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=False):
+def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=False, prefetched=None):
     username = None
     if hasattr(transport, 'record_to'):
         transport.record_to([path] if publication is None else [])
@@ -662,15 +780,48 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
         with publish():
             return current
     job = submission.verified_job(path, m, current)
-    if username is None:
-        username = require_ok(transport.run(remote.identity()), 'identity').strip()
-        remote.slurm_token(username)
-    active = _slurm_exact_queue(transport, job)
+    probe = _known_probe(cfg, m, current, job, path, transport, prefetched)
+    observed_user = require_ok(probe.identity, 'identity').strip()
+    remote.slurm_token(observed_user)
+    if username is not None and username != observed_user:
+        raise ValueError('Slurm account changed during reconciliation')
+    username = observed_user
+    queue, accounting = probe.queue, probe.accounting
+    now = probe.observed_at
+    delivery = getattr(transport, 'deliver_status_queue', None)
+    if delivery is not None:
+        queue = delivery(remote.slurm_jobs(job), queue, transport.run)
+    else:
+        # Direct Python callers of cancel.observe_status can supply a plain
+        # transport. Preserve exact live retry evidence for those callers too.
+        from ag.cancel import _QueueObservation
+        if isinstance(transport, _QueueObservation):
+            queue = transport.run(remote.slurm_jobs(job))
+            now = time.time()
+            if not _slurm_queue_result(queue):
+                accounting = transport.run(remote.slurm_accounting(job))
+    active = _slurm_queue_result(queue)
     if len(active) > 1 or any(j['job_id'] != job or j['name'] != m['attempt_id']
                               or j['owner'] != username for j in active):
         raise ValueError('squeue exact-job identity mismatch')
-    details = dict(scheduler='slurm', cluster=m['cluster'], scheduler_residue=False,
-                   scheduler_observed_at=time.time())
+    details = dict(scheduler='slurm', cluster=m['cluster'], scheduler_residue=False, scheduler_observed_at=now)
+    # A Slurm job remains classified by squeue/sacct. Each remote file
+    # observation can be unknown independently, including on legacy jobs.
+    receipts, errors = {}, []
+    for label, name, result in (('start', 'ag-start.json', probe.start), ('exit', 'ag-exit.json', probe.exit)):
+        try:
+            receipts[label] = _receipt(m, name, job, result)
+        except (ValueError, TransportError):
+            receipts[label] = None
+            errors.append(name)
+    try:
+        observed = _outputs(m, probe.output)
+    except (ValueError, TransportError):
+        details['observation'] = None
+        errors.append('outputs')
+    else:
+        details['observation'] = dict(at=now, outputs=observed, job_id=job)
+    details.update(receipts=receipts, file_observation_errors=errors)
     if active:
         scheduler = active[0]['state']
         target = 'running' if scheduler == 'RUNNING' else 'submitted'
@@ -680,7 +831,7 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
         with publish():
             return state.write(path, target, exit_status=current.get('exit_status'),
                                scheduler_state=scheduler, note='Active Slurm scheduler observation', **details)
-    rows = slurm.parse_accounting(require_ok(transport.run(remote.slurm_accounting(job)), 'sacct exact job'),
+    rows = slurm.parse_accounting(require_ok(accounting, 'sacct exact job'),
                                   job, name=m['attempt_id'], username=username)
     if not rows:
         with publish():

@@ -321,13 +321,24 @@ def test_three_parsers_reject_failure_before_stdout(local_files, kind, scheduler
     def run(command):
         if response == 'lost':
             raise TransportError('synthetic response failure')
-        return Result(code, value, 'observation file-stat EIO' if code else '')
+        if command.operation == 'fetch_probes':
+            from test_core import fixture_batch
+            return fixture_batch(command, run)
+        observed = value
+        if kind == 'incomplete' and response in ('valid', 'valid_nonzero'):
+            from hashlib import sha256
+            assert command.operation == 'output_observation'
+            file = shlex.split(command.text.partition('sha256sum -- ')[2].partition('; else')[0])[0]
+            observed += f'{sha256(b"data").hexdigest()}  {file}\n'
+        return Result(code, observed, 'observation file-stat EIO' if code else '')
 
     fake = SimpleNamespace(run=run)
     def parse():
         if kind == 'receipt':
             return status.read_receipt(cfg, manifest, fake, name, '123' if scheduler == 'slurm' else '123.fixture')
-        return (status.outputs if kind == 'output' else fetch._presence)(cfg, manifest, fake)
+        if kind == 'output':
+            return status.outputs(cfg, manifest, fake)
+        return fetch._presence(fetch._remote_outputs(cfg, manifest, fake, incomplete=True))
     if response in ('valid', 'absent'):
         result = parse()
         if response == 'absent':
@@ -407,7 +418,7 @@ def test_legacy_second_output_failure_keeps_status(cfg, prepared, monkeypatch, t
 def test_slurm_status_does_not_claim_receipt_coverage(multi, tmp_path, monkeypatch):
     path, _, fake = slurm_submitted(multi, tmp_path, monkeypatch)
     assert status.check(multi, path, fake)['state'] == 'finished'
-    assert fake.operations() == ['identity', 'slurm_jobs', 'slurm_accounting']
+    assert fake.operations() == ['status_probes']
 
 
 @pytest.mark.parametrize('cancelled', ['pbs', 'slurm'], indirect=True)
@@ -582,7 +593,7 @@ def test_pbs_status_strict_presence_incomplete_timezone_roundtrip(cancelled, mon
     result = status.check(cfg, path, fake)
     saved = result['incomplete_observations'][-1]['outputs']
     # Real generated strict command invokes GNU stat %y, including timezone.
-    assert fetch._presence(cfg, manifest, fake) == saved
+    assert fetch._presence(fetch._remote_outputs(cfg, manifest, fake, incomplete=True)) == saved
     raw = run_local(remote.incomplete_output_observation(cfg, manifest, 'water.log'), env={'TZ': zone})
     assert raw.stdout == f"{saved['water.log']['size']} {saved['water.log']['mtime']}\n"
     before = (path / 'status.json').read_bytes()

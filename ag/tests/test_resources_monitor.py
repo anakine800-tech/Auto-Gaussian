@@ -300,7 +300,7 @@ def test_storage_hourly_timeout_cache_and_recovery(multi, monkeypatch):
     for offset in (60, 120, 3599):
         Clock.instant = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=offset)
         assert monitor.sample(entry, fake)['ok']
-    assert len([c for c in fake.calls if c.operation == 'storage_usage']) == 1
+    assert sum(c.operation == 'monitor_probes' and 'storage' in c.steps for c in fake.calls) == 1
     original = fake.run
     def fail(command):
         if command.operation == 'storage_usage':
@@ -317,13 +317,13 @@ def test_storage_hourly_timeout_cache_and_recovery(multi, monkeypatch):
     Clock.instant += timedelta(seconds=60)
     cached = monitor.sample(entry, fake)
     assert cached['ok'] and cached['cluster']['storage_error']
-    assert len([c for c in fake.calls if c.operation == 'storage_usage']) == 2
+    assert sum(c.operation == 'monitor_probes' and 'storage' in c.steps for c in fake.calls) == 2
     fake.run = original
     Clock.instant += timedelta(seconds=3540)
     recovered = monitor.sample(entry, fake)
     assert recovered['ok'] and recovered['cluster']['storage_error'] is None
     assert recovered['cluster']['storage_sampled_at'] != first['cluster']['storage_sampled_at']
-    assert len([c for c in fake.calls if c.operation == 'storage_usage']) == 3
+    assert sum(c.operation == 'monitor_probes' and 'storage' in c.steps for c in fake.calls) == 3
 
 
 def test_monitor_transport_timeout_no_retry_and_still_readonly(cfg, monkeypatch):
@@ -608,7 +608,7 @@ def test_changed_control_root_stops_before_migration_or_second_sample(cfg, monke
     monkeypatch.setattr(monitor.time, 'sleep', sleep)
     with pytest.raises(ValueError, match='control root changed'):
         monitor.run(loaded, 60)
-    assert len(fake.calls) == 3 and not new_root.exists()
+    assert len(fake.calls) == 1 and  not new_root.exists()
     assert (original_root / '.ag-monitor/latest.json').exists()
 
 

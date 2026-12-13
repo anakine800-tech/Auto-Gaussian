@@ -133,7 +133,7 @@ def test_sbatch_lost_never_retries(multi, tmp_path, monkeypatch, outcome):
     fake.calls.clear(); fake.find = Result(stdout=f"123|{m['attempt_id']}|fixture|COMPLETED|0:0|00:01:00|8\n")
     assert status.check(multi, p, fake)['state'] == 'finished'
     assert state.read(p)['job_id'] == 'batch:123'
-    assert set(fake.operations()) <= {'identity', 'slurm_jobs', 'slurm_find', 'slurm_accounting'}
+    assert set(fake.operations()) <= {'identity', 'slurm_jobs', 'slurm_find', 'status_probes'}
 
 
 @pytest.mark.parametrize('terminal', ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMEOUT', 'OUT_OF_MEMORY', 'NODE_FAIL'])
@@ -144,7 +144,7 @@ def test_terminal_from_accounting(multi, tmp_path, monkeypatch, terminal):
     assert result['state'] == 'finished' and result['scheduler_state'] == terminal
     assert result['exit_code'] == 1 and result['exit_signal'] == 9 and result['exit_status'] == 1
     assert result['completion_source'] == 'sacct'
-    assert fake.operations() == ['identity', 'slurm_jobs', 'slurm_accounting']
+    assert fake.operations() == ['status_probes']
 
 
 def test_no_queue_or_accounting_retains_bound_state(multi, tmp_path, monkeypatch):
@@ -160,8 +160,15 @@ def test_no_queue_or_accounting_retains_bound_state(multi, tmp_path, monkeypatch
 def test_running_and_all_user_cores(multi, tmp_path, monkeypatch):
     p, m, fake = submitted(multi, tmp_path, monkeypatch)
     fake.exact = Result(stdout=f"123|{m['attempt_id']}|fixture|RUNNING|8|00:00|fixture\n")
+    direct = fake.run
+    delivered = []
+    def record_steps(command):
+        if command.operation == 'slurm_accounting':
+            delivered.append(command)
+        return direct(command)
+    monkeypatch.setattr(fake, 'run', record_steps)
     assert status.check(multi, p, fake)['state'] == 'running'
-    assert 'slurm_accounting' not in fake.operations()
+    assert fake.operations() == ['status_probes'] and not delivered
     fake.queue = Result(stdout='456|web-job|fixture|PENDING|40|00:00|fixture\n789_1|array|fixture|RUNNING|4|00:00|fixture\n')
     assert status.inventory(fake, fake.cfg)[2] == 44
     assert submit.capacity(fake.cfg) == 44
@@ -657,8 +664,10 @@ def test_status_purged_exact_job_uses_accounting(multi, tmp_path, monkeypatch, t
     result = status.check(multi, p, fake)
     assert result['state'] == 'finished' and result['completion_source'] == 'sacct'
     assert result['scheduler_state'] == terminal
-    assert fake.operations() == ['identity', 'slurm_jobs', 'slurm_accounting']
-    assert all(' -j 123 ' in c.text for c in fake.calls if c.operation.startswith('slurm_'))
+    assert fake.operations() == ['status_probes']
+    scheduler_commands = [c for c in fake.calls[0].commands if c.operation.startswith('slurm_')]
+    assert scheduler_commands == [remote.slurm_jobs('123'), remote.slurm_accounting('123')]
+    assert all(' -j 123 ' in c.text for c in scheduler_commands)
 
 
 @pytest.mark.parametrize('queue', [
@@ -673,11 +682,19 @@ def test_status_other_queue_errors_stop(multi, tmp_path, monkeypatch, queue):
     from ag.transport import TransportError
     p, _, fake = submitted(multi, tmp_path, monkeypatch)
     fake.exact = queue
+    run = fake.run
+    def refuse_unexpected_accounting(command):
+        if command.operation == 'slurm_accounting':
+            pytest.fail('Unverified queue response started accounting')
+        return run(command)
+    monkeypatch.setattr(fake, 'run', refuse_unexpected_accounting)
     before = (p / 'status.json').read_bytes()
     with pytest.raises((ValueError, TransportError)):
         status.check(multi, p, fake)
     assert (p / 'status.json').read_bytes() == before
-    assert fake.operations() == ['identity', 'slurm_jobs']
+    assert fake.operations() == ['status_probes']
+    queue_command = fake.calls[0].commands[fake.calls[0].steps.index('queue')]
+    assert queue_command == remote.slurm_jobs('123')
 
 
 @pytest.mark.parametrize('record_state', ['active', 'closed', 'interrupted'])
