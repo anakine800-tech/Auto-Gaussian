@@ -1,6 +1,6 @@
 """Verified output collection and exclusive supplemental fetches."""
 from datetime import datetime, timezone
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -13,8 +13,13 @@ import fcntl
 import stat
 from ag import attempt, journal, state, study, remote, status, submission, slurm, __version__
 from ag.config import for_manifest
-from ag.transport import TransportError, SSHTransport, bound_transport, require_ok
-from ag.submit import metadata
+from ag.transport import TransportError, SSHTransport, bound_transport, require_ok, run_probes
+from ag.submit import _file_metadata
+
+
+# Multiwfn can declare more than a thousand outputs. Keep pinned descriptors
+# for ordinary groups, then use per-file revalidation for larger collections.
+MAX_STAGED_DESCRIPTORS = 128
 
 
 def _facts_reason(exc, path, *, conflict=False):
@@ -116,21 +121,21 @@ def fetch(cfg, path, transport, *, add_missing=False, incomplete=False, publicat
     partial.mkdir(exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='fetch-', dir=partial))
     # Retain partial evidence on error. Do not publish any file until all verify.
-    for name in names:
-        before = metadata(transport, cfg, m, name)
-        transport.download(m, name, stage / name)
-        data = (stage / name).read_bytes()
-        if before != (len(data), sha256(data).hexdigest()) or before != metadata(transport, cfg, m, name):
+    before = _remote_outputs(cfg, m, transport)
+    root = Path(cfg['local']['studies_root'])
+    with ExitStack() as handles:
+        staged = _download_outputs(cfg, m, transport, stage, before, handles)
+        _recheck_staged(root, staged, before)
+        if _remote_outputs(cfg, m, transport) != before:
             raise ValueError('Downloaded file hash/size mismatch or remote output changed; stop')
-    with (publication or nullcontext)():
-        if state.read(path)['state'] != 'finished' or attempt.read_manifest(path) != m:
-            raise ValueError('Local Attempt changed during fetch')
-        if list(path.glob('fetch-incomplete-*.json')):
-            raise FileExistsError('Incomplete fetch record appeared during download')
-        for name in names:
-            os.link(stage / name, output / name)
-        result = state.write(path, 'fetched', exit_status=state.read(path).get('exit_status'))
-        journal.append(path.parent.parent, 'fetch', path.name, detail={'files': names})
+        with (publication or nullcontext)():
+            if state.read(path)['state'] != 'finished' or attempt.read_manifest(path) != m:
+                raise ValueError('Local Attempt changed during fetch')
+            if list(path.glob('fetch-incomplete-*.json')):
+                raise FileExistsError('Incomplete fetch record appeared during download')
+            _publish_outputs(root, output, staged)
+            result = state.write(path, 'fetched', exit_status=state.read(path).get('exit_status'))
+            journal.append(path.parent.parent, 'fetch', path.name, detail={'files': names})
     reminder = None
     if result.get('scheduler_residue'):
         reminder = (f'结果已取回；最近状态观察仍有 PBS 调度器残留。先用 ag status {path.name} 核查；'
@@ -139,14 +144,75 @@ def fetch(cfg, path, transport, *, add_missing=False, incomplete=False, publicat
     return dict(attempt_id=path.name, files=names, cleanup_hint=reminder, **result)
 
 
-def _remote_metadata(transport, cfg, manifest, name):
-    try:
-        return metadata(transport, cfg, manifest, name)
-    except (TransportError, ValueError) as exc:
-        # A failed test/stat cannot distinguish absence, permissions or a
-        # rejected symlink; do not report an SSH failure as an absent file.
-        raise type(exc)(f'Cannot verify declared remote output {name} '
-                        f'(missing, unreadable or failed verification): {exc}') from exc
+def _remote_outputs(cfg, manifest, transport, *, incomplete=False):
+    names = remote.output_names(manifest)
+    directory = remote.attempt_dir(cfg, manifest)
+    outputs = {}
+    # Keep the SSH argument below its per-argument limit for dynamic output
+    # sets (e.g. Multiwfn). Every chunk is local to the same side of the transfer.
+    def collect(chunk):
+        command = remote.fetch_probes(cfg, manifest, chunk, incomplete=incomplete)
+        if len(command.text.encode()) >= 64 * 1024:
+            if len(chunk) == 1:
+                raise ValueError('Fetch probe exceeds 64 KiB; shorten configured path')
+            mid = len(chunk) // 2
+            collect(chunk[:mid])
+            collect(chunk[mid:])
+            return
+        try:
+            sections = run_probes(transport, command)
+        except TransportError as exc:
+            raise type(exc)(f'Cannot verify remote outputs (无法核实): {exc}') from exc
+        for index, name in enumerate(chunk):
+            section = sections[f'file_{index}']
+            if incomplete:
+                raw = require_ok(section, f'Cannot verify remote output {name} (无法核实)')
+                if raw == 'absent\n':
+                    outputs[name] = None
+                    continue
+                stamp, sep, digest = raw.partition('\n')
+                match = re.fullmatch(r'(\d+) (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? [+-]\d{4})', stamp)
+                if not sep or not match:
+                    raise ValueError(f'Cannot verify remote output {name}: invalid size/mtime')
+                size, digest = _file_metadata(match[1] + '\n' + digest, directory + '/' + name)
+                outputs[name] = dict(size=size, mtime=match[2], sha256=digest)
+            else:
+                try:
+                    raw = require_ok(section, 'remote file verification')
+                    outputs[name] = _file_metadata(raw, directory + '/' + name)
+                except (ValueError, TransportError) as exc:
+                    raise type(exc)(f'Cannot verify declared remote output {name} '
+                                    f'(missing, unreadable or failed verification): {exc}') from exc
+    collect(names)
+    return outputs
+
+
+def _download_outputs(cfg, manifest, transport, stage, expected, handles):
+    root = Path(cfg['local']['studies_root'])
+    retain = len(expected) <= MAX_STAGED_DESCRIPTORS
+    staged = {}
+    for name, metadata in expected.items():
+        target = stage / name
+        transport.download(manifest, name, target)
+        with nullcontext(handles) if retain else ExitStack() as descriptors:
+            try:
+                path, handle, identity = _local_matches(root, target, name, metadata, descriptors, sync=True)
+            except ValueError as exc:
+                raise ValueError(f'Downloaded file hash/size mismatch or remote output changed: {name}; stop') from exc
+            staged[name] = path, handle if retain else None, identity
+    return staged
+
+
+def _recheck_staged(root, staged, expected):
+    # Re-read actual bytes for proofs whose descriptors were released. Keep
+    # this outside the publication guard even for large cube collections.
+    for name, proof in staged.items():
+        path, handle, identity = proof
+        if handle is None:
+            with ExitStack() as handles:
+                _unchanged_output(root, proof)
+                if _local_matches(root, path, name, expected[name], handles)[2] != identity:
+                    raise ValueError(f'Local output changed before publication: {name}')
 
 
 def _output_identity(info):
@@ -184,9 +250,52 @@ def _local_matches(root, target, name, expected, handles, *, sync=False):
 def _unchanged_output(root, proof):
     target, handle, identity = proof
     target = study.local_path(root, target)
-    if (_output_identity(os.fstat(handle.fileno())) != identity
+    if ((handle is not None and _output_identity(os.fstat(handle.fileno())) != identity)
             or _output_identity(target.stat(follow_symlinks=False)) != identity):
         raise ValueError(f'Local output changed before publication: {target.name}')
+
+
+@contextmanager
+def _pinned_for_publication(root, proof):
+    path, handle, identity = proof
+    if handle is not None:
+        yield proof
+    else:
+        target = study.local_path(root, path)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as reopened:
+            yield target, reopened, identity
+
+
+def _verify_link(target, proof):
+    linked = _output_identity(target.stat(follow_symlinks=False))
+    source = _output_identity(os.fstat(proof[1].fileno()))
+    before = proof[2]
+    # Only link count and ctime may change after exclusive publication.
+    if (linked[:3] != before[:3] or linked[3] != before[3] + 1
+            or linked[4:6] != before[4:6] or linked != source):
+        raise ValueError(f'Local output changed during publication: {target.name}')
+
+
+def _publish_outputs(root, output, staged, *, receipt=None):
+    for proof in staged.values():
+        _unchanged_output(root, proof)
+    published = []
+    try:
+        for name, proof in staged.items():
+            target = study.local_path(root, output / name)
+            with _pinned_for_publication(root, proof) as pinned:
+                _unchanged_output(root, pinned)
+                os.link(pinned[0], target, follow_symlinks=False)
+                published.append((pinned[0], target))
+                _verify_link(target, pinned)
+        if receipt is not None:
+            os.link(receipt[0], receipt[1], follow_symlinks=False)
+    except (OSError, ValueError):
+        for source, target in reversed(published):
+            if not target.is_symlink() and target.exists() and os.path.samestat(source.stat(), target.stat()):
+                target.unlink()
+        raise
 
 
 def _add_missing(cfg, path, transport, *, publication=None):
@@ -198,7 +307,7 @@ def _add_missing(cfg, path, transport, *, publication=None):
     root = Path(cfg['local']['studies_root'])
     output = study.local_path(root, path / 'outputs')
     # Preflight every remote file and every existing local file before download.
-    expected = {name: _remote_metadata(transport, cfg, manifest, name) for name in names}
+    expected = _remote_outputs(cfg, manifest, transport)
     missing, existing = [], {}
     with ExitStack() as handles:
         for name in names:
@@ -223,8 +332,9 @@ def _add_missing(cfg, path, transport, *, publication=None):
             transport.download(manifest, name, stage / name)
             staged[name] = _local_matches(root, stage / name, name, expected[name], handles, sync=True)
         # Do not publish a supplement against evidence changed during download.
+        after = _remote_outputs(cfg, manifest, transport)
         for name in names:
-            if _remote_metadata(transport, cfg, manifest, name) != expected[name]:
+            if after[name] != expected[name]:
                 raise ValueError(f'Remote output changed during fetch: {name}; stop')
         for name, proof in existing.items():
             _unchanged_output(root, proof)
@@ -250,14 +360,7 @@ def _add_missing(cfg, path, transport, *, publication=None):
                     target = study.local_path(root, output / name)
                     _unchanged_output(root, staged[name])
                     os.link(staged[name][0], target, follow_symlinks=False)
-                    # Linking changes ctime/nlink, but must publish that exact
-                    # verified inode without changing its size, mode or mtime.
-                    linked = _output_identity(target.stat(follow_symlinks=False))
-                    before = staged[name][2]
-                    if (linked[:3] != before[:3] or linked[3] != before[3] + 1
-                            or linked[4:6] != before[4:6]
-                            or linked != _output_identity(os.fstat(staged[name][1].fileno()))):
-                        raise ValueError(f'Local output changed during publication: {name}')
+                    _verify_link(target, staged[name])
                 for proof in existing.values():
                     _unchanged_output(root, proof)
                 handle.write((json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode())
@@ -266,19 +369,9 @@ def _add_missing(cfg, path, transport, *, publication=None):
     return dict(attempt_id=path.name, files=missing, record=record_name, **current)
 
 
-def _presence(cfg, manifest, transport):
-    observations = {}
-    for name in remote.output_names(manifest):
-        raw = require_ok(transport.run(remote.incomplete_output_observation(cfg, manifest, name)),
-                         f'Cannot verify remote output {name} (无法核实)')
-        if raw == 'absent\n':
-            observations[name] = None
-        else:
-            match = re.fullmatch(r'(\d+) (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? [+-]\d{4})\n', raw)
-            if not match:
-                raise ValueError(f'Cannot verify remote output {name}: invalid size/mtime')
-            observations[name] = dict(size=int(match[1]), mtime=match[2])
-    return observations
+def _presence(outputs):
+    return {name: None if value is None else {key: value[key] for key in ('size', 'mtime')}
+            for name, value in outputs.items()}
 
 
 def gaussian_terminal_tail(data, *, truncated=False):
@@ -443,7 +536,8 @@ def _incomplete(cfg, path, transport, *, publication=None):
             if (output / name).exists() or (output / name).is_symlink():
                 raise FileExistsError('Output already exists; incomplete fetch will not overwrite')
         stage = Path(tempfile.mkdtemp(prefix='fetch-incomplete-', dir=partial))
-        presence = _presence(cfg, manifest, transport)
+        before = _remote_outputs(cfg, manifest, transport, incomplete=True)
+        presence = _presence(before)
         # A strict directory/readability check precedes receipt absence checks.
         evidence = _end_evidence(cfg, path, manifest, current, transport)
         if evidence['scheduler'] == 'pbs' and presence != evidence['observations'][-1]['outputs']:
@@ -452,63 +546,44 @@ def _incomplete(cfg, path, transport, *, publication=None):
         if (evidence['scheduler'] == 'slurm' and evidence['accounting']['state'] == 'COMPLETED'
                 and not missing):
             raise ValueError('COMPLETED with all declared outputs: use ordinary fetch')
-        expected = {}
-        for name, value in presence.items():
-            if value is None:
-                continue
-            before = _remote_metadata(transport, cfg, manifest, name)
-            if before[0] != value['size']:
-                raise ValueError('Remote output changed before download')
-            transport.download(manifest, name, stage / name)
-            data = (stage / name).read_bytes()
-            if before != (len(data), sha256(data).hexdigest()) or before != _remote_metadata(
-                    transport, cfg, manifest, name):
-                raise ValueError('Downloaded file hash/size mismatch or remote output changed; stop')
-            expected[name] = dict(size=before[0], sha256=before[1], mtime=value['mtime'])
-        # Recheck all files, including missing ones and files downloaded earlier.
-        if _presence(cfg, manifest, transport) != presence:
-            raise ValueError('Remote output presence/size/mtime changed during download')
-        for name, info in expected.items():
-            if _remote_metadata(transport, cfg, manifest, name) != (info['size'], info['sha256']):
+        expected = {name: value for name, value in before.items() if value is not None}
+        metadata = {name: (value['size'], value['sha256']) for name, value in expected.items()}
+        with ExitStack() as handles:
+            staged = _download_outputs(cfg, manifest, transport, stage, metadata, handles)
+            _recheck_staged(root, staged, metadata)
+            # Verify the entire declared set again, including confirmed absence,
+            # after all transfers and local byte checks have completed.
+            after = _remote_outputs(cfg, manifest, transport, incomplete=True)
+            if _presence(after) != presence:
+                raise ValueError('Remote output presence/size/mtime changed during download')
+            if after != before:
                 raise ValueError('Remote output changed during download')
-        final_evidence = _end_evidence(cfg, path, manifest, current, transport)
-        if final_evidence.get('terminal_tail'):
-            with (stage / names[0]).open('rb') as handle:
-                size = handle.seek(0, os.SEEK_END)
-                handle.seek(max(0, size - 8192))
-                if not gaussian_terminal_tail(handle.read(), truncated=size > 8192):
-                    raise ValueError('Fetched Gaussian log lost the terminal marker')
-        if final_evidence['scheduler'] == 'slurm' and final_evidence['accounting'] != evidence['accounting']:
-            raise ValueError('Slurm accounting changed during download')
-        if (state.read(path) != current or attempt.read_manifest(path) != manifest):
-            raise ValueError('Local Attempt changed during incomplete fetch')
-        now = datetime.now(timezone.utc)
-        record_name = 'fetch-incomplete-' + now.strftime('%Y%m%dT%H%M%S%fZ') + '.json'
-        record = dict(complete=True, attempt_id=path.name, created_at=now.isoformat(),
-                      ag_version=__version__, manifest_sha256=sha256((path / 'manifest.json').read_bytes()).hexdigest(),
-                      cluster=manifest.get('cluster', 'default'), scheduler=manifest.get('scheduler', 'pbs'),
-                      job_id=submission.verified_job(path, manifest, current),
-                      outputs=expected, missing=missing, end_evidence=final_evidence)
-        staged_record = stage / record_name
-        with staged_record.open('xb') as handle:
-            handle.write((json.dumps(record, indent=2, ensure_ascii=False) + '\n').encode())
-            handle.flush()
-            os.fsync(handle.fileno())
-        # Exclusive links never overwrite. On a local publication failure remove
-        # only our own links; all downloaded evidence remains under .partial.
-        with (publication or nullcontext)():
-            if state.read(path) != current or attempt.read_manifest(path) != manifest:
-                raise ValueError('Local Attempt changed before incomplete publication')
-            published = []
-            try:
-                for name in expected:
-                    target = study.local_path(root, output / name)
-                    os.link(stage / name, target)
-                    published.append((stage / name, target))
-                os.link(staged_record, study.local_path(root, path / record_name))
-            except (OSError, ValueError):
-                for source, target in reversed(published):
-                    if not target.is_symlink() and target.exists() and os.path.samestat(source.stat(), target.stat()):
-                        target.unlink()
-                raise
+            final_evidence = _end_evidence(cfg, path, manifest, current, transport)
+            if final_evidence.get('terminal_tail'):
+                with (stage / names[0]).open('rb') as handle:
+                    size = handle.seek(0, os.SEEK_END)
+                    handle.seek(max(0, size - 8192))
+                    if not gaussian_terminal_tail(handle.read(), truncated=size > 8192):
+                        raise ValueError('Fetched Gaussian log lost the terminal marker')
+            if final_evidence['scheduler'] == 'slurm' and final_evidence['accounting'] != evidence['accounting']:
+                raise ValueError('Slurm accounting changed during download')
+            if (state.read(path) != current or attempt.read_manifest(path) != manifest):
+                raise ValueError('Local Attempt changed during incomplete fetch')
+            now = datetime.now(timezone.utc)
+            record_name = 'fetch-incomplete-' + now.strftime('%Y%m%dT%H%M%S%fZ') + '.json'
+            record = dict(complete=True, attempt_id=path.name, created_at=now.isoformat(),
+                          ag_version=__version__, manifest_sha256=sha256((path / 'manifest.json').read_bytes()).hexdigest(),
+                          cluster=manifest.get('cluster', 'default'), scheduler=manifest.get('scheduler', 'pbs'),
+                          job_id=submission.verified_job(path, manifest, current),
+                          outputs=expected, missing=missing, end_evidence=final_evidence)
+            staged_record = stage / record_name
+            with staged_record.open('xb') as handle:
+                handle.write((json.dumps(record, indent=2, ensure_ascii=False) + '\n').encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            with (publication or nullcontext)():
+                if state.read(path) != current or attempt.read_manifest(path) != manifest:
+                    raise ValueError('Local Attempt changed before incomplete publication')
+                _publish_outputs(root, output, staged,
+                                 receipt=(staged_record, study.local_path(root, path / record_name)))
         return dict(attempt_id=path.name, files=list(expected), missing=missing, record=record_name, **current)

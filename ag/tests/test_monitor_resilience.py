@@ -215,7 +215,7 @@ def test_startup_discards_requests_and_does_not_restore_pause(cfg, identity, mon
     assert value['discarded_retry_requests'] == ['default']
     assert value['entries']['default']['state'] == 'normal'
     assert value['entries']['default']['trigger'] == 'scheduled'
-    assert len(fake.calls) == 3
+    assert [call.operation for call in fake.calls] == ['monitor_probes']
     assert len((root / 'history.jsonl').read_text().splitlines()) == 2
 
 
@@ -430,7 +430,7 @@ def test_duplicate_node_sample_keeps_jobs_queue_and_frontend_shape(cfg, identity
                                             'cores_other', 'mem_total_gb', 'mem_allocated_gb'))
     assert 'duplicate' in hardware['error'] and 'node-a' not in hardware['error']
     assert result['sampling']['state'] == 'normal' and result['sampling']['consecutive_failures'] == 0
-    assert len(fake.calls) == 3
+    assert [call.operation for call in fake.calls] == ['monitor_probes']
     assert validate_monitor(result) is result
     assert json.loads((root / 'latest.json').read_text()) == result
     assert (root / 'history.jsonl').read_bytes().startswith(history_before)
@@ -453,7 +453,7 @@ def test_time_and_memory_fixes_survive_sample_publish(cfg, identity, monkeypatch
     fake.replies['jobs'] = Result(stdout=raw + job('902.fixture', owner='other',
                                   extra='    start_time_epoch = 1767232800\n'))
     result = monitor.sample(cfg, fake, 60)
-    assert result['ok'] and len(fake.calls) == 6
+    assert result['ok'] and [call.operation for call in fake.calls] == ['monitor_probes'] * 2
     assert result['own']['jobs'][0]['start_time'] is None
     assert result['own']['jobs'][0]['qtime'] is None
     assert result['own']['jobs'][0]['elapsed_seconds'] == 600
@@ -550,6 +550,8 @@ def test_retry_in_backoff_runs_once_and_preserves_or_resets_deadline(cfg, identi
 
 
 def test_pending_request_gets_next_free_sampling_slot(multi, monkeypatch, capsys):
+    # Exercise retry priority when only one worker is available.
+    monkeypatch.setattr(monitor, 'MAX_PARALLEL_SAMPLES', 1)
     clock = Clock(monkeypatch)
     for name in ('batch', 'third'):
         multi['clusters'][name] = deepcopy(multi['clusters']['default'])
@@ -575,6 +577,8 @@ def test_pending_request_gets_next_free_sampling_slot(multi, monkeypatch, capsys
 
 @pytest.mark.parametrize('request_during', ['default', 'third'])
 def test_retry_of_sampled_entry_gets_next_free_slot(multi, monkeypatch, capsys, request_during):
+    # Exercise retry priority when only one worker is available.
+    monkeypatch.setattr(monitor, 'MAX_PARALLEL_SAMPLES', 1)
     clock = Clock(monkeypatch)
     for name in ('batch', 'third'):
         multi['clusters'][name] = deepcopy(multi['clusters']['default'])
@@ -877,7 +881,7 @@ def test_tracking_merges_real_sample_and_preserves_terminal(cfg, identity, capsy
         assert terminal == dict(version=1, entry='default', request_id=first['request_id'],
             requested_at=first['requested_at'], state='finished', reason=None,
             finished_at=monitor.iso_at(clock.now), sampled_at=snapshot['sampled_at'], ok=ok)
-        assert len(fake.calls) == (3 if ok else 1)
+        assert [call.operation for call in fake.calls] == ['monitor_probes']
         # A later scheduled round cannot replace the tracked result.
         clock.advance(60)
         assert control.begin('default', cfg, schedule) == 'scheduled'
@@ -942,7 +946,7 @@ def test_restart_discards_tracked_state_without_replay(cfg, identity, capsys, mo
     assert (value['state'], value['reason'], value['sampled_at'], value['ok']) == (
         'discarded', 'monitor_restarted', None, None)
     assert value['finished_at'] is not None
-    assert len(fake.calls) == 3  # T127 startup scheduled sample only; no replay
+    assert [call.operation for call in fake.calls] == ['monitor_probes']  # T127 startup scheduled sample only; no replay
     assert json.loads((monitor.cache_dir(cfg) / 'latest.json').read_text())['sampling']['trigger'] == 'scheduled'
 
 
@@ -1046,7 +1050,7 @@ def test_status_publish_failure_never_acknowledges_or_reexecutes(cfg, identity, 
                     control.finish('default', schedule, snapshot)
                 assert tracked_status(cfg)['state'] == 'running'
                 assert control.begin('default', cfg, schedule) is None
-        assert len(fake.calls) == (3 if stage == 'finished' else 0)
+        assert len(fake.calls) == (1 if stage == 'finished' else 0)
 
 
 @pytest.mark.parametrize('discard', [False, True])
@@ -1187,7 +1191,7 @@ def test_cli_request_through_real_watch_loop(cfg, identity, capsys, monkeypatch,
         accepted.append(json.loads(capsys.readouterr().out.splitlines()[-1]))
     monkeypatch.setattr(monitor.time, 'sleep', sleep)
     assert cli.main(['monitor', '--watch', '60']) == 0
-    assert len(fake.calls) == 6
+    assert [call.operation for call in fake.calls] == ['monitor_probes'] * 2
     value = tracked_status(cfg)
     assert value['state'] == 'finished' and value['ok'] is True
     assert value['requested_at'] == accepted[0]['requested_at']
@@ -1391,7 +1395,7 @@ def test_retry_between_watch_publication_and_first_reload(cfg, multi, identity, 
         assert 'default' not in transports and 'default' not in calls
         assert not (root / 'history.jsonl').exists()
     else:
-        assert calls.count('default') == 1 and len(transports['default'].calls) == 3
+        assert calls.count('default') == 1 and len(transports['default'].calls) == 1
         snapshot = json.loads((root / 'latest.json').read_text())
         history = [json.loads(line) for line in (root / 'history.jsonl').read_text().splitlines()]
         assert len(history) == 1

@@ -172,7 +172,8 @@ def test_monitor_sample_with_arrays(cfg, monkeypatch, owner):
         assert result['ok'] is False
         assert ARRAY_ERROR in result['error']
         assert result['own']['jobs'] == []
-        assert fake.calls == ['qstat -f']
+        probe, = fake.calls
+        assert probe.operation == 'monitor_probes' and probe.commands[0] == remote.jobs()
 
 
 @pytest.mark.parametrize('owner', ['fixture', 'other'])
@@ -221,8 +222,10 @@ def test_exact_status_and_incomplete_fetch_reject_array_reply(cfg, prepared, job
         for age in (400, 50)]
     with pytest.raises(ValueError, match='PBS job active or identity unverified'):
         fetch._end_evidence(cfg, path, manifest, current, fake)
-    assert all(command.text == 'qstat -f 123.fixture' for command in fake.calls if command.operation == 'jobs')
-    assert set(fake.operations()) <= {'jobs', 'receipt'}
+    commands = [component for command in fake.calls
+                for component in (command.commands if isinstance(command, remote.ProbeBatch) else (command,))]
+    assert [command for command in commands if command.operation == 'jobs'] == [remote.jobs('123.fixture')] * 2
+    assert set(fake.operations()) <= {'status_probes', 'jobs', 'receipt'}
 
 
 @pytest.mark.parametrize('assignments,expected', [

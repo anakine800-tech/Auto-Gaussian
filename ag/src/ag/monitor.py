@@ -1,5 +1,6 @@
 """Read-only scheduler sampling; all writes stay in the local monitor cache."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -21,12 +22,13 @@ from ag.config import (load_config, select_cluster, scheduler_kind, committed_ca
                        shared_clusters, optional_resource_caps, RESOURCE_TIERS, cluster_name,
                        ssh_identity)
 from ag.pbs import parse_nodes
-from ag.transport import SSHTransport, SSHConnectionError, TransportError, Result, failure_category, redact_stderr, require_ok
+from ag.transport import SSHTransport, SSHConnectionError, TransportError, Result, failure_category, redact_stderr, require_ok, run_probes
 
 
 HISTORY_BYTES = 5 * 1024 * 1024
 STORAGE_INTERVAL = 3600
 STORAGE_TIMEOUT = 30
+MAX_PARALLEL_SAMPLES = 4
 
 
 class MonitorTransport(SSHTransport):
@@ -93,20 +95,23 @@ def observation(cfg, transport, username, *, storage_state=None, sampled_at=None
     sampled_at = sampled_at or datetime.now(timezone.utc)
     if scheduler_kind(cfg) == 'slurm':
         return slurm_observation(cfg, transport, username, storage_state=storage_state)
-    jobs = status.parse_jobs(require_ok(transport.run(remote.jobs()), 'qstat jobs'))
-    # Use submit's exact all-user validation and non-C reservation accounting.
-    used = status.occupied(jobs, username)
     from ag.node_targeting import account_servers, observe_occupied_account
     servers = account_servers(cfg)
+    sections = run_probes(transport, remote.monitor_probes(cfg, username, own=bool(servers)))
+    jobs = status.parse_jobs(require_ok(sections['jobs'], 'qstat jobs'))
+    # Use submit's exact all-user validation and non-C reservation accounting.
+    used = status.occupied(jobs, username)
     named = 'node_targeting' in cfg or bool(servers)
     site = cfg.get('node_targeting', {}).get('occupied_policy', {})
-    queue_result = transport.run(remote.queues())
+    queue_result = sections['queues']
     queues = parse_queues(require_ok(queue_result, 'qstat queues'),
                           include_total=named, include_waiting=bool(site.get('empty_only')))
-    nodes, hardware = pbs_hardware(cfg, transport, jobs, account_user=username if named else None)
+    nodes, hardware = pbs_hardware(cfg, transport, jobs, account_user=username if named else None,
+                                   response=sections['nodes'])
     if site.get('empty_only'):
         pbs.observe_empty_queue(site, nodes, queues if pbs.query_stderr_ok(queue_result) else [], jobs)
-    account = observe_occupied_account(cfg, nodes, jobs, username, transport) if named else {}
+    account = (observe_occupied_account(cfg, nodes, jobs, username, transport, response=sections.get('own_jobs'))
+               if named else {})
     attempts = local_attempts(Path(cfg['local']['studies_root']), cfg.get('_cluster', 'default'), 'pbs')
     by_job = {}
     for item in attempts:
@@ -544,7 +549,10 @@ def slurm_observation(cfg, transport, username, *, storage_state=None):
     budget_summary = budget.public_summary(cfg)
     storage_state = storage_state if storage_state is not None else {}
     expiry = budget.expiry_warning(cfg)
-    jobs = slurm.parse_queue(require_ok(transport.run(remote.slurm_jobs(user=username)), 'squeue monitor'))
+    storage_at = storage_due(storage_state)
+    sections = run_probes(transport, remote.monitor_probes(
+        cfg, username, storage_timeout=STORAGE_TIMEOUT if storage_at is not None else None))
+    jobs = slurm.parse_queue(require_ok(sections['jobs'], 'squeue monitor'))
     running, queued = slurm.core_breakdown(jobs, username)
     held = budget.shared_unobserved_cores(cfg, jobs, ledgers)
     records = local_attempts(Path(cfg['local']['studies_root']), cfg['_cluster'], 'slurm')
@@ -583,9 +591,10 @@ def slurm_observation(cfg, transport, username, *, storage_state=None):
     if running + queued + held > total_cap:
         warnings.append(dict(kind='over-cap', job_id=None, study=None, attempt=None,
                              detail=f'本人运行加排队 {running + queued} 核、同组本地未观测预留 {held} 核，超过上限 {total_cap} 核'))
-    summary, hardware, summary_error = slurm_partition(cfg, transport, own)
-    nodes, nodes_error = slurm_nodes(cfg, transport)
-    storage_sample(cfg, transport, storage_state)
+    summary, hardware, summary_error = slurm_partition(cfg, sections, own)
+    nodes, nodes_error = slurm_nodes(cfg, sections)
+    if storage_at is not None:
+        storage_sample(cfg, sections['storage'], storage_state, storage_at)
     return dict(own=dict(cores_in_use=running + queued, cores_running=running, cores_queued=queued,
                          core_cap=cap, committed_cap=total_cap, jobs=own, **memory_totals(own), **shared_fields(cfg)),
                 cluster=dict(nodes=nodes, nodes_error=nodes_error, queues=[], cores_total=0, cores_used=0,
@@ -825,9 +834,14 @@ def retry(cfg, name, *, auth_fixed=False, json_output=False, track=False):
                 else:
                     entry_root = cache_dir(selected[name], create=False)
                     path = entry_root / REQUEST_FILE
-                    if watching.get('sampling') == name:
+                    active = watching.get('active_samples')
+                    if active is not None and not isinstance(active, dict):
+                        raise ValueError('Invalid monitor sampling entries')
+                    request = active.get(name) if active is not None else None
+                    if request is None and watching.get('sampling') == name:
                         request = dict(requested_at=watching['sample_started_at'],
                                        request_id=watching.get('sample_request_id'))
+                    if request is not None:
                         if supported:
                             if not request_identity(request):
                                 raise ValueError('Invalid monitor sampling identity')
@@ -876,7 +890,7 @@ def retry(cfg, name, *, auth_fixed=False, json_output=False, track=False):
 
 
 class WatchControl:
-    """Local-only heartbeat; the foreground thread alone performs SSH samples."""
+    """Track one active sampling identity per entry under the local watch lock."""
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -911,6 +925,7 @@ class WatchControl:
             self.selected = selected
             self.value = dict(pid=os.getpid(), heartbeat_at=iso_at(utc_now()), sampling=None,
                               sample_started_at=None, sample_request_id=None, retry_tracking_version=1,
+                              active_samples={},
                               entries={name: dict(source=control_source(entry), pause_reason=None)
                                        for name, entry in selected.items()})
             write_control(root, self.value)
@@ -976,6 +991,8 @@ class WatchControl:
         with control_lock(self.cfg) as root:
             if self.failure is not None:
                 raise self.failure
+            if name in self.value['active_samples']:
+                return None
             entry_root = cache_dir(entry)
             request_path = entry_root / REQUEST_FILE
             request = read_control(request_path)
@@ -996,10 +1013,16 @@ class WatchControl:
                 request = dict(request_id=secrets.token_hex(16), requested_at=iso_at(utc_now()))
             else:
                 return None
-            self.value.update(sampling=name, sample_started_at=request['requested_at'],
-                              sample_request_id=request['request_id'], heartbeat_at=iso_at(utc_now()))
-            write_control(root, self.value)
+            self.value['active_samples'][name] = {key: request[key] for key in ('request_id', 'requested_at')}
+            self.write_sampling(root)
             return trigger
+
+    def write_sampling(self, root):
+        # Retain the single-entry control fields for older retry clients.
+        name, request = next(iter(self.value['active_samples'].items()), (None, {}))
+        self.value.update(sampling=name, sample_started_at=request.get('requested_at'),
+                          sample_request_id=request.get('request_id'), heartbeat_at=iso_at(utc_now()))
+        write_control(root, self.value)
 
     def finish(self, name, schedule, snapshot):
         # sample() has returned only after both snapshot and history publication.
@@ -1008,15 +1031,15 @@ class WatchControl:
                 raise self.failure
             entry_root = cache_dir(self.selected[name])
             value = retry_status(entry_root, name)
-            if value is not None and value['request_id'] == self.value['sample_request_id']:
+            request = self.value['active_samples'][name]
+            if value is not None and value['request_id'] == request['request_id']:
                 if value['state'] != 'running':
                     raise ValueError('Inconsistent monitor sampling status')
                 write_control(entry_root, dict(value, state='finished', finished_at=iso_at(utc_now()),
                                                 sampled_at=snapshot['sampled_at'], ok=snapshot['ok']), STATUS_FILE)
             self.value['entries'][name]['pause_reason'] = schedule.pause_reason
-            self.value.update(sampling=None, sample_started_at=None, sample_request_id=None,
-                              heartbeat_at=iso_at(utc_now()))
-            write_control(root, self.value)
+            del self.value['active_samples'][name]
+            self.write_sampling(root)
 
     def configure(self, selected, schedules):
         values = {name: dict(pause_reason=schedules[name].pause_reason, source=control_source(entry))
@@ -1036,8 +1059,9 @@ class WatchControl:
         self.stopped.set()
         self.thread.join()
         with control_lock(self.cfg) as root:
-            self.value.update(pid=None, sampling=None, heartbeat_at=iso_at(utc_now()))
-            write_control(root, self.value)
+            self.value['active_samples'].clear()
+            self.value['pid'] = None
+            self.write_sampling(root)
 
 
 def print_round(snapshots, sampled, *, json_output, multi, discarded=()):
@@ -1064,6 +1088,61 @@ def run(cfg, interval=None, *, json_output=False):
     return run_clusters(cfg, interval, json_output=json_output)
 
 
+def _sample_round(selected, transports, schedules, interval, warning, control, snapshots, pool, config_changed):
+    sampled, running = set(), {}
+    remaining = set(selected)
+    first_in_flight = set()
+    draining = False
+    while True:
+        pending = control.pending(selected) if control and not draining else set()
+        due = {name for name in sampled if schedules[name] is not None
+               and name not in running.values() and time.monotonic() >= schedules[name].due}
+        if running and control and not draining and (remaining or pending or due) and config_changed():
+            # Finish only already-claimed samples under the current config.
+            # Outer reload retires old folders before any new dispatch.
+            draining = True
+            remaining.clear()
+            pending.clear()
+        candidates = remaining | pending
+        if first_in_flight and not draining:
+            candidates.update(due)
+        candidates.difference_update(running.values())
+        ordered = sorted(candidates, key=lambda n: (n not in pending, schedules[n].due if schedules[n] else 0, n))
+        for name in ordered:
+            # Do not claim a retry until a worker can start it.
+            if len(running) == MAX_PARALLEL_SAMPLES:
+                break
+            first = name in remaining
+            remaining.discard(name)
+            entry, schedule = selected[name], schedules[name]
+            trigger = control.begin(name, entry, schedule) if control else 'scheduled'
+            if trigger is None:
+                continue
+            args = (entry, transports[name], entry_interval(entry, interval))
+            kwargs = dict(config_warning=warning, schedule=schedule, trigger=trigger)
+            if len(selected) == 1:
+                snapshots[name] = sample(*args, **kwargs)
+                sampled.add(name)
+                if control is not None:
+                    control.finish(name, schedule, snapshots[name])
+            else:
+                future = pool.submit(sample, *args, **kwargs)
+                running[future] = name
+                if first:
+                    first_in_flight.add(future)
+        if running:
+            completed, _ = wait(running, timeout=2 if control else None, return_when=FIRST_COMPLETED)
+            for future in completed:
+                name = running.pop(future)
+                first_in_flight.discard(future)
+                snapshots[name] = future.result()
+                sampled.add(name)
+                if control is not None:
+                    control.finish(name, schedules[name], snapshots[name])
+        elif not candidates:
+            return sampled
+
+
 def run_clusters(cfg, interval=None, *, json_output=True):
     # Preserve the existing Python entry point's full-snapshot default. The
     # CLI goes through run(), which explicitly selects compact stdout by default.
@@ -1074,7 +1153,8 @@ def run_clusters(cfg, interval=None, *, json_output=True):
     reload = ConfigReload()
     original_root = cfg['local']['studies_root']
     try:
-        with WatchControl(cfg) if interval is not None else nullcontext() as control:
+        with (WatchControl(cfg) if interval is not None else nullcontext()) as control, \
+                ThreadPoolExecutor(max_workers=MAX_PARALLEL_SAMPLES) as pool:
             while True:
                 cfg, warning = reload.read(cfg)
                 if cfg['local']['studies_root'] != original_root:
@@ -1099,28 +1179,18 @@ def run_clusters(cfg, interval=None, *, json_output=True):
                 snapshots = {name: value for name, value in snapshots.items() if name in selected}
                 if control is not None:
                     control.configure(selected, schedules)
-                sampled = set()
-                # Automatic samples run once per round, in deadline order.
-                # After every sample, retries from any entry take the next
-                # free slot, including entries already sampled this round.
-                remaining = dict(selected)
-                while True:
-                    pending = control.pending(selected) if control else set()
-                    candidates = remaining.keys() | pending
-                    if not candidates:
-                        break
-                    name = min(candidates, key=lambda n: (n not in pending,
-                               schedules[n].due if schedules[n] else 0, n))
-                    remaining.pop(name, None)
-                    entry, schedule = selected[name], schedules[name]
-                    trigger = control.begin(name, entry, schedule) if control else 'scheduled'
-                    if trigger is None:
-                        continue
-                    snapshots[name] = sample(entry, transports[name], entry_interval(entry, interval),
-                                             config_warning=warning, schedule=schedule, trigger=trigger)
-                    sampled.add(name)
-                    if control is not None:
-                        control.finish(name, schedule, snapshots[name])
+                # Main thread owns control and reload. Workers only sample and
+                # publish their own entry, so slow/failing peers cannot delay
+                # this entry's locked latest/history publication.
+                def config_changed():
+                    fresh, fresh_warning = reload.read(cfg)
+                    changed_now = fresh != cfg or fresh_warning != warning
+                    if changed_now:
+                        reload.signature = None
+                    return changed_now
+
+                sampled = _sample_round(selected, transports, schedules, interval, warning, control, snapshots,
+                                        pool, config_changed)
                 if sampled or (control is not None and control.discarded):
                     print_round(snapshots, sampled, json_output=json_output,
                                 multi='clusters' in cfg, discarded=control.discarded if control else ())
@@ -1197,27 +1267,31 @@ def mark_removed(cfg):
     publish(root, snapshot, record_history=False)
 
 
-def storage_sample(cfg, transport, values):
+def storage_due(values):
     """Throttle slow du independently, including failed attempts, across restarts."""
-    from ag.doctor import storage
     now = datetime.now(timezone.utc)
     values.setdefault('storage_kib', None)
     values.setdefault('storage_sampled_at', None)
     values.setdefault('storage_error', None)
     try:
         checked = datetime.fromisoformat(values['storage_checked_at'])
-        due = not 0 <= (now - checked).total_seconds() < STORAGE_INTERVAL
+        if 0 <= (now - checked).total_seconds() < STORAGE_INTERVAL:
+            return None
     except (ValueError, KeyError, TypeError):
-        due = True
-    if not due:
-        return
-    values['storage_checked_at'] = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+        pass
+    return now.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def storage_sample(cfg, response, values, checked_at):
+    values['storage_checked_at'] = checked_at
     try:
-        value = storage(cfg, transport, timeout=STORAGE_TIMEOUT)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        fields = require_ok(response, 'ag_root storage usage').strip().split()
+        if len(fields) != 2 or not fields[0].isdigit() or fields[1] != cfg['remote']['ag_root']:
+            raise ValueError('Invalid du usage response')
+    except (OSError, ValueError) as exc:
         values['storage_error'] = redact_stderr(f'Storage query failed: {exc}', cfg)
-        return
-    values.update(storage_kib=value, storage_sampled_at=values['storage_checked_at'], storage_error=None)
+    else:
+        values.update(storage_kib=int(fields[0]), storage_sampled_at=checked_at, storage_error=None)
 
 
 def entry_interval(cfg, interval):
@@ -1236,10 +1310,10 @@ def known_sum(values):
     return None if any(value is None for value in values) else round(sum(values), 1)
 
 
-def pbs_hardware(cfg, transport, jobs, *, account_user=None):
+def pbs_hardware(cfg, transport, jobs, *, account_user=None, response=None):
     try:
         hardware = empty_hardware('pbsnodes')
-        raw = require_ok(transport.run(remote.nodes()), 'pbsnodes')
+        raw = require_ok(transport.run(remote.nodes()) if response is None else response, 'pbsnodes')
         nodes = parse_nodes(raw, jobs, notes=hardware['notes'])
         if 'node_targeting' in cfg or account_user is not None:
             from ag.node_targeting import account_servers, strict_nodes
@@ -1303,7 +1377,7 @@ def slurm_elapsed(value):
     return pbs.duration_seconds(value)
 
 
-def slurm_partition(cfg, transport, own):
+def slurm_partition(cfg, sections, own):
     partition = cfg.get('partition')
     if not partition:
         return empty_summary(), empty_hardware('sinfo', '未配置分区'), None
@@ -1311,7 +1385,7 @@ def slurm_partition(cfg, transport, own):
     inconsistent = False
     try:
         summary = slurm.parse_partition_jobs(require_ok(
-            transport.run(remote.slurm_partition_jobs(partition)), 'squeue partition jobs'))
+            sections['partition_jobs'], 'squeue partition jobs'))
         mine = job_summary([row for row in own if row['queue'] == partition])
         for key, value in list(summary.items()):
             difference = value - mine[key]
@@ -1323,11 +1397,11 @@ def slurm_partition(cfg, transport, own):
     hardware = empty_hardware('sinfo')
     try:
         hardware.update(slurm.parse_partition_hardware(require_ok(
-            transport.run(remote.slurm_partition_hardware(partition)), 'sinfo partition hardware')))
+            sections['partition_hardware'], 'sinfo partition hardware')))
         if hardware['mem_total_gb'] is None:
             hardware['notes'].append('sinfo 内存为异构节点最小值，总内存未知')
         hardware['mem_allocated_gb'] = slurm.parse_allocmem(require_ok(
-            transport.run(remote.slurm_partition_allocmem(partition)), 'sinfo AllocMem'))
+            sections['partition_allocmem'], 'sinfo AllocMem'))
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         # An AllocMem failure must not erase a successful CPU/total-memory sample.
         hardware['error'] = '; '.join(filter(None, [hardware['error'],
@@ -1340,12 +1414,12 @@ def slurm_partition(cfg, transport, own):
     return summary, hardware, summary_error
 
 
-def slurm_nodes(cfg, transport):
+def slurm_nodes(cfg, sections):
     partition = cfg.get('partition')
     if not partition:
         return [], '未配置分区'
     try:
-        raw = require_ok(transport.run(remote.slurm_partition_nodes(partition)), 'sinfo nodes')
+        raw = require_ok(sections['nodes'], 'sinfo nodes')
         return slurm.parse_nodes(raw, partition), None
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         # Independent from successful own-job and legacy hardware observations.

@@ -543,7 +543,8 @@ def test_own_job_failure_still_retains_last_success(multi, monkeypatch):
     after = monitor.sample(entry, fake)
     assert not after['ok'] and after['error'] and 'fixture' not in after['error']
     assert after['own'] == before['own'] and after['cluster'] == before['cluster']
-    assert fake.calls == [remote.slurm_jobs(user='userA')]
+    probe, = fake.calls
+    assert probe.operation == 'monitor_probes' and probe.commands[0] == remote.slurm_jobs(user='userA')
 
 
 @pytest.mark.parametrize('memory', [12, None])
@@ -652,6 +653,9 @@ def test_history_contains_counts_only(cfg, monkeypatch):
 
 @pytest.mark.parametrize('slow', [False, True])
 def test_entry_cadence_and_no_overlapping_rounds(multi, monkeypatch, capsys, slow):
+    # This shared fake clock accumulates durations for one available worker.
+    # T254 separately exercises real concurrent entry timing with events.
+    monkeypatch.setattr(monitor, 'MAX_PARALLEL_SAMPLES', 1)
     tick = [0.0]
     calls, sleeps = [], []
     monkeypatch.setattr(monitor.time, 'monotonic', lambda: tick[0])
@@ -690,11 +694,12 @@ def test_sample_duration_measures_collection(cfg, monkeypatch):
     fake = PBSFake(jobs=row(901))
     original = fake.run
     def run(command):
-        tick[0] += 0.25
+        if command.operation == 'monitor_probes':
+            tick[0] += 0.25  # One actual SSH round trip in this fixture.
         return original(command)
     fake.run = run
     result = monitor.sample(cfg, fake, 30)
-    assert result['sample_duration_ms'] == 750
+    assert result['sample_duration_ms'] == 250
 
 
 @pytest.mark.parametrize('case', ['complete', 'hidden-node-job', 'hidden-queued', 'hidden-held'])
@@ -713,7 +718,9 @@ def test_named_pbs_job_summary_needs_independent_queue_and_node_agreement(cfg, c
     fake = PBSFake(jobs=visible, queues=queues, nodes=rows)
     result = monitor.observation(cfg, fake, 'fixture')
     cluster = result['cluster']
-    assert fake.calls == ['qstat -f', 'qstat -Q', 'pbsnodes -a']
+    probe, = fake.calls
+    assert probe.operation == 'monitor_probes'
+    assert probe.commands == (remote.jobs(), remote.queues(), remote.nodes())
     assert result['own']['cores_in_use'] == 4
     assert len(cluster['jobs']) == 1 and cluster['jobs_omitted'] == 0
     assert cluster['job_table_complete'] is (case == 'complete')

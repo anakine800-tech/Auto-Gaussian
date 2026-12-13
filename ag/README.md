@@ -128,6 +128,17 @@ set_at = "<含时区的 ISO 时间>"
 再次取消前用升级后的 `ag status <ATTEMPT_ID>` 查询，须在上次取消结果后成功确认同一作业仍活跃或在队。随后用新的取消批准、重新核验的显式取消策略或 Mac 点击派发一次。失败、缺席或旧字段不能充作活跃证据。原 `.cancel-claim` 与逐次声明均保留。
 [手动取消核验顺序](../docs/DEVELOPING.md#手动取消核验顺序)
 
+## 批量状态查询
+
+`ag status <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json` 按输入顺序返回状态列表。也可用
+`ag status --study <STUDY>` 查询该 study。普通的已绑定 Attempt 在一个只读探针中查询调度器、回执和声明输出。
+同一入口的多个已绑定 Attempt 共用一条队列查询。批量队列无法安全拆分时逐单执行确切查询。
+待核清的 UNKNOWN、自主观察以及已有取消声明的 Attempt 按各自核验顺序查询。取消复核使用取得锁后读取的原始确切队列证据。
+
+批量查询遇到单项失败时继续其余 Attempt。失败项含 `attempt_id`、`error` 和 `cli_exit_code`。
+任何项仍为 UNKNOWN 时命令返回 3，否则返回本批最高的 CLI 错误码。Slurm 的 `exit_code` 是作业退出码。
+PBS 的观察窗口和旧作业的追加证据见[状态速查](../docs/DEVELOPING.md#状态速查)。
+
 ## 监控与容量快照
 
 `ag overview --json` 汇总所有配置入口的现有监控缓存、本机 study 的运行状态与锁，以及当前 ag 可执行路径、Python 解释器、导入位置、版本、可识别的 Git 提交和 Skills 链接。以模块方式运行时，`ag_executable` 为 null，解释器仍可核对。用 `--study <STUDY>` 缩小 study 范围。只读取本地，不发起 SSH 或重新采样。
@@ -137,7 +148,8 @@ set_at = "<含时区的 ISO 时间>"
 `ag monitor --watch 30` 在前台只读采样并保存 `ag-monitor/1`。间隔为 30–600 秒，单入口可配置
 `monitor_interval_seconds`。省略该字段时 PBS 用 watch 间隔，Slurm 至少 60 秒。
 多集群快照保存到 study 根下的 `.ag-monitor/<CLUSTER>/latest.json`。旧单集群读取 `.ag-monitor/latest.json`，
-两个 default 来源并存时须核查歧义。前端读取保存的快照。采样失败保留 `last_ok_at` 对应的旧证据，
+两个 default 来源并存时须核查歧义。每个入口合并调度器和当次可选硬件或存储查询，并发入口独立发布。
+快入口到期后可继续采样，即使另一入口仍在等待。前端读取原 `ag-monitor/1` 快照。采样失败保留 `last_ok_at` 对应的旧证据，
 无新鲜证据时容量为未知。服务部署、退避和恢复见[运维文档](../docs/OPERATIONS.md#3-常驻服务及回退)。
 
 `ag monitor --retry '<ENTRY>' --track --json` 为运行中的 watch 登记一次本地追踪请求。
@@ -157,6 +169,18 @@ Slurm 作业明细只含本人，另提供分区汇总及用于容量判断的�
 [时区与内存精度](../docs/redesign-tasks/T148-pbs-monitor-accuracy.md)、
 [退避与旧缓存](../docs/redesign-tasks/T127-monitor-resilience.md)和
 [具名节点说明](../docs/T145-node-targeting.md)。
+
+## 积压与实测耗时
+
+`ag backlog --study <STUDY> --json` 按 study 列出已结束未取回、已取回未完成审阅、审阅完成且尚无已准备后继的 Attempt。
+可以用可重复的 `--needs-successor <ATTEMPT_ID>` 确认后继需求，用可重复的 `--archived <ATTEMPT_ID>` 列出明确归档项。
+这两个选项只影响本次报告。后继尚未准备且需求未知的项单独显示。年龄以能核对的退出回执、本地生命周期日志、
+不完整取回回执或审阅文件的修改时间计算，缺证据时显示未知。
+
+`ag timings --study <STUDY> --json` 按入口、申请核数、计算类型和基组规模汇总历史实测运行小时。
+每组显示样本数、中位数、范围和样本来源。优先采用已确认的 Slurm 终态记账耗时或与确切作业绑定的程序起止回执。
+`basis_scale` 使用明确记录的基函数数，或可核对的基组及函数类型，缺失以 `null` 表示。
+两个命令均只读取本机文件，可省略 `--study` 汇总所有 study。
 
 ## 提交阶梯与整节点（T185）
 
@@ -407,6 +431,10 @@ journal、取回标记或 facts；不主动调用 `ag status`。后续 fetch/fac
 这些快照。SSH 经现有 transport 记录到脱敏 ssh-log，操作类别为 `output_observation`。
 
 ## 取回输出：fetch
+
+一次可运行 `ag fetch <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json`，附加选项对本批各项生效。
+单项继续返回一个对象，多项按输入顺序返回列表。失败项含 `attempt_id`、`error` 和 `cli_exit_code`，其余项继续取回。
+每项在下载前后分别批查声明文件。取回时逐文件核对 SHA-256，下载暂存内容通过校验后才独占发布。
 
 `ag fetch <ATTEMPT_ID> --json` 成功后自动在本地调用 `build_facts(refresh=False)`，
 `--incomplete` 成功后也会解析，并保留不完整结果标记及原状态。新增的 `facts` 字段报告

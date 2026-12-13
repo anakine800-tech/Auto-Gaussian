@@ -94,7 +94,7 @@ class TargetFake(Fake):
 
 def pbs_step_count(fake, step):
     standalone = {'nodes': remote.nodes, 'own_jobs': remote.pbs_own_jobs, 'queues': remote.queues}[step]()
-    return sum(command == standalone or command.operation == 'pbs_target_probes' and step in command.steps
+    return sum(command == standalone or command.operation in ('pbs_target_probes', 'monitor_probes') and step in command.steps
                for command in fake.calls)
 
 

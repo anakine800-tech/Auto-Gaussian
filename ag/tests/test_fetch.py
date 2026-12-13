@@ -102,6 +102,9 @@ class ReadOnlyFake:
         self.record_paths = paths
 
     def run(self, command):
+        from test_core import fixture_batch
+        if command.operation == 'fetch_probes':
+            return fixture_batch(command, self.run, self.calls, record=('fetch_probes', command.steps))
         assert command.operation == 'metadata'
         path = shlex.split(command.text)[-1]
         name = Path(path).name
@@ -150,7 +153,7 @@ def test_add_missing_only_downloads_missing_and_keeps_original_records(cfg, fetc
     assert result['files'] == ['job.pbs.out']
     assert fake.record_paths == []
     assert fake.downloaded == ['job.pbs.out']
-    assert fake.calls[:2] == [('metadata', 'water.log'), ('metadata', 'job.pbs.out')]
+    assert fake.calls[0] == ('fetch_probes', ('file_0', 'file_1'))
     unchanged(before)
     assert (path / 'outputs/job.pbs.out').read_bytes() == fake.files['job.pbs.out']
     record = json.loads((path / result['record']).read_text())

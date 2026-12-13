@@ -89,14 +89,19 @@ def require_ok(result, operation):
 
 def run_probes(transport, command):
     response = transport.run(command)
-    sections = command.parse(require_ok(response, command.operation))
-    results = {name: Result(code, output, response.stderr) for name, (code, output) in sections.items()}
-    if response.openssh_kex_notice:
-        # The batch shares one SSH stderr stream. Preserve the original
-        # classification after redaction, but only for successful sections.
-        for result in results.values():
-            if result.returncode == 0:
-                result._kex_notice_stderr = result.stderr
+    sections = command.parse_sections(require_ok(response, command.operation))
+    cfg = getattr(transport, 'cfg', None)
+    results = {}
+    for name, (code, output, diagnostic) in sections.items():
+        if command.capture_stderr and (_UNDECODABLE.search(output) or '\x00' in output):
+            code, output, diagnostic = 1, '', 'Invalid byte in remote probe output'
+        safe = redact_stderr(diagnostic, cfg) if diagnostic and cfg is not None else diagnostic
+        # Only the outer connection can supply a genuine OpenSSH notice.
+        outer = '' if diagnostic and response.openssh_kex_notice else response.stderr
+        result = Result(code, output, '\n'.join(filter(None, (outer, safe))))
+        result._kex_notice_stderr = (result.stderr if code == 0 and not diagnostic
+                                     and response.openssh_kex_notice else None)
+        results[name] = result
     return results
 
 
@@ -157,7 +162,7 @@ READ_OPERATIONS = frozenset({'identity', 'queues', 'nodes', 'jobs', 'root_check'
                             'slurm_jobs', 'slurm_accounting', 'slurm_find', 'slurm_history',
                             'pbs_evidence_version', 'pbs_evidence_server', 'pbs_evidence_job',
                             'slurm_partitions', 'slurm_tools', 'storage_usage', 'pbs_inventory', 'doctor_probes',
-                            'pbs_target_probes', 'upload_metadata'})
+                            'pbs_target_probes', 'upload_metadata', 'status_probes', 'fetch_probes', 'monitor_probes'})
 
 
 class SSHTransport:

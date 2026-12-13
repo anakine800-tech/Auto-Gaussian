@@ -65,6 +65,9 @@ class Fake:
         self.calls = []
 
     def run(self, command):
+        from test_core import fixture_batch
+        if command.operation == 'monitor_probes':
+            return fixture_batch(command, self.run, self.calls)
         assert command in (remote.jobs(), remote.queues(), remote.nodes())
         self.calls.append(command.text)
         reply = self.replies[command.operation]
@@ -121,7 +124,7 @@ def test_snapshot_exact_association_and_no_study_mutation(cfg, identity):
     before = tree(path.parents[2])
     fake = Fake()
     result = monitor.sample(cfg, fake, 120)
-    assert fake.calls == ['qstat -f', 'qstat -Q', 'pbsnodes -a']
+    assert [call.operation for call in fake.calls] == ['monitor_probes']
     assert result['schema'] == 'ag-monitor/1'
     assert re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', result['sampled_at'])
     assert result['sampled_at'] == result['last_ok_at']
@@ -193,7 +196,7 @@ def test_failure_preserves_last_success_without_additional_retry(cfg, identity, 
         assert failed['last_ok_at'] == before['last_ok_at']
         for key in ('own', 'cluster', 'warnings'):
             assert failed[key] == before[key]
-    assert len(fake.calls) == 2 * (['jobs', 'queues', 'nodes'].index(operation) + 1)
+    assert len(fake.calls) == 2
     recovered = monitor.sample(cfg, Fake())
     assert recovered['ok'] and recovered['error'] is None
     assert recovered['last_ok_at'] == recovered['sampled_at']
@@ -423,7 +426,7 @@ def test_watch_foreground_and_ctrl_c(cfg, identity, monkeypatch, capsys, interva
     monkeypatch.setattr(cli, 'load_config', lambda: cfg)
     assert cli.main(['monitor', '--watch', str(interval), '--json']) == 0
     assert constructors == [True]
-    assert len(fake.calls) == 6 and len(sleeps) == 2
+    assert len(fake.calls) == 2 and len(sleeps) == 2
     assert all(0 <= delay <= interval for delay in sleeps)
     assert all(json.loads(line)['interval_seconds'] == interval for line in capsys.readouterr().out.splitlines())
 
@@ -456,7 +459,7 @@ def test_sample_binds_account_from_one_local_identity_lookup(cfg, monkeypatch):
     assert result['ok']
     assert result['account_sha256'] == approval.digest(
         {'scheduler': 'pbs', 'ssh': ['fixture-account', 2201, 'fixture']})
-    assert len(calls) == 1 and len(fake.calls) == 3
+    assert len(calls) == 1 and len(fake.calls) == 1
     assert result['own']['cores_in_use'] == 16
     assert not {'hostname', 'port', 'user', 'ssh'} & result.keys()
 
@@ -530,7 +533,7 @@ def test_transport_retry_is_only_retry_and_never_records_to_studies(cfg, identit
     monkeypatch.setattr('ag.transport.time.sleep', lambda seconds: None)
     result = monitor.sample(cfg, SSHTransport(cfg, read_only=True))
     assert not result['ok']
-    assert calls == ['qstat -f', 'qstat -f']
+    assert len(calls) == 2 and calls[0] == calls[1] and 'qstat -f' in calls[0]
     assert tree(path.parents[2]) == before
 
 
@@ -593,7 +596,7 @@ def test_corrupt_snapshot_records_one_failure_then_watch_recovers(cfg, identity,
     assert failed['cluster']['nodes'] == []
     assert recovered['ok'] and recovered['error'] is None
     assert recovered['last_ok_at'] == recovered['sampled_at']
-    assert fake.calls == ['qstat -f', 'qstat -Q', 'pbsnodes -a']
+    assert [call.operation for call in fake.calls] == ['monitor_probes']
     history = [json.loads(line) for line in (root / 'history.jsonl').read_text().splitlines()]
     assert [row['ok'] for row in history] == [True, False, True]
 
@@ -627,6 +630,6 @@ def test_malformed_status_keeps_data_and_watch_running(cfg, identity, monkeypatc
         for key in ('own', 'cluster', 'warnings'):
             assert failed[key] == previous[key]
     assert recovered['ok'] and recovered['error'] is None
-    assert len(fake.calls) == 9
+    assert len(fake.calls) == 3
     history = [json.loads(line) for line in (monitor.cache_dir(cfg) / 'history.jsonl').read_text().splitlines()]
     assert [row['ok'] for row in history] == [True, False, False, True]
