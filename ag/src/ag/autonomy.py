@@ -17,7 +17,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from uuid import uuid4
+import sys
+from uuid import UUID, uuid4
 
 from ag import __version__, study
 from ag import _autonomy_store as disk
@@ -516,6 +517,14 @@ def apply(previous, event):
                                   started_at=at, run_until=at + RUN_SECONDS, expires_at=at + LEASE_SECONDS)
             state['runs'][run_id] = dict(owner=data['owner'], plan_id=data['plan_id'], round_id=state['current_round'], started_at=at,
                                          ended_at=None, outcome=None, totals=dict.fromkeys(COUNTERS, 0))
+            holder_fields = {'holder_pid', 'holder_started_at', 'holder_host_sha256'}
+            if holder_fields.intersection(data):
+                if (not holder_fields.issubset(data) or type(data['holder_pid']) is not int
+                        or not 0 < data['holder_pid'] <= 2**31 - 1
+                        or datetime.fromisoformat(data['holder_started_at']).tzinfo != timezone.utc):
+                    raise ValueError('Invalid lease holder process identity')
+                _sha256(data['holder_host_sha256'], 'Lease holder host')
+                state['lease'].update({key: data[key] for key in holder_fields})
             # Omit the optional field for ordinary starts, including replay of
             # old events: changing historical state shapes breaks verification.
             if observe_only:
@@ -755,6 +764,25 @@ def apply(previous, event):
             waiting.append({key: data[key] for key in (
                 'object_id', 'record_sha256', 'round_id', 'run_id', 'plan_sha256')})
             waiting[-1].update(plan_id=state['current_plan'], at=at)
+        elif op == 'early-recovered':
+            lease = state['lease']
+            if (set(data) != {'previous_lease', 'reason', 'pid_check', 'early_seconds'}
+                    or state['phase'] != 'paused' or lease is None or data['previous_lease'] != lease
+                    or data['early_seconds'] != max(0, lease['expires_at'] - at)):
+                raise ValueError('Early recovery does not match the current paused lease')
+            text(data['reason'], 'Early recovery reason')
+            checks = ('process-exited', 'pid-reused') if 'holder_pid' in lease else ('legacy-confirmed-stopped',)
+            if data['pid_check'] not in checks:
+                raise ValueError('Invalid early recovery process evidence')
+            state['runs'][lease['run_id']].update(ended_at=at, outcome='early-recovered')
+            state['lease'] = None
+        elif op == 'finish_rejected':
+            run_id = data.get('run_id')
+            if (set(data) != {'run_id', 'reason'} or run_id != next(reversed(state['runs']), None)
+                    or run_id is None or state['runs'][run_id].get('finish_rejection')
+                    or data['reason'] not in ('no_active_lease', 'owner_mismatch', 'lease_expired', 'invalid_finish')):
+                raise ValueError('Invalid finish rejection audit event')
+            state['runs'][run_id]['finish_rejection'] = dict(at=at, reason=data['reason'])
         elif op in ('resume', 'finish', 'end', 'update', 'count', 'recover'):
             if op == 'end' and state['lease'] is None:
                 if data['run_id'] is not None or data['token_sha256'] is not None:
@@ -903,17 +931,18 @@ def begin(cfg, name, plan_id, quote):
             return public(store.commit(snapshot, 'begin', now(), data, apply))
 
 
-def start(cfg, name, plan_id, owner_name, *, takeover_reason=None, recover=False, observe_only=False):
+def start(cfg, name, plan_id, owner_name, *, takeover_reason=None, recover=False, observe_only=False,
+          holder_pid=None):
     if type(observe_only) is not bool:
         raise ValueError('observe_only must be a boolean')
     from ag.autonomy_submission import machine_lock
     with machine_lock():
         _require_no_manual_writer(cfg, name)
         return _start(cfg, name, plan_id, owner_name, takeover_reason=takeover_reason,
-                      recover=recover, observe_only=observe_only)
+                      recover=recover, observe_only=observe_only, holder_pid=holder_pid)
 
 
-def _start(cfg, name, plan_id, owner_name, *, takeover_reason, recover, observe_only):
+def _start(cfg, name, plan_id, owner_name, *, takeover_reason, recover, observe_only, holder_pid):
     with disk.locked(cfg, name, write=True) as store:
         snapshot, stale = load(store, allow_stale=recover)
         old = snapshot['state']['lease']
@@ -926,6 +955,11 @@ def _start(cfg, name, plan_id, owner_name, *, takeover_reason, recover, observe_
                     recovered_stale_state=stale)
         if observe_only:
             data['observe_only'] = True
+        if holder_pid is not None:
+            started = _process_start(holder_pid)
+            if started is None:
+                raise ValueError(f'Lease holder PID {holder_pid} has already exited')
+            data.update(holder_pid=holder_pid, holder_started_at=started, holder_host_sha256=_holder_host())
         from ag import link_health
         from ag.config import link_recheck_settings
         at = now()
@@ -987,6 +1021,75 @@ def change(cfg, name, op, run_id, token, **fields):
         return _change(cfg, name, op, run_id, token, **fields)
 
 
+def _process_start(pid):
+    """Read only the local process birth time. Ambiguous results are failures."""
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        raise ValueError('Holder PID must be a positive local process ID')
+    try:
+        os.kill(pid, 0)
+        observed = subprocess.run(
+            ['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
+            env={**os.environ, 'LC_ALL': 'C', 'TZ': 'UTC'}, timeout=5)
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError('Cannot verify the local lease holder process') from exc
+    if observed.returncode or observed.stderr:
+        raise ValueError('Cannot verify the local lease holder process')
+    try:
+        return datetime.strptime(observed.stdout.strip(), '%a %b %d %H:%M:%S %Y').replace(
+            tzinfo=timezone.utc).isoformat()
+    except ValueError as exc:
+        raise ValueError('Cannot verify the local lease holder start time') from exc
+
+
+def _holder_host():
+    # PID equality and lstart are only meaningful within the same OS boot.
+    try:
+        if sys.platform == 'darwin':
+            boot = subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'], capture_output=True,
+                                  text=True, check=True, timeout=5).stdout
+        elif sys.platform.startswith('linux'):
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text()
+        else:
+            raise ValueError('Local PID verification is unsupported on this OS')
+        return sha256(UUID(boot.strip()).bytes).hexdigest()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError('Cannot verify the OS boot identity of the lease holder') from exc
+
+
+def recover_early(cfg, name, reason, *, confirm_process_stopped=False):
+    """Clear a paused lease using local process evidence or legacy confirmation."""
+    text(reason, 'Early recovery reason')
+    with disk.locked(cfg, name, write=True) as store:
+        snapshot, _ = load(store, allow_stale=True)
+        state = snapshot['state']
+        lease = state['lease']
+        if state['phase'] != 'paused' or lease is None:
+            raise ValueError('Early recovery requires a paused study with a current lease')
+        if 'holder_pid' in lease:
+            if lease['holder_host_sha256'] != _holder_host():
+                raise ValueError('Early recovery requires the OS boot session that recorded the lease holder PID')
+            pid = lease['holder_pid']
+            started = _process_start(pid)
+            if started == lease['holder_started_at']:
+                raise ValueError(f'Lease holder PID {pid} is still running')
+            check = 'process-exited' if started is None else 'pid-reused'
+        elif confirm_process_stopped:
+            check = 'legacy-confirmed-stopped'
+        else:
+            raise ValueError('Legacy lease requires --confirm-process-stopped')
+        at = now()
+        result = public(store.commit(snapshot, 'early-recovered', at, dict(
+            previous_lease=lease, reason=reason, pid_check=check,
+            early_seconds=max(0, lease['expires_at'] - at)), apply))
+        result['in_flight_warning'] = (
+            'Lease recovered while paused. Use read-only ag status to check in-flight and UNKNOWN Attempts '
+            'before resuming; remote operations already dispatched are unaffected.')
+        return result
+
+
 def _change(cfg, name, op, run_id, token, **fields):
     with disk.locked(cfg, name, write=True) as store:
         snapshot, stale = load(store, allow_stale=op == 'recover')
@@ -995,7 +1098,27 @@ def _change(cfg, name, op, run_id, token, **fields):
             data['versions'] = versions()
         at = now()
         inactive_end = op == 'end' and snapshot['state']['lease'] is None
-        if not inactive_end and (op != 'recover' or run_id is not None or token is not None):
+        if op == 'finish':
+            state = snapshot['state']
+            try:
+                owner(state, run_id, data['token_sha256'], at)
+                text(data.get('reason'), 'Finish reason')
+            except ValueError:
+                latest = next(reversed(state['runs']), None)
+                if run_id is not None and run_id == latest and not state['runs'][run_id].get('finish_rejection'):
+                    lease = state['lease']
+                    if not lease:
+                        reason = 'no_active_lease'
+                    elif lease['token_sha256'] != data['token_sha256']:
+                        reason = 'owner_mismatch'
+                    elif at >= lease['run_until']:
+                        reason = 'lease_expired'
+                    else:
+                        reason = 'invalid_finish'
+                    store.commit(snapshot, 'finish_rejected', max(at, state['updated_at']),
+                                 dict(run_id=run_id, reason=reason), apply)
+                raise
+        elif not inactive_end and (op != 'recover' or run_id is not None or token is not None):
             owner(snapshot['state'], run_id, data['token_sha256'], at)
         if op in ('resume', 'count') and snapshot['state']['lease'].get('observe_only', False):
             raise ValueError('Observe-only lease cannot resume or count new actions')
@@ -1381,6 +1504,13 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
             root = study.locate(cfg, name)
             identity = study_identity(root)
             directory = study.local_path(root, root / 'autonomy')
+
+            def slurm_attempts():
+                from ag.attempt import read_manifest
+                from ag.config import for_manifest, scheduler_kind
+                return bool(attempt_ids) and all(
+                    scheduler_kind(for_manifest(cfg, read_manifest(root / 'attempts' / value))) == 'slurm'
+                    for value in attempt_ids)
             present = os.path.lexists(directory)
             with disk.locked(cfg, name, write=True) if present else nullcontext() as store:
                 snapshot = load(store)[0] if store else None
@@ -1398,7 +1528,7 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
                             raise ValueError('A live autonomous lease excludes manual writes until 90 minutes')
                         takeover = True
                 with disk.manual_writers(identity['study_key'], create=True) as writers:
-                    records = _manual_writer_records(writers, root, identity)
+                    records = _manual_writer_records(writers, root, identity, slurm_attempts=slurm_attempts)
                     if state and state['phase'] != 'ended' and any(not row['closed'] for row in records.values()):
                         raise ValueError('An in-flight manual writer already owns the paused study')
                     writer_id = uuid4().hex
@@ -1427,7 +1557,7 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
                 with disk.manual_writers(identity['study_key']) as writers:
                     if writers is None:
                         raise ValueError('Manual writer registry disappeared; preserve evidence')
-                    records = _manual_writer_records(writers, root, identity)
+                    records = _manual_writer_records(writers, root, identity, slurm_attempts=slurm_attempts)
                     row = records.get(writer_id)
                     named = os.stat(filename, dir_fd=writers.fd, follow_symlinks=False)
                     held = os.fstat(writerfd)
@@ -1463,12 +1593,14 @@ def _writer_directory_matches(claim, raw, root, identity, pbs_dirs):
     return all(type(claim[key]) is type(value) and claim[key] == value for key, value in identity.items())
 
 
-def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs=None, diagnostic_only=False):
+def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs=None, diagnostic_only=False,
+                           slurm_attempts=None):
     """Validate writer evidence. The lock-free diagnostic refuses every unfinished writer."""
-    from ag.autonomy_submission import _read_file
+    from ag.autonomy_submission import _read_file, sealed_writer_remount
     if store is None:
         return {}
     records = {}
+    remount_allowed = None
     for filename in os.listdir(store.fd):
         match = re.fullmatch(r'([0-9a-f]{32})\.(claim|complete|release)\.json', filename)
         if not match:
@@ -1490,9 +1622,19 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
         if claim and claim.get('schema') == 'ag-manual-writer/2':
             fields |= {'action', 'attempt_ids'}
         if (not claim or set(claim) != fields
-                or claim['schema'] not in ('ag-manual-writer/1', 'ag-manual-writer/2') or claim['study_path'] != str(root)
-                or not _writer_directory_matches(claim, row['raw'], root, identity, pbs_dirs)):
+                or claim['schema'] not in ('ag-manual-writer/1', 'ag-manual-writer/2') or claim['study_path'] != str(root)):
             raise ValueError('Manual writer study binding changed or claim is missing')
+        remounted = not _writer_directory_matches(claim, row['raw'], root, identity, pbs_dirs)
+        if remounted and (pbs_dirs is not None or slurm_attempts is None or 'complete' not in row
+                          or type(claim['study_device']) is not int or claim['study_device'] == identity['study_device']
+                          or type(claim['study_inode']) is not int or claim['study_inode'] != identity['study_inode']
+                          or claim['study_key'] != identity['study_key']):
+            raise ValueError('Manual writer study binding changed or claim is missing')
+        if remounted:
+            if remount_allowed is None:
+                remount_allowed = slurm_attempts()
+            if not remount_allowed:
+                raise ValueError('Manual writer study binding changed or claim is missing')
         if claim['schema'] == 'ag-manual-writer/2':
             _manual_action(claim['action'], claim['attempt_ids'])
         number(claim['started_at'])
@@ -1506,6 +1648,8 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
                     or completion['claim_sha256'] != sha256(row['raw']).hexdigest()
                     or number(completion['finished_at']) < claim['started_at']):
                 raise ValueError('Manual writer completion does not match its claim')
+            if remounted and not sealed_writer_remount(store, writer_id + '.claim.json', row['raw'], root, identity):
+                raise ValueError('Manual writer lacks a valid original directory seal')
             row['state'] = 'completed'
         elif release is not None:
             if (set(release) != {'schema', 'writer_id', 'claim_sha256', 'released_at', 'quote'}
@@ -1718,7 +1862,7 @@ def run(args):
         result = begin(cfg, name, args.plan, args.quote)
     elif op == 'start':
         result = start(cfg, name, args.plan, args.owner, takeover_reason=args.takeover_reason,
-                       recover=args.recover, observe_only=args.observe_only)
+                       recover=args.recover, observe_only=args.observe_only, holder_pid=args.holder_pid)
     elif op == 'link-recheck':
         result = link_recheck(cfg, name, args.run, args.token, plan_sha256=args.plan_sha256)
     elif op == 'pause':
@@ -1753,7 +1897,13 @@ def run(args):
             outcome=args.outcome, reason=args.reason, mode_review=args.mode_review)
     elif op == 'check':
         result = check(cfg, name, args.run, args.token, action=args.for_action, plan_sha256=args.sha256)
+    elif op == 'recover' and args.early:
+        if args.run is not None or args.token is not None:
+            raise ValueError('Early recovery does not accept a run ID or lease token')
+        result = recover_early(cfg, name, args.reason, confirm_process_stopped=args.confirm_process_stopped)
     else:
+        if op == 'recover' and args.confirm_process_stopped:
+            raise ValueError('--confirm-process-stopped requires --early')
         fields = {}
         if op in ('resume', 'finish', 'end', 'recover'):
             fields['reason'] = args.reason
@@ -1836,6 +1986,7 @@ def register(subparsers):
             child.add_argument('--plan-sha256', required=True)
         if op == 'start':
             child.add_argument('--owner', required=True, help='Session identity')
+            child.add_argument('--holder-pid', type=int, help='Local outer session PID, recorded with its start time')
             child.add_argument('--observe-only', action='store_true', help=(
                 'Acquire a lease only for observing, fetching and organizing the current plan; '
                 'plan expiry is allowed, but confirmation, versions and lease limits still apply'))
@@ -1843,6 +1994,10 @@ def register(subparsers):
             child.add_argument('--recover', action='store_true', help='Replay a verified stale snapshot during expired takeover')
         if op in ('pause', 'resume', 'finish', 'end', 'recover'):
             child.add_argument('--reason', required=True)
+        if op == 'recover':
+            child.add_argument('--early', action='store_true', help='Recover a paused lease before the normal expiry')
+            child.add_argument('--confirm-process-stopped', action='store_true',
+                               help='Confirm the holder stopped when an old lease has no recorded PID')
         if op == 'end':
             child.add_argument('--round', required=True, help='Expected authorization round ID; stale end requests are rejected')
         if op in ('resume', 'finish', 'end', 'update', 'count', 'recover', 'check'):

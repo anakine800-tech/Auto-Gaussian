@@ -1,4 +1,6 @@
 """Bounded SSH/scp transport, replaceable with an inert test implementation."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -74,6 +76,66 @@ class Transport(Protocol):
 
 class TransportError(OSError):
     pass
+
+
+class StatusDeadlineExceeded(TransportError):
+    """The entire status observation exhausted its remote-query budget."""
+
+
+STATUS_BUDGET_SECONDS = 180
+_STATUS_DEADLINE = ContextVar('status_deadline', default=None)
+_STATUS_ERRORS = ContextVar('status_transport_errors', default=None)
+
+
+def status_remaining(seconds):
+    deadline = _STATUS_DEADLINE.get()
+    if deadline is None:
+        return seconds
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StatusDeadlineExceeded('Status observation exceeded its overall deadline; refresh status')
+    return min(seconds, remaining)
+
+
+def flush_status_errors():
+    pending = _STATUS_ERRORS.get()
+    if not pending:
+        return
+    failures = pending[:]
+    pending.clear()
+    token = _STATUS_ERRORS.set(None)
+    try:
+        for transport, detail, paths in failures:
+            transport._record_failure(detail, paths=paths)
+    finally:
+        _STATUS_ERRORS.reset(token)
+
+
+@contextmanager
+def status_budget(seconds=STATUS_BUDGET_SECONDS):
+    """Share one monotonic deadline and defer SSH status diagnostics until outcome."""
+    deadline = _STATUS_DEADLINE.get()
+    if deadline is not None:
+        status_remaining(seconds)
+        yield
+        return
+    failures = []
+    token = _STATUS_DEADLINE.set(time.monotonic() + seconds)
+    errors = _STATUS_ERRORS.set(failures)
+    try:
+        try:
+            status_remaining(seconds)
+            yield
+        except StatusDeadlineExceeded:
+            failures.clear()
+            raise
+        finally:
+            try:
+                flush_status_errors()
+            finally:
+                _STATUS_ERRORS.reset(errors)
+    finally:
+        _STATUS_DEADLINE.reset(token)
 
 
 class SSHConnectionError(TransportError):
@@ -173,7 +235,8 @@ class SSHTransport:
         self._connect_timeout_seconds = cfg['ssh'].get('connect_timeout_seconds', 15)
         self.options = ['-F', cfg['ssh']['config_file'], '-o', 'BatchMode=yes',
                         '-o', 'StrictHostKeyChecking=yes', '-o',
-                        f'ConnectTimeout={self._connect_timeout_seconds}']
+                        f'ConnectTimeout={self._connect_timeout_seconds}',
+                        '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
 
     @property
     def extra_connect_seconds(self):
@@ -304,12 +367,18 @@ class SSHTransport:
     def record_to(self, paths):
         self.error_paths = list(paths)
 
-    def _record_failure(self, detail):
+    def _record_failure(self, detail, *, paths=None):
+        if paths is None:
+            paths = tuple(self.error_paths)
+        deferred = _STATUS_ERRORS.get()
+        if deferred is not None:
+            deferred.append((self, detail, paths))
+            return
         # Preserve even a recovered first SSH failure; never infer a new job
         # state or reissue a side effect because observation failed.
         from ag import journal, state
         safe = redact_stderr(detail, self.cfg)
-        for path in self.error_paths:
+        for path in paths:
             current = state.read(path)
             error = {'at': journal.now(), 'stderr': safe}
             state.write(path, current['state'], exit_status=current.get('exit_status'),
@@ -320,8 +389,10 @@ class SSHTransport:
         ssh = self.cfg['ssh']
         try:
             subprocess.run(['ssh', '-F', ssh['config_file'], '-O', 'exit', ssh['host']],
-                           timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           timeout=status_remaining(5), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
+        except StatusDeadlineExceeded:
+            raise
         except (OSError, subprocess.TimeoutExpired):
             pass  # Preserve the original operation's failure.
 
@@ -354,8 +425,11 @@ class SSHTransport:
                 if (result.returncode != 255 or result.ssh_failure in ('auth', 'host_key')
                         or not self.read_only or index == 1):
                     return result
+            retry_delay = 15
+            if status_remaining(float('inf')) <= retry_delay:
+                raise StatusDeadlineExceeded('Status observation has insufficient time for the SSH retry; refresh status')
             print('Read-only SSH connection failed; retrying once in 15 seconds.', file=sys.stderr)
-            time.sleep(15)
+            time.sleep(retry_delay)
         raise AssertionError('Unreachable retry state')
 
     def run(self, command):
@@ -368,9 +442,19 @@ class SSHTransport:
         def run_once():
             nonlocal index
             index += 1
-            return self._logged_execute(
-                ['ssh', *self.options, self.cfg['ssh']['host'], '--', command.text],
-                command.timeout + self.extra_connect_seconds, command.operation, index)
+            allowance = command.timeout + self.extra_connect_seconds
+            timeout = status_remaining(allowance)
+            try:
+                result = self._logged_execute(
+                    ['ssh', *self.options, self.cfg['ssh']['host'], '--', command.text],
+                    timeout, command.operation, index)
+            except SSHConnectionError as exc:
+                if timeout < allowance and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                    raise StatusDeadlineExceeded('Status observation exceeded its overall deadline; refresh status') from exc
+                status_remaining(allowance)
+                raise
+            status_remaining(allowance)
+            return result
 
         return self._perform_with_cleanup(run_once)
 

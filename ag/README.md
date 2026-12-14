@@ -132,6 +132,9 @@ set_at = "<含时区的 ISO 时间>"
 
 `ag status <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json` 按输入顺序返回状态列表。也可用
 `ag status --study <STUDY>` 查询该 study。普通的已绑定 Attempt 在一个只读探针中查询调度器、回执和声明输出。
+单个 Attempt 的远端查询预算为 180 秒，包括共享探针、连接重试及后续证据查询。超时保留原 status.json。
+APFS 重挂载后，确切绑定 Slurm Attempt 的手动操作可以核验已闭合的原写入登记封存。
+PBS 无封存历史登记继续执行原目录连续性检查，预留诊断通过脱敏的 `stage`、`reason` 返回。
 同一入口的多个已绑定 Attempt 共用一条队列查询。批量队列无法安全拆分时逐单执行确切查询。
 待核清的 UNKNOWN、自主观察以及已有取消声明的 Attempt 按各自核验顺序查询。取消复核使用取得锁后读取的原始确切队列证据。
 
@@ -850,7 +853,10 @@ ag autonomy recover --study '<STUDY>' --reason '<关闭过期租约并保留记�
 
 上面两条是不同处理方式。无令牌的 `recover` 可在 90 分钟到期后记录并关闭旧租约，
 即使旧计划已经过期，也可随后创建新计划；它只关闭唤醒，保留授权轮次状态与计数，不会开始运行或清除暂停。
-未到期的租约不能这样关闭。
+提前清租须先暂停，然后执行 `ag autonomy recover --study '<STUDY>' --early --reason '<原因>'`。
+如果 `start` 使用了 `--holder-pid`，提前清租必须由记录该 PID 的本机证实原进程已退出。
+旧租约没有 PID 时，还须传 `--confirm-process-stopped`。清租后保持暂停，并提示用只读 `ag status` 核清在途和 UNKNOWN Attempt。
+提前清租记录 `early-recovered`。当前或最近一次唤醒的 `finish` 被拒时最多记录一次 `finish_rejected`。
 
 计数只追加本地意图，按请求、对象、失败类别、授权轮次和唤醒运行追溯：
 
