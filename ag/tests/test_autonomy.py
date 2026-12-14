@@ -1149,9 +1149,9 @@ def test_observation_baseline_is_original_read_not_a_later_read(cfg, prepared, m
     state.write(path, 'submitting')
     seed_submission(path)
     original = status._publication_scope
-    def scope(target, current, publication):
+    def scope(target, current, publication, on_failure):
         state.write(target, 'cancelled', note='Cancellation between initial read and scope')
-        return original(target, current, publication)
+        return original(target, current, publication, on_failure)
     monkeypatch.setattr(status, '_publication_scope', scope)
     with pytest.raises(ValueError, match='changed during observation'):
         status.check(cfg, path, Fake(cfg))

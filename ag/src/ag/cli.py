@@ -158,13 +158,17 @@ def _status_command(cfg, args, make_transport):
     ids = ids or [row['attempt_id'] for row in attempt.all_attempts(cfg, args.study)]
     results = [None] * len(ids)
 
-    def observe(index, path, selected, observation, prefetched=None):
+    from ag.transport import STATUS_BUDGET_SECONDS, status_budget
+    from time import monotonic
+
+    def observe(index, path, selected, observation, prefetched=None, batch_seconds=0):
         transport = make_transport(selected, read_only=True)
         transport, options = _observation_options(transport, observation)
         transport = status.StatusQueueTransport(transport)
         if prefetched is not None:
             options['prefetched'] = prefetched
-        result = cancel.observe_status(selected, path, transport, **options)
+        with status_budget(STATUS_BUDGET_SECONDS - batch_seconds):
+            result = cancel.observe_status(selected, path, transport, **options)
         results[index] = dict(attempt_id=ids[index], **result)
 
     def collect_error(index, exc):
@@ -203,12 +207,15 @@ def _status_command(cfg, args, make_transport):
                 except (ValueError, OSError, KeyError) as exc:
                     collect_error(index, exc)
             queues = {}
+            batch_seconds = 0
             if len(ready) > 1 and len({item[5] for item in ready}) == len(ready):
                 transport = make_transport(ready[0][2], read_only=True)
                 if hasattr(transport, 'record_to'):
-                    transport.record_to([item[1] for item in ready if item[6] is None])
+                    transport.record_to([])
+                started = monotonic()
                 try:
-                    queues = status.probe_status(ready[0][2], [(item[3], item[5]) for item in ready], transport)
+                    with status_budget():
+                        queues = status.probe_status(ready[0][2], [(item[3], item[5]) for item in ready], transport)
                 except ValueError:
                     # Discard a damaged envelope. An exact new read may isolate
                     # malformed bytes specific to a different job.
@@ -217,10 +224,12 @@ def _status_command(cfg, args, make_transport):
                     for index, *_ in ready:
                         collect_error(index, exc)
                     continue
+                finally:
+                    batch_seconds = monotonic() - started
             for index, path, selected, manifest, current, job, observation in ready:
                 prefetched = (manifest, current, queues[job]) if job in queues else None
                 try:
-                    observe(index, path, selected, observation, prefetched=prefetched)
+                    observe(index, path, selected, observation, prefetched=prefetched, batch_seconds=batch_seconds)
                 except (ValueError, OSError, KeyError) as exc:
                     collect_error(index, exc)
     if args.json:

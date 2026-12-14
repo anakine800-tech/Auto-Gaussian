@@ -1,15 +1,17 @@
 """Read-only scheduler observations and conservative unknown reconciliation."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import os
 import re
 import json
 import time
 from datetime import datetime, timezone
+from uuid import uuid4
 from ag import attempt, journal, remote, state, slurm, submission, budget, study
 from ag.config import for_manifest, scheduler_kind, incomplete_observe_interval, PBS_SHORT_OBSERVATION_SECONDS
 from ag.transport import bound_transport
-from ag.transport import Result, require_ok, run_probes, TransportError
+from ag.transport import (Result, require_ok, run_probes, TransportError,
+                          StatusDeadlineExceeded, flush_status_errors, status_budget, status_remaining)
 
 
 def parse_jobs(text):
@@ -224,7 +226,7 @@ def scheduler_absent(result):
         result.stderr.strip() or result.stdout.strip(), flags=re.IGNORECASE))
 
 
-def _publication_scope(path, current, publication):
+def _publication_scope(path, current, publication, on_failure):
     """Defer autonomous local writes until a fresh publication qualification."""
     pending_query = publication is not None
     pending_unknown = current['state'] == 'submitting'
@@ -233,23 +235,23 @@ def _publication_scope(path, current, publication):
     note = 'Interrupted submission; read-only reconciliation required'
     if publication is None:
         journal.append(path.parent.parent, 'status', path.name, 'query', queried_state)
-        if pending_unknown:
-            if state.read(path) != expected:
-                raise ValueError('Attempt state changed during observation; refresh required')
-            current = state.write(path, 'unknown', note=note)
-            expected = current
-        pending_unknown = False
-    elif pending_unknown:
+    if pending_unknown:
         current = {**current, 'state': 'unknown', 'note': note}
+        if publication is None:
+            on_failure.append(lambda: _publish_pending_unknown(publish))
 
     @contextmanager
-    def publish(verify=None):
+    def publish(verify=None, *, check_deadline=True):
         nonlocal pending_query, pending_unknown, expected
         with publication() if publication is not None else nullcontext() as autonomy_state:
+            if check_deadline:
+                status_remaining(0)
             if state.read(path) != expected:
                 raise ValueError('Attempt state changed during observation; refresh required')
             if verify is not None:
                 verify()
+            flush_status_errors()
+            on_failure.clear()
             if pending_query:
                 journal.append(path.parent.parent, 'status', path.name, 'query', queried_state)
                 pending_query = False
@@ -259,6 +261,53 @@ def _publication_scope(path, current, publication):
             yield autonomy_state
             expected = state.read(path)
     return current, publish
+
+
+def _publish_pending_unknown(publish):
+    with publish():
+        pass
+
+
+def _start_unknown_query(path, current, publication, publish, on_failure):
+    # Preserve status.json on deadline while revoking older negative evidence
+    # before remote I/O. The resolver checks the newest journal generation.
+    query_id = uuid4().hex
+    with publication() if publication is not None else nullcontext():
+        if state.read(path) != current:
+            raise ValueError('Attempt state changed during observation; refresh required')
+        journal.append(path.parent.parent, 'unknown_status', path.name, 'started', query_id)
+
+    def invalidate():
+        with publish():
+            state.write(path, 'unknown', unknown_reconciliation=None, unknown_directory_idle=None,
+                        note='Read-only UNKNOWN reconciliation in progress')
+
+    on_failure.append(invalidate)
+    return query_id
+
+
+def _defer_binding(publish, path, manifest, current, job, publication, *, source=None, verify=None):
+    note = 'Read-only start receipt reconciliation' if source else 'Read-only scheduler reconciliation'
+    fields = dict(job_id=submission.qualified(manifest, job), note=note)
+    if current.get('unknown_outcome'):
+        fields['unknown_outcome'] = 'tracking'
+    if source:
+        fields.update(start_reconciliation=source, unknown_reconciliation=None)
+
+    bound = False
+
+    @contextmanager
+    def publish_bound(*, check_deadline=True):
+        nonlocal bound
+        with publish(None if bound else verify, check_deadline=check_deadline and not bound) as autonomy_state:
+            if not bound:
+                binding = {} if publication is None else {'autonomy_state': autonomy_state}
+                submission.record(path, manifest, job, **binding)
+                state.write(path, 'submitted', **fields)
+                bound = True
+            yield autonomy_state
+
+    return dict(current, state='submitted', **fields), publish_bound
 
 
 def _collect_unknown_absence(path):
@@ -418,7 +467,9 @@ def probe_status(cfg, entries, transport):
             raise ValueError('Status probe exceeds 64 KiB; shorten configured path')
         middle = len(entries) // 2
         return {**probe_status(cfg, entries[:middle], transport), **probe_status(cfg, entries[middle:], transport)}
+    status_remaining(0)
     raw = run_probes(transport, command)
+    status_remaining(0)
     observed_at = time.time()
     queues = _shared_queue(cfg, entries, raw['queue'])
     return {job: StatusProbe(observed_at, queues[job], raw[f'start_{i}'], raw[f'exit_{i}'], raw[f'output_{i}'],
@@ -436,27 +487,38 @@ def _known_probe(cfg, manifest, current, job, path, transport, prefetched):
 
 
 def check(cfg, path, transport, *, publication=None, reconcile_unknown=False, prefetched=None):
+    on_failure = []
+    with status_budget(), ExitStack() as reads:
+        try:
+            return _check(cfg, path, transport, publication, reconcile_unknown, prefetched, reads, on_failure)
+        except StatusDeadlineExceeded:
+            raise
+        except (ValueError, OSError, KeyError):
+            for invalidate in tuple(on_failure):
+                invalidate()
+            raise
+
+
+def _check(cfg, path, transport, publication, reconcile_unknown, prefetched, reads, on_failure):
     m = attempt.read_manifest(path)
     cfg = for_manifest(cfg, m)
     attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
     transport = bound_transport(transport, cfg)
     if m.get('scheduler') == 'slurm':
         return check_slurm(cfg, path, transport, m, publication=publication,
-                           reconcile_unknown=reconcile_unknown, prefetched=prefetched)
+                           reconcile_unknown=reconcile_unknown, prefetched=prefetched, reads=reads,
+                           on_failure=on_failure)
     if hasattr(transport, 'record_to'):
         transport.record_to([path] if publication is None else [])
     m, current = attempt.read_manifest(path), state.read(path)
     if current.get('node_placement', {}).get('state') == 'mismatch':
         raise ValueError('Recorded target-node mismatch; human review required before further operations')
-    current, publish = _publication_scope(path, current, publication)
+    original = current
+    current, publish = _publication_scope(path, current, publication, on_failure)
+    reconciled_job = None
     if current['state'] == 'unknown':
         collect = _collect_unknown_absence(path)
-        if collect:
-            # A failed or ambiguous later query must not leave an older
-            # negative observation available for a human resolution.
-            with publish():
-                state.write(path, 'unknown', unknown_reconciliation=None, unknown_directory_idle=None,
-                            note='Read-only UNKNOWN reconciliation in progress')
+        query_id = _start_unknown_query(path, original, publication, publish, on_failure) if collect else None
         identity = _unknown_account(cfg) if collect else None
         if current.get('unknown_outcome') == 'unknown_pending_reconcile':
             from ag.autonomy_submission import check_unknown_identity
@@ -500,16 +562,13 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False, pr
                     raise ValueError('Start receipt exact-job identity/entry mismatch')
             elif not scheduler_absent(result):
                 require_ok(result, 'start receipt exact qstat')
-            with submission.start_receipt_binding(cfg, path, m, transport, start, username, identity) as (source, verify):
-                if read_receipt(cfg, m, transport, 'ag-start.json') != start:
-                    raise ValueError('Start receipt changed during reconciliation')
-                with publish(verify) as autonomy_state:
-                    binding = {} if publication is None else {'autonomy_state': autonomy_state}
-                    submission.record(path, m, candidate, **binding)
-                    current = state.write(path, 'submitted', job_id=submission.qualified(m, candidate),
-                                          note='Read-only start receipt reconciliation',
-                                          start_reconciliation=source, unknown_reconciliation=None,
-                                          **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
+            source, verify = reads.enter_context(
+                submission.start_receipt_binding(cfg, path, m, transport, start, username, identity))
+            if read_receipt(cfg, m, transport, 'ag-start.json') != start:
+                raise ValueError('Start receipt changed during reconciliation')
+            reconciled_job = candidate
+            current, publish = _defer_binding(publish, path, m, current, candidate, publication,
+                                              source=source, verify=verify)
         else:
             evidence = _unknown_absence(cfg, m, matches, username, identity, start) if collect else None
             idle = None
@@ -520,12 +579,12 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False, pr
                 journal.append(path.parent.parent, 'status', path.name, 'unknown', 'No unique scheduler evidence; human review required')
                 if collect:
                     return state.write(path, 'unknown', unknown_reconciliation=evidence, unknown_directory_idle=idle,
-                                       note='No unique scheduler evidence; human review required')
+                                       unknown_query_id=query_id, note='No unique scheduler evidence; human review required')
                 return {**current, 'note': 'No unique scheduler evidence; remains unknown. Human review required.'}
     if not can_share(current, 'pbs'):
         with publish():
             return current
-    job_id = submission.verified_job(path, m, current)
+    job_id = reconciled_job or submission.verified_job(path, m, current)
     probe = _known_probe(cfg, m, current, job_id, path, transport, prefetched)
     start = _receipt(m, 'ag-start.json', job_id, probe.start)
     end = _receipt(m, 'ag-exit.json', job_id, probe.exit)
@@ -546,7 +605,14 @@ def check(cfg, path, transport, *, publication=None, reconcile_unknown=False, pr
         from ag.node_targeting import retain_placement, start_placement
         proof = (start_placement(cfg, path, m, current, job, start)
                  if 'node_target' in m else nullcontext((None, lambda: None)))
-        with proof as (start_evidence, verify), publish():
+        with ExitStack() as final:
+            # A recovered binding must exist before the node-start proof can
+            # pin it. All remote reads are already finished at this point.
+            if reconciled_job is not None:
+                final.enter_context(publish())
+            start_evidence, verify = final.enter_context(proof)
+            if reconciled_job is None:
+                final.enter_context(publish())
             verify()
             if 'node_target' in m:
                 evidence_job = job
@@ -713,18 +779,17 @@ def _slurm_queue_result(result):
     return slurm.parse_queue(require_ok(result, 'squeue exact job'))
 
 
-def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=False, prefetched=None):
+def check_slurm(cfg, path, transport, m, *, publication, reconcile_unknown, prefetched, reads, on_failure):
     username = None
     if hasattr(transport, 'record_to'):
         transport.record_to([path] if publication is None else [])
     current = state.read(path)
-    current, publish = _publication_scope(path, current, publication)
+    original = current
+    current, publish = _publication_scope(path, current, publication, on_failure)
+    reconciled_job = None
     if current['state'] == 'unknown' and not current.get('job_id'):
         collect = _collect_unknown_absence(path)
-        if collect:
-            with publish():
-                state.write(path, 'unknown', unknown_reconciliation=None, unknown_directory_idle=None,
-                            note='Read-only UNKNOWN reconciliation in progress')
+        query_id = _start_unknown_query(path, original, publication, publish, on_failure) if collect else None
         identity = _unknown_account(cfg) if collect else None
         if current.get('unknown_outcome') == 'unknown_pending_reconcile':
             from ag.autonomy_submission import check_unknown_identity
@@ -748,16 +813,13 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
                 raise ValueError('Start receipt exact-job identity/entry mismatch')
             slurm.parse_accounting(require_ok(transport.run(remote.slurm_accounting(candidate)), 'start receipt exact sacct'),
                                    candidate, name=m['attempt_id'], username=username)
-            with submission.start_receipt_binding(cfg, path, m, transport, start, username, identity) as (source, verify):
-                if read_receipt(cfg, m, transport, 'ag-start.json') != start:
-                    raise ValueError('Start receipt changed during reconciliation')
-                with publish(verify) as autonomy_state:
-                    binding = {} if publication is None else {'autonomy_state': autonomy_state}
-                    submission.record(path, m, candidate, **binding)
-                    current = state.write(path, 'submitted', job_id=submission.qualified(m, candidate),
-                                          note='Read-only start receipt reconciliation',
-                                          start_reconciliation=source, unknown_reconciliation=None,
-                                          **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
+            source, verify = reads.enter_context(
+                submission.start_receipt_binding(cfg, path, m, transport, start, username, identity))
+            if read_receipt(cfg, m, transport, 'ag-start.json') != start:
+                raise ValueError('Start receipt changed during reconciliation')
+            reconciled_job = candidate
+            current, publish = _defer_binding(publish, path, m, current, candidate, publication,
+                                              source=source, verify=verify)
         elif len(matches) != 1:
             evidence = _unknown_absence(cfg, m, matches, username, identity, start) if collect else None
             idle = None
@@ -766,20 +828,18 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
                 idle = _unknown_directory(cfg, m, current, evidence, transport, names)
             with publish():
                 return state.write(path, 'unknown', note='No unique Slurm job evidence; human review required',
-                                   **({'unknown_reconciliation': evidence, 'unknown_directory_idle': idle} if collect else {}))
+                                   **({'unknown_reconciliation': evidence, 'unknown_directory_idle': idle,
+                                       'unknown_query_id': query_id} if collect else {}))
         else:
             job = next(iter(matches))
             _check_unknown_candidate(cfg, m, current, transport, job,
                 [(row['job_id'], row.get('name')) for row in jobs if row['owner'] == username])
-            with publish() as autonomy_state:
-                binding = {} if publication is None else {'autonomy_state': autonomy_state}
-                submission.record(path, m, job, **binding)
-                current = state.write(path, 'submitted', job_id=submission.qualified(m, job), note='Read-only scheduler reconciliation',
-                    **({'unknown_outcome': 'tracking'} if current.get('unknown_outcome') else {}))
+            reconciled_job = job
+            current, publish = _defer_binding(publish, path, m, current, job, publication)
     if current['state'] not in ('submitted', 'running', 'unknown', 'interrupted', 'finished', 'fetched', 'cancelled'):
         with publish():
             return current
-    job = submission.verified_job(path, m, current)
+    job = reconciled_job or submission.verified_job(path, m, current)
     probe = _known_probe(cfg, m, current, job, path, transport, prefetched)
     observed_user = require_ok(probe.identity, 'identity').strip()
     remote.slurm_token(observed_user)
@@ -845,9 +905,14 @@ def check_slurm(cfg, path, transport, m, *, publication=None, reconcile_unknown=
                    elapsed=row['elapsed'], allocated_cpus=row['allocated_cpus'])
     # Completion is scheduler completion only, never scientific acceptance.
     if row['state'] in slurm.TERMINAL:
+        status_remaining(0)
+        if reconciled_job is not None:
+            # The exact binding must precede settlement. No remote reads follow.
+            with publish():
+                pass
         budget.settle(cfg, m, row['elapsed'], job_id=submission.qualified(m, job), publication=publication)
         target = 'fetched' if current['state'] == 'fetched' else 'finished'
-        with publish():
+        with publish(check_deadline=False):
             return state.write(path, target, exit_status=row['exit_code'], completion_source='sacct',
                                note='Slurm terminal state; inspect program outputs before scientific acceptance', **details)
     with publish():

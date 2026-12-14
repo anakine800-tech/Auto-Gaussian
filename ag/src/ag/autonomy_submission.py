@@ -564,6 +564,22 @@ def _publish_study_record(store, name, raw, path, identity):
         store.exclusive(name, raw, before_sync=lambda fd: _study_directory.bind_new(fd, raw, fingerprint))
 
 
+def sealed_writer_remount(store, name, raw, path, identity):
+    """Verify the existing seal on the original claim without rebinding it."""
+    current = study_identity(path, apfs=True)
+    digest = current.pop('apfs_directory_sha256', None)
+    if current != identity or digest is None:
+        return False
+    with os.fdopen(store.open(name, os.O_RDONLY), 'rb') as source:
+        fd = source.fileno()
+        before = _fingerprint(os.fstat(fd))
+        if source.read() != raw or _study_directory.matches_binding(fd, raw, digest) is not True:
+            return False
+        named = os.stat(name, dir_fd=store.fd, follow_symlinks=False)
+        return (before == _fingerprint(os.fstat(fd)) == _fingerprint(named)
+                and study_identity(path, apfs=True) == dict(identity, apfs_directory_sha256=digest))
+
+
 class _PbsDirectories:
     """Persistent identities are accepted only by the PBS accounting reader."""
     def __init__(self, retirement=None):
@@ -1389,6 +1405,22 @@ def _resolution_observation(cfg, record, manifest, report, consumed, raw, kind):
 def _negative_unknown(cfg, record, manifest, report, consumed, current):
     evidence = current.get('unknown_reconciliation')
     _object_require(isinstance(evidence, dict), 'UNKNOWN resolution requires a formal read-only observation')
+    journal_path = _record_location(record).parent.parent / 'journal.jsonl'
+    try:
+        events = _read_file(journal_path).splitlines()
+    except FileNotFoundError:
+        _remember_absence(journal_path)
+        events = ()
+    query_id = None
+    for raw in reversed(events):
+        event = json.loads(raw)
+        if (event.get('action') == 'unknown_status' and event.get('attempt_id') == manifest['attempt_id']
+                and event.get('result') == 'started'):
+            query_id = event['detail']
+            _require(re.fullmatch('[0-9a-f]{32}', query_id) is not None, 'Invalid UNKNOWN query generation')
+            break
+    _object_require(query_id == current.get('unknown_query_id'),
+                    'UNKNOWN observation superseded by a later status query')
     _object_require('account_sha256' in evidence, 'UNKNOWN observation needs fresh account-bound status evidence')
     _fields(evidence, {'schema', 'observed_at', 'scheduler', 'job_name', 'matches', 'start_absent', 'account_sha256'},
             'UNKNOWN observation')

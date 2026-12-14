@@ -11,7 +11,7 @@ from string import Template
 from ag import capacity, pbs, remote
 from ag.config import (RESOURCE_TIERS, committed_cap, optional_resource_caps, scheduler_kind,
                        select_cluster, shared_clusters)
-from ag.transport import SSHTransport, TransportError, require_ok, run_probes
+from ag.transport import SSHTransport, TransportError, redact_stderr, require_ok, run_probes
 
 # Append the whole node without changing existing option order or the default.
 FRACTIONS = ('1/2', '1/4', '1')
@@ -212,6 +212,29 @@ def _check_own_allocations(jobs, username, rows):
         raise ValueError('PBS login-account node allocation could not be reconciled')
 
 
+class _ReservationEvidenceError(ValueError):
+    pass
+
+
+def _reservation_diagnostic(cfg, error):
+    # Only fixed labels reach the redactor. Raw failures may carry identifiers
+    # that are outside the scope of SSH redaction.
+    stage, reason = 'reservation_reconciliation', 'evidence_unverified'
+    if isinstance(error, _ReservationEvidenceError):
+        stage = 'reservation_registry'
+        error = error.__cause__
+        if str(error) == 'Original PBS directory evidence is missing or inconsistent':
+            reason = 'original_directory_unverified'
+        elif str(error).startswith('Manual writer'):
+            reason = 'manual_writer_unverified'
+    elif str(error) == 'Local and PBS login-account identities differ':
+        stage, reason = 'account_identity', 'identity_unverified'
+    if isinstance(error, OSError):
+        reason = 'local_io_failed'
+    return {key: redact_stderr(value, cfg) if 'ssh' in cfg else value
+            for key, value in dict(stage=stage, reason=reason).items()}
+
+
 def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account_server=None):
     from ag import autonomy_submission as records, config, pbs_retirement, route, status
     identity = config.cached_ssh_identity(cfg)
@@ -228,7 +251,12 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
     retirement = pbs_retirement.live_verifier(source, **options)
     with records.machine_lock(create=False):
         options = {'retirement': retirement} if retirement is not None else {}
-        local = records.read_pbs_reservations(source, **options)['placements']
+        try:
+            local = records.read_pbs_reservations(source, **options)['placements']
+        except TransportError:
+            raise
+        except (ValueError, OSError) as exc:
+            raise _ReservationEvidenceError(str(exc)) from exc
         held = 0
         mapped = []
         for item in local:
@@ -283,6 +311,7 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
     if response.returncode == 255:
         require_ok(response, 'PBS login-account query')
     notice = False
+    diagnostic = None
     try:
         if not pbs.query_stderr_ok(response):
             raise ValueError('PBS login-account query unavailable')
@@ -298,11 +327,14 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
         except TransportError:
             raise
         except (ValueError, OSError) as exc:
+            diagnostic = _reservation_diagnostic(cfg, exc)
             raise ValueError('Shared-account local reservations could not be verified') from exc
         result = dict(occupied_queue_account=dict(server=server, committed=running + queued + held,
                                                   queued=queued + held))
     except ValueError as exc:
         result = dict(occupied_queue_error=str(exc))
+    if diagnostic is not None:
+        result['occupied_queue_diagnostic'] = diagnostic
     if notice:
         result['occupied_queue_notice'] = pbs.KEX_NOTICE_DETAIL
     for row in rows:
@@ -526,9 +558,12 @@ def candidates(cfg, cluster='default', *, now=None, live=False):
         selectable = any(o['selectable'] for o in opts)
         selectable_reason = next((o['selectable_reason'] for o in opts if o['selectable']),
                                  opts[0]['selectable_reason'] if opts else reason)
-        result.append(dict(name=name, priority_group=groups.get(name), order=i + 1,
-                           priority=i + 1, status=status, reason=reason, options=opts,
-                           selectable=selectable, selectable_reason=selectable_reason))
+        candidate = dict(name=name, priority_group=groups.get(name), order=i + 1,
+                         priority=i + 1, status=status, reason=reason, options=opts,
+                         selectable=selectable, selectable_reason=selectable_reason)
+        if 'occupied_queue_diagnostic' in row:
+            candidate['occupied_queue_diagnostic'] = row['occupied_queue_diagnostic']
+        result.append(candidate)
     result = dict(schema='ag-node-targets/1', cluster=cluster, fresh=fresh,
                   sampled_at=sampled_at, valid_until=valid_until, nodes=result,
                   status='ok' if fresh else 'cache_unavailable',

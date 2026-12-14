@@ -14,7 +14,8 @@
 - `paused`：不 prepare、submit、补救、改投或自主取消。有效租约仍由当前持有者观察。paused 且无有效 lease 时直接手动执行 `ag status` / `ag fetch`，不为此申请 `observe-only`。暂停不会取消在跑作业。
 - 可运行：正式 `start` 取得新 run/token，核对计划确认、ag/RDKit/GoodVibes、计划与规则到期及快照新鲜度。每个动作都用本次身份，不复用以前的 check 结果。
 - start 返回的 `link_health` 须进入本次简报：列判定时间、各入口 relay_group、状态及 age_seconds；无字段是旧实现，不推定健康。全部 relay 失败且独立入口成功为链路中断；全部入口失败按本机断网处理。部分 relay 失败按单入口规则，缺失/过期/损坏保持未知。
-- 60 分钟前保存并 `finish`；到点或失权立即停止发布。旧租约至 90 分钟才可显式接管并留原因；不能换 token 续权。接管不撤销暂停，不重置预算。
+- 60 分钟前保存并 `finish`，到点或失权立即停止发布。默认 90 分钟后才可接管或回收租约。接管保留暂停及预算。
+- 可用 `start --holder-pid <本机外层会话 PID>` 记录持有者。负责人暂停后可显式执行 `recover --early --reason '<原因>'`，本机须核实原进程已退出。无 PID 的旧租约须加 `--confirm-process-stopped`。清租后保持暂停，先只读核清仍在途或 UNKNOWN 的 Attempt。
 
 ## 2. 观察、取回、保留证据
 
