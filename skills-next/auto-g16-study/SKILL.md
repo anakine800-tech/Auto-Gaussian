@@ -55,6 +55,8 @@ v4.8.3 提供绑定计划的 route、prepare、submit 和本地证据写入保�
 
 第 5 步审阅发现 facts 解析错误时，先运行 `ag facts <Attempt> --reparse --dry-run --out <study外的新文件.json>` 给负责人看逐字段差异；人同意后正式执行 `--reparse`（旧版归档保留），在 study.md 进度日志记录哪些 Attempt、重新解析原因及旧/新 SHA-256 前 12 位；命令列出的引用旧完整哈希的已签内容须由负责人重新确认，不自动继承旧签字。能量、频率或收敛字段出现非预期变化时停下报告，不直接正式执行。
 
+T255 的 [thermo](../auto-g16-recipes/cards/thermo.md) 与 [profile](../auto-g16-recipes/cards/profile.md#自旋面与共同参考态) 可离线复核已有候选日志。跨态比较须审阅波函数和方法来源，研究提交的适用范围以方法表为准。
+
 ## 登记对象与采用结果
 
 会话可以运行 `ag catalog object`、`member`、`report-kind`、`show`、`suggest`，

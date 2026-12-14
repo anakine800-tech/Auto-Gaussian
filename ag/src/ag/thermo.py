@@ -118,7 +118,8 @@ def _pairing_evidence(directory, facts, sp_directory, sp_facts, geometry):
     if sha256(data).hexdigest() != item.get('sha256'):
         raise ValueError(f'{sp_directory.name}: SPC input hash differs from manifest')
     science = validate(data.decode(), manifest['cores'], manifest['mem_gb'],
-                       parent_chk=manifest.get('parent_chk') is not None)
+                       parent_chk=manifest.get('parent_chk') is not None,
+                       allow_general_basis='general_basis' in manifest.get('science', {}))
     if science.get('qst_mode') or re.search(r'\b(?:opt|irc|scan)\b', science['route'], re.I):
         raise ValueError(f'{sp_directory.name}: SPC requires a single-point input, not optimization/IRC/scan')
     if re.search(r'\bunits?\b', science['route'], re.I):
@@ -384,6 +385,17 @@ def calculate_thermo(attempts, *, study=None, temp=298.15, conc=1.0, qs='grimme'
                     'free energy, including conformational mixing and degeneracy. Both are in Hartree.'}
 
 
+def spin_notes(source):
+    notes = []
+    for item in source.get('spin_sections', []):
+        fields = [f"{key}={item[key] if item[key] is not None else 'unknown'}" for key in (
+            'charge', 'multiplicity', 'scf_method', 'scf_line', 's2', 's2_after_annihilation',
+            's2_line', 'wavefunction_stability', 'wavefunction_stability_line_number')]
+        notes.append(f"- {source['attempt_id']} / section {item['section_index']} "
+                     + ', '.join(fields) + f" / {item['route']}")
+    return notes
+
+
 def write_analysis(result, study_dir):
     analyses = Path(study_dir) / 'analyses'
     analyses.mkdir(parents=True, exist_ok=True)
@@ -436,6 +448,10 @@ def write_analysis(result, study_dir):
             source = row[key]
             lines.append(f"| {row['attempt_id']} | {key} | {source['attempt_id']} | "
                          f"{source['section_index']} | {source['start_line']}–{source['end_line']} |")
+    for row in result['rows']:
+        lines.extend(spin_notes(row['frequency_source']))
+        if row['spc_attempt_id']:
+            lines.extend(spin_notes(row['electronic_energy_source']))
     lines += ['', '| Frequency Attempt | SP Attempt | RMSD (Å) | SP input geometry SHA-256 | Frequency final geometry SHA-256 |',
               '|---|---|---:|---|---|']
     for row in result['rows']:

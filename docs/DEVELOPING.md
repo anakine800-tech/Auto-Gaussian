@@ -93,6 +93,11 @@ SCNet 类末级运行加排队最多 4 个。兜底排队上限 `routing.max_que
 评估候选须不同 cell 且按原 main/small 排序严格更优。评估结果带 `evaluation_only=True` 和 `evaluate_from`，仅供判断候选。T239 使用独立核验的改投来源，经标准提交重新核对容量、排序和账号额度。旧 T187 组合只作历史证据。
 路由示例与能力过滤见 [CLI 说明](../ag/README.md#提交阶梯与整节点t185)。2026-10-31 发布的 v4.8.0 记录了 T185/T186 的集成、真实验证及其范围。[发布说明](../CHANGELOG.md#v480)
 
+### 普通 Gaussian 内联通用基组
+
+严格手动 prepare 在分配序号前复核每个 Cartesian 中心的基组及 ECP，重建的中心定义随 manifest 归档。verified_files 从原字节重建定义。Gen Pseudo=Read 等价 GenECP。命名基组支持 STO-3G、受支持的 6-31/6-311 写法、Def2SVP/Def2TZVP/Def2TZVPP、LANL2DZ、SDD。接受显式 S/P/SP/D/F/G 收缩与受限格式的显式 ECP，命名 ECP 限 Cu 的 LANL2DZ/SDD。拒绝外部文件、可选中心、未覆盖或重复中心、冲突的 D/F 形式及其他读入段。
+分析核对清单、输入字节与实际日志段。属同一元素但中心分配不均匀，物种间缺显式对应时拒绝比较。普通 route-only protocol、CP、IRC、ASM 和自主策略继续保留原方法边界。科学方法表待真机和负责人审阅。
+
 ### Gaussian 放宽输入的冻结与复核
 
 为防止 Link1 后段绕过资源或文件检查，以及未核验方法被误当作已核验方法，

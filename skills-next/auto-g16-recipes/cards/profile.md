@@ -9,7 +9,7 @@
 
 ## 1. 适用范围
 
-适用于主族闭壳层、同一势能面的已审阅路径。把同一 study 中不同物种的有限构象系综 G 按计量组合为一条有序反应路径。纯本地确定性分析，不查询配置、不连接服务器、不修改 Attempt 或已有 thermo。计算前由 LLM 写 profile 定义、人审阅物种身份、路径、构象平衡和循环闭合假设；工具不推断机理，不证明构象覆盖完整。
+常规研究按方法表审阅主族闭壳层同面路径。T255 可离线比较来源完整的开壳层候选，金属与开壳层科研方法待确认。把同一 study 中不同物种的有限构象系综 G 按计量组合为一条有序反应路径。纯本地确定性分析，不查询配置、不连接服务器、不修改 Attempt 或已有 thermo。计算前由 LLM 写 profile 定义、人审阅物种身份、路径、构象平衡和循环闭合假设；工具不推断机理，不证明构象覆盖完整。
 
 科学规则来自 `archive/docs/end-to-end-reaction-computation-workflow.md` 的 R02、R06、R13、R14；仅采用守恒、共同参考态、热化学口径和不确定性分析，不沿用旧工作流。分子式纯函数改写来源见 `ag/_profile_sources.py` 文件头。
 
@@ -19,7 +19,7 @@
 
 每个物种独立生成 `ag thermo` 输出，并保留其各行引用的 study/attempts 下的 `facts.json`、`final.xyz`。读入的事实必须对应生成该 thermo 时的最终结果；改变输出、事实或热化学设置后，重新生成 thermo。不要手工改能量列。程序重算构象分配函数以核对 `ensemble_G`，不用 `weighted_mean_G`。
 
-也可直接引用一组已取回完整 Gaussian 日志的 Attempt（需 manifest）；profile 用同版本 GoodVibes 4.3.0 在内存中计算 qRRHO，不写 facts/thermo。TS 用此通路，因为现有 `ag thermo` 只接受极小值。虚频不反转、不取绝对值；GoodVibes 不把反应坐标计入稳定振动配分函数。缩放默认均为 1.0；直接 Attempt 可用 `thermo_settings.frequency_scale/zpe_scale` 覆盖，缓存 thermo 必须与请求设置一致、不在此重算。两因子用途及该版本独立 ZPE 因子不传入 G 的限制见[方法表](../../auto-g16-study/references/acceptance-methods.md#数值设置与热化学依据)，不能把接口支持当作非默认因子的科学依据。
+也可直接引用一组已取回完整 Gaussian 日志的 Attempt（需 manifest）；profile 用同版本 GoodVibes 4.3.0 在内存中计算 qRRHO，不写 facts/thermo。TS 用此通路，因为现有 `ag thermo` 只接受极小值。虚频不反转、不取绝对值；GoodVibes 不把反应坐标计入稳定振动配分函数。缩放默认均为 1.0；直接 Attempt 可用 `thermo_settings.frequency_scale/zpe_scale` 覆盖，缓存 thermo 必须与请求设置一致，T255 通路会从日志重算并核对缓存。两因子用途及该版本独立 ZPE 因子不传入 G 的限制见[方法表](../../auto-g16-study/references/acceptance-methods.md#数值设置与热化学依据)，不能把接口支持当作非默认因子的科学依据。
 
 TS 每个构象必须有 `n_imag=1`，其 `review.md` 中保留具体方向审阅依据，并由审阅者加入两行明确结论：
 
@@ -66,6 +66,20 @@ imaginary_mode_matches: true
 
 单构象必须逐物种提供非空 `single_conformer_reason`；即便简并度大于 1，只算了一个代表也要说明。构象归属、物理简并度和分子身份的判断仍由人负责，元素组成相同不证明是同一个物种。
 
+### 自旋面与共同参考态
+
+保留顶层 species，每个面单列 id、multiplicity、reference 与 states。状态 ID 全局唯一，每面可仅有一个极小点。片段中至多一个开壳层物种，多个开壳层片段交人审阅耦合。
+
+```json
+{"reference":"A","surfaces":[
+  {"id":"singlet","multiplicity":1,"reference":"A","states":[{"id":"A","kind":"minimum","species":{"closed":1}}]},
+  {"id":"triplet","multiplicity":3,"reference":"B","states":[{"id":"B","kind":"minimum","species":{"open":1}}]}
+],"spin_comparisons":[{"a":"A","b":"B","reason":"填写经审阅的 R/U/RO 可比依据"}]}
+```
+
+将 closed、open 的来源放入 species。各面保留自己的零点。顶层 reference 指向共同比较的极小点，缺省时只列面内结果。
+跨态只报告 ΔG(B−A) 和两侧来源，无跨态能垒、速率、选择性或跨度。多重度不写入 degeneracy 或 paths。检查同段自旋和稳定性证据，并由人审阅波函数、耦合、方法和科学适用性。
+
 ### 选择性与共同参考态
 
 **局部能垒只在同一前体内有意义；跨前体比较必须回到共同参考态。**
@@ -92,7 +106,7 @@ imaginary_mode_matches: true
 系综 G 中已有的构象简并度。一个产物的多个 TS 贡献必须相加，不能挑两个 TS 代替产物比例。
 同一条 `selectivity` 定义内，每个 TS 物种只能出现一次（包括跨产物）；重复项直接拒绝并报告首次及重复位置。路径简并只能用 `paths` 表达，不能重复列出物种。
 
-复合方案在每个 Attempt 中加 `"spc_attempt_id": "study-012-sp-c01"`；所有物种都使用相同的频率层与单点层，不混用有/无单点修正。方法、基组、色散和溶剂从本地 Gaussian route 提取，区分两个层级。`Gen/GenECP/ChkBasis`、自定义 ECP、IOp、SCRF=Read 等缺少可确定完整定义的输入会明确报错；不能当作默认方法放过。溶液 route 必须写出模型与溶剂，如 `SCRF=(SMD,Solvent=Water)`；等价方法的拼写差异可能需要核实后统一来源。
+复合方案在每个 Attempt 中加 `"spc_attempt_id": "study-012-sp-c01"`；所有物种都使用相同的频率层与单点层，不混用有/无单点修正。方法、基组、色散和溶剂从本地 Gaussian route 提取，区分两个层级。`Gen/GenECP/ChkBasis`、自定义 ECP、IOp、SCRF=Read 等缺少可确定完整定义的输入会明确报错；通用基组仅在严格普通 Gaussian 的冻结输入、manifest 与计算段可复核时接受。溶液 route 必须写出模型与溶剂，如 `SCRF=(SMD,Solvent=Water)`；等价方法的拼写差异可能需要核实后统一来源。
 
 直接 Attempt 默认采用当前 thermo 的设置：298.15 K、1 M、Grimme 熵/Head-Gordon 焓修正、各 100 cm⁻¹、频率/ZPE 缩放 1、global inertia。可用顶层 `thermo_settings` 覆盖已有设置名；与 thermo 表混用时，未指定设置会继承第一份表，仍逐物种核对全部设置。如果指定温度与来源不符，必须重算热化学，不能仅更改 RT。
 
@@ -134,12 +148,7 @@ ag profile <study_dir>/analyses/reaction.json --perturb 1.0 --json
 来源：[T139](../../../docs/redesign-tasks/T139-card-wording.md) A1–A3、[审计第 1、2、10 节](../../../docs/research/ts-guess-audit.md)；Laplaza 等，*J. Phys. Chem. Lett.* **2024**, *15*, 7363–7370，[DOI:10.1021/acs.jpclett.4c01657](https://pubs.acs.org/doi/10.1021/acs.jpclett.4c01657)。
 
 构象系综可写成 `G_ens = G_min − RT ln Σ_i d_i exp[−(G_i−G_min)/RT]`。
-分别记录构象简并度 d_i、旋转对称数 σ_i 和等价反应路径数 m_ci（`paths`）及各自来源；
-σ_i 已在转动热化学中计入，不再充当 d_i 或 paths；路径数不写入 thermo 的 degeneracy。
-同一化学盆地单独汇总，说明对称性、简并度及其来源；已逐个列出的
-等价结构不能再次乘同一简并度。TS 反应坐标的虚频不作普通稳定振动
-参与热配分函数；须核实工具的 TS 热化学处理，不能把极小点布居工具
-直接用于鞍点集合。
+记录 d_i、σ_i 和 paths 的来源。转动对称数已进入热化学，路径数另记。按同一可快速互变盆地汇总，TS 虚频不进入稳定振动配分函数。
 
 SMD 下 H/S 分项只是当前 RRHO/qRRHO 与单点替换模型的审计分项，
 不能解释为实验溶液的焓熵分解；连续介质溶剂化自由能没有在此独立拆成
@@ -163,22 +172,7 @@ SMD 下 H/S 分项只是当前 RRHO/qRRHO 与单点替换模型的审计分项�
 每条边展示实际代入式及单位；缺物种、显式组分不配平、混方法或混参考态
 就列为缺项，不插值补成完整曲线。这防止漂亮剖面掩盖不可比的能量。
 
-**R14：连接到可观测量。** 根据 R06 选最简单且有依据的模型：
-
-- 快速平衡、不可逆分流等假设适用时，汇总每个产物通道的全部可比 TS，
-  `W_c = Σ_i m_ci d_i exp(−ΔG‡_ci/RT)`，m_ci 仅计未被显式 TS 枚举或 d_i 计入的等价路径，
-  已逐路径列出时 m_ci=1；`selectivity` 以 paths 表达 m_ci，d_i 已计入 TS 系综 G。共用参考态/前因子时
-  `P_c = W_c/Σ_c W_c`。两通道有符号 `ee = (P_R−P_S)/(P_R+P_S)`，
-  报百分数乘 100%；dr/区域比按对应通道总权重求比，先定义标签。
-  各反应物状态权重应由公共零点或显式布居引入，不能重复计权。
-- 对单分子基元步骤，TST 可用 `k = κ k_B T/h · exp(−ΔG‡/RT)`；
-  写明传输系数 κ 假设；相同前因子/κ 时，298.15 K 下能垒差 1 kcal/mol
-  约对应 5.4 倍速率比（exp(1/RT)），说明小能差可显著影响预测。多分子标准态速率常数的单位、浓度因子和
-  分子数须另行推导，不把此单分子式直接叫二级速率常数。
-- 催化循环可在假设成立时用 energetic-span；多步可逆反应、缓慢催化态
-  交换、浓度依赖或产物互变影响结论时需显式动力学/微观动力学网络。
-  本命令提供每步正反 Eyring 换算及 `selectivity` 产物通道汇总，未实现完整反应网络与微观动力学；
-  不能由最高的一根能垒直接推断实验速率或由两个孤立 TS 推断实验 ee。
+**R14：连接到可观测量。** 见 [kinetics](kinetics.md) 的 Eyring、前因子和分子数说明。快速平衡及不可逆分流成立时，汇总共同零点下同一产物的全部通道，按权重计算比例、ee 或 dr。逐步正反 Eyring 换算和 energetic-span 都依赖各自模型假设。缓慢交换、多步可逆或产物互变须另做显式动力学。
 
 覆盖结论统一使用 **在声明的通道范围与采样预算内稳定**，并列范围、预算、未覆盖通道和证据；数值稳定或未再发现新结构不证明全局完备。通道六态及派生/声明规则见 [TS 覆盖与失败记录](ts.md#覆盖与失败记录)；catalog 的“候选 / 采用 / 退役”是对象采用状态，不能当作通道覆盖状态。
 来源：[T139](../../../docs/redesign-tasks/T139-card-wording.md) A4、[catalog v2 第 5 节](../../../docs/ag-catalog-2.md#5-通道派生与查询)。

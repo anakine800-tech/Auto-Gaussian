@@ -154,6 +154,15 @@ def protocol(route, multiplicity):
     Do not guess Gen/GenECP contents or SCRF=Read dielectric/basis data. Job
     keywords (Opt/Freq/SP) do not distinguish the electronic method layers.
     """
+    return _protocol(route, multiplicity, None)
+
+
+def _protocol(route, multiplicity, definition):
+    if definition is not None:
+        from ag._gaussian_basis import basis_route
+        kind, form = basis_route(route)
+        require(kind == definition['kind'] and form == definition['basis_function_type'],
+                'general basis kind or basis_function_type differs from frozen definition')
     route = nonempty(route, 'Gaussian route').lower()
     route = re.sub(r'\s*([=,/])\s*', r'\1', route)
     # Preserve whitespace outside parentheses: dropping it joins a basis like
@@ -171,9 +180,12 @@ def protocol(route, multiplicity):
     require(len(pairs) == 1, 'Expected one explicit method/basis in Gaussian route')
     method, basis = pairs[0]
     _scf_method_checked(method)
-    require(basis not in {'gen', 'genecp', 'chkbasis'} and 'extrabasis' not in route
-            and 'pseudo' not in route and 'iop' not in route,
-            'Custom basis/ECP/IOp protocol is not supported by profile')
+    if definition is None:
+        require(basis not in {'gen', 'genecp', 'chkbasis'} and 'extrabasis' not in route
+                and 'pseudo' not in route and 'iop' not in route,
+                'Custom basis/ECP/IOp protocol is not supported by profile')
+    else:
+        basis = 'general'
     dispersion = re.findall(r'\b(?:empiricaldispersion|em)=(\([^)]*\)|[^\s]+)', route)
     require(len(dispersion) <= 1, 'Ambiguous dispersion settings')
     model, solvent = 'none', 'none'
@@ -276,12 +288,122 @@ def _printed_solvent(block, offset, label):
     return {'values': result, 'blocks': locations} if result is not None else None
 
 
-def _section_protocol(section, block, label, multiplicity):
+def _frozen_basis(directory, facts, sections, log, label, frequency):
+    """Only local, strict, one-input Gaussian bundles can supply Gen definitions."""
+    from ag import attempt, gaussian_input
+    declared = {}
+    if directory is not None and (directory / 'manifest.json').is_file():
+        declared = read_json(directory / 'manifest.json').get('science', {})
+    if ('general_basis' not in declared and not any(
+            re.search(r'/\s*gen(?:ecp)?\b', s.get('route') or '', re.I) for s in sections)):
+        return None
+    require(log is not None, f'{label}: Custom basis requires a frozen input and log')
+    manifest = attempt.read_manifest(directory)
+    require(manifest['template'] == 'gaussian' and 'input_validation' not in manifest,
+            f'{label}: general basis requires strict Gaussian input')
+    files = attempt.input_files(directory)
+    require(attempt.bundle(files) == (manifest['inputs'], manifest['bundle_sha256']),
+            f'{label}: frozen input SHA-256 or bundle differs from manifest')
+    name = attempt.program_input_name(manifest)
+    script = 'job.slurm' if manifest.get('scheduler') == 'slurm' else 'job.pbs'
+    require(set(files) == {name, script} and log.name == Path(name).stem + '.log',
+            f'{label}: ambiguous frozen input or unmatched log')
+    science = gaussian_input.validate(files[name].decode(), manifest['cores'], manifest['mem_gb'],
+        parent_chk='parent_chk' in manifest, require_real_coordinates=True, allow_general_basis=True)
+    require('general_basis' in science and
+            dict(science, method_basis=declared.get('method_basis')) == declared,
+            f'{label}: frozen general basis or scientific summary differs from manifest')
+    for key in ('charge', 'multiplicity', 'n_atoms'):
+        require(science[key] == facts.get(key), f'{label}: frozen {key} differs from facts')
+    # Strict inputs cannot contain user Link1 jobs. Only the program's own
+    # Opt/Freq split can refer back to the same inline basis.
+    has_freq = bool(re.search(r'\bfreq\b', science['route'], re.I))
+    has_opt = bool(re.search(r'\bopt\b', science['route'], re.I))
+    require(has_freq == frequency and (frequency or not has_opt)
+            and has_opt == any(re.search(r'\bopt\b', s.get('route') or '', re.I) for s in sections)
+            and (len(sections) == 1 or (len(sections) == 2 and has_freq and has_opt
+                 and sections[1].get('start_kind') == 'internal' and sections[1].get('internal_step') == 2)),
+            f'{label}: job sections do not match frozen Opt/Freq or single point')
+    basis = science['general_basis']
+    return {'definition': basis, 'route': science['route'], 'input': name,
+            'input_sha256': next(i['sha256'] for i in manifest['inputs'] if i['name'] == name),
+            'bundle_sha256': manifest['bundle_sha256']}
+
+
+def _spin_record(block, section, facts, method, label, frozen):
+    """Absolute log locations. A later SCF invalidates earlier spin diagnostics."""
+    from ag._parse_outputs import final_scf_spin, wavefunction_stability, gaussian_orientation
+    offset = section['start_line'] - 1
+    lines = block.splitlines()
+    states = [(i, int(m[1]), int(m[2])) for i, line in enumerate(lines, offset + 1)
+              if (m := re.fullmatch(r'\s*Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)\s*', line))]
+    for i, charge, mult in states:
+        require(charge == facts.get('charge') and mult == facts.get('multiplicity'),
+                f'{label} line {i}: charge/multiplicity conflicts with selected electronic state')
+    scfs = [i for i, line in enumerate(lines) if re.match(r'\s*SCF Done:', line)]
+    start = scfs[-1] if scfs else 0
+    match = re.match(r'\s*SCF Done:\s*E\(([^)]+)\)', lines[start], re.I) if scfs else None
+    actual = match[1].lower() if match else None
+    if frozen:
+        require(states and actual == method['method'],
+                f'{label}: missing charge/multiplicity or SCF method {actual} differs from frozen route')
+        expected = [c['element'] for c in frozen['definition']['centers']]
+        frames = [xyz for kind in ('Input', 'Standard', 'Z-Matrix')
+                  if (xyz := gaussian_orientation(block, kind))]
+        require(frames and all([r.split()[0] for r in xyz.splitlines()[2:]] == expected
+                               for xyz in frames), f'{label}: basis center order differs from geometry')
+    tail = '\n'.join(lines[start:]) if scfs else ''
+    spin = {**final_scf_spin(tail), **wavefunction_stability(tail)}
+    for field in ('s2_line', 'wavefunction_stability_line_number'):
+        if spin[field] is not None:
+            spin[field] += offset + start
+    lowest = spin['wavefunction_stability_lowest_eigenvalue']
+    if lowest:
+        lowest['line'] += offset + start
+    return dict(spin, charge=states[-1][1] if states else None,
+                multiplicity=states[-1][2] if states else None,
+                state_line=states[-1][0] if states else None, scf_method=actual,
+                scf_line=offset + start + 1 if scfs else None)
+
+
+def _bind_general(block, label, method, frozen, multiplicity):
+    definition = frozen['definition']
+    expected = _protocol(frozen['route'], multiplicity, definition)
+    for key, value in expected.items():
+        require(method.get(key) == value, f'{label}: {key} differs from frozen route')
+    require(not re.search(r'(?im)^\s*Standard basis:', block),
+            f'{label}: printed standard basis conflicts with frozen general basis')
+    # General basis labels report D/F convention, not center assignments.
+    printed = re.findall(r'^\s*General basis read from cards'
+                         r'\s*[: ]?\s*\((5D|6D),\s*(7F|10F)\)', block, re.I | re.M)
+    forms = {f'{d} {f}'.upper() for d, f in printed}
+    if forms:
+        form = next(iter(forms))
+        require(len(forms) == 1 and (method['basis_function_type'] == 'basis_default'
+                or set(method['basis_function_type'].split()) <= set(form.split())),
+                f'{label}: printed basis_function_type disagrees with frozen input')
+        method['basis_function_type'] = form
+    # Uniform element assignments compare independently of file formatting and
+    # molecular stoichiometry. Nonuniform assignments retain atom indices.
+    by_element = {}
+    for i, center in enumerate(definition['centers'], 1):
+        by_element.setdefault(center['element'], {})[i] = [center['basis'], center['ecp']]
+    method['basis_by_element'] = {}
+    for element, mapping in by_element.items():
+        first = next(iter(mapping.values()))
+        method['basis_by_element'][element] = (first if all(x == first for x in mapping.values())
+                                               else {str(i): x for i, x in mapping.items()})
+
+
+def _section_protocol(section, block, label, multiplicity, frozen):
     route = section.get('route') or ''
     require(len(re.findall(r'\bscrf\b', route, re.I)) <= 1, 'Ambiguous solvent settings')
     check = r'\bscrf\b\s*=?\s*(?:\(\s*check\s*\)|check\b)'
     inherited_solvent = bool(re.search(check, route, re.I))
-    method = protocol(re.sub(check, '', route, flags=re.I) if inherited_solvent else route, multiplicity)
+    method = _protocol(re.sub(check, '', route, flags=re.I) if inherited_solvent else route,
+                       multiplicity, frozen['definition'] if frozen else None)
+    if frozen:
+        _bind_general(block, label, method, frozen, multiplicity)
     require(method['dispersion'].strip('()') not in {'check', 'read'},
             f'{label}: unsupported inherited dispersion; explicit or recognized printed evidence is required')
     solvent = _printed_solvent(block, section['start_line'] - 1, label) if block is not None else None
@@ -318,7 +440,7 @@ def _printed_condition(block, offset, key, label):
     return {'value': matches[0][1], 'lines': [i for i, _ in matches]}
 
 
-def section_source(facts, attempt_id, *, frequency=True, directory=None):
+def section_source(facts, attempt_id, *, frequency=True, directory=None, verify_spin=False):
     """Bind a thermo layer to the section that supplied its facts.
 
     The first route and last SCF can belong to different jobs. Never relabel
@@ -338,23 +460,30 @@ def section_source(facts, attempt_id, *, frequency=True, directory=None):
             f'{attempt_id}: section {index} has non-normal termination')
     # Cached single-job tests/legacy records may lack logs; explicit routes
     # retain their old handling. Checkpoint inheritance always requires a log.
+    log = None
     blocks = {}
     if directory is not None and (directory / 'manifest.json').is_file() and (directory / 'outputs').is_dir():
         from ag.facts import gaussian_log
         from ag._parse_outputs import gaussian_job_sections, gaussian_section_text
-        text = gaussian_log(directory).read_text(errors='replace')
+        from ag.study import local_path as checked_path
+        log = gaussian_log(directory)
+        checked_path(directory, log)
+        text = log.read_text(errors='replace')
         actual, _ = gaussian_job_sections(text)
         require(len(actual) == len(sections) and all(
-            all(a[k] == s.get(k) for k in ('index', 'route', 'start_line', 'end_line', 'termination'))
+            all(a[k] == s.get(k) for k in ('index', 'route', 'start_line', 'end_line', 'termination', 'start_kind', 'internal_step'))
             for a, s in zip(actual, sections)),
             f'{attempt_id}: job sections differ from facts; regenerate ag facts')
         blocks = {s['index']: gaussian_section_text(text, s) for s in sections}
     route = section.get('route')
+    require(not verify_spin or blocks, f'{attempt_id}: spin surfaces require the actual Gaussian log')
+    frozen = _frozen_basis(directory, facts, sections, log, f'{attempt_id}: section {index}', frequency)
     try:
         method, evidence = _section_protocol(section, blocks.get(index), f'{attempt_id}: section {index}',
-                                             facts.get('multiplicity'))
+                                             facts.get('multiplicity'), frozen)
     except ValueError as exc:
         raise ValueError(f'{attempt_id}: section {index} protocol: {exc}') from exc
+    participants = [(section, method, evidence)]
     if frequency:
         require(bool(re.search(r'\bfreq\b', route, re.I)),
                 f'{attempt_id}: section {index} has no explicit Freq route')
@@ -367,14 +496,13 @@ def section_source(facts, attempt_id, *, frequency=True, directory=None):
         require(all(sources.get(k) == index for k in keys if k in facts or k.startswith('energies.')),
                 f'{attempt_id}: frequency/thermal facts have inconsistent section sources')
         differences, comparisons = [], []
-        participants = [(section, method, evidence)]
         for other in sections:
             if other['index'] == index or not re.search(r'\bopt\b', other.get('route') or '', re.I):
                 continue
             try:
                 opt, opt_evidence = _section_protocol(other, blocks.get(other['index']),
                                                       f"{attempt_id}: Opt section {other['index']}",
-                                                      facts.get('multiplicity'))
+                                                      facts.get('multiplicity'), frozen)
             except ValueError as exc:
                 raise ValueError(f"{attempt_id}: Opt section {other['index']} protocol: {exc}") from exc
             participants.append((other, opt, opt_evidence))
@@ -415,6 +543,20 @@ def section_source(facts, attempt_id, *, frequency=True, directory=None):
     source = {'attempt_id': attempt_id, 'section_index': index,
             'start_line': section['start_line'], 'end_line': section['end_line'],
             'route': route, 'protocol': method}
+    if frozen:
+        source['frozen_basis'] = frozen
+    for part, values, _ in participants:
+        idx = part['index']
+        if idx not in blocks:
+            continue
+        label = f'{attempt_id}: section {idx}'
+        spin = _spin_record(blocks[idx], part, facts, values, label, frozen)
+        if verify_spin:
+            require(spin['state_line'] and spin['scf_method'] == values['method'],
+                    f'{label}: missing state or inconsistent SCF method for spin surface')
+        if (frozen or facts.get('multiplicity') != 1 or values['method'].startswith(('u', 'ro'))
+                or spin['s2'] is not None or spin['wavefunction_stability_line_number'] is not None):
+            source.setdefault('spin_sections', []).append(dict(spin, section_index=idx, route=part['route']))
     if evidence:
         source['printed_conditions'] = evidence
         if frequency:
@@ -422,7 +564,7 @@ def section_source(facts, attempt_id, *, frequency=True, directory=None):
     return source
 
 
-def attempt_facts(study, attempt_id, *, cached, frequency=True):
+def attempt_facts(study, attempt_id, *, cached, frequency=True, verify_spin=False):
     require(isinstance(attempt_id, str) and re.fullmatch(r'[A-Za-z0-9_-]+', attempt_id),
             'Expected a local Attempt ID')
     directory = local_path(study, study / 'attempts', attempt_id)
@@ -433,7 +575,7 @@ def attempt_facts(study, attempt_id, *, cached, frequency=True):
             require(type(facts.get('n_imag')) is int and facts['n_imag'] in (0, 1),
                     f'{attempt_id}: n_imag must be 0 or 1')
             _frequency_evidence(facts, attempt_id)
-        source = section_source(facts, attempt_id, frequency=frequency, directory=directory)
+        source = section_source(facts, attempt_id, frequency=frequency, directory=directory, verify_spin=verify_spin)
         geometry = local_path(study, directory, facts.get('final_geometry'))
         frames = read_xyz(geometry)
         require(len(frames) == 1, f'{attempt_id}: expected one final geometry')
@@ -447,7 +589,7 @@ def attempt_facts(study, attempt_id, *, cached, frequency=True):
             require(type(facts.get('n_imag')) is int and facts['n_imag'] in (0, 1),
                     f'{attempt_id}: n_imag must be 0 or 1')
             _frequency_evidence(facts, attempt_id)
-        source = section_source(facts, attempt_id, frequency=frequency, directory=directory)
+        source = section_source(facts, attempt_id, frequency=frequency, directory=directory, verify_spin=verify_spin)
         if frequency:
             _, geometry = _frequency_input(directory, facts, source)
         require(geometry is not None, f'{attempt_id}: missing final geometry')
@@ -456,7 +598,12 @@ def attempt_facts(study, attempt_id, *, cached, frequency=True):
     require(facts.get('n_atoms') == sum(elements.values()), f'{attempt_id}: atom count mismatch')
     integer(facts.get('charge'), f'{attempt_id} charge')
     integer(facts.get('multiplicity'), f'{attempt_id} multiplicity', positive=True)
-    return directory, facts, dict(elements), source['protocol']
+    if 'frozen_basis' in source:
+        centers = source['frozen_basis']['definition']['centers']
+        symbols = (list(frames[0].symbols) if cached and (directory / 'facts.json').is_file()
+                   else [r.split()[0] for r in geometry.splitlines()[2:]])
+        require(symbols == [c['element'] for c in centers], f'{attempt_id}: frozen center order mismatch')
+    return directory, facts, dict(elements), source
 
 
 def check_review(directory):
@@ -479,7 +626,7 @@ def _normalized_cached_source(source, multiplicity):
                                   'method': normalized_method(method, multiplicity)}}
 
 
-def load_species(name, spec, study, analyses, direct_settings):
+def load_species(name, spec, study, analyses, direct_settings, *, verify_spin=False):
     require(isinstance(spec, dict), f'{name}: expected species object')
     require(set(spec) <= {'thermo', 'attempts', 'single_conformer_reason', 'formula', 'charge'},
             f'{name}: unknown species field')
@@ -513,8 +660,9 @@ def load_species(name, spec, study, analyses, direct_settings):
         require(isinstance(row, dict), f'{name}: each Attempt must be an object')
         aid = row.get('attempt_id')
         require(aid not in ids, f'{name}: duplicate Attempt')
-        directory, facts, elements, freq_protocol = attempt_facts(study, aid, cached=cached)
-        frequency_source = section_source(facts, aid, directory=directory)
+        directory, facts, elements, frequency_source = attempt_facts(
+            study, aid, cached=cached, verify_spin=verify_spin)
+        freq_protocol = frequency_source['protocol']
         electronic_source = frequency_source
         ids.append(aid)
         program_versions.append(nonempty(facts.get('program_version'), f'{aid}: program version missing; regenerate ag facts'))
@@ -534,9 +682,9 @@ def load_species(name, spec, study, analyses, direct_settings):
             block, geometry = _frequency_input(directory, facts, frequency_source)
             result = _frequency_thermo(block, options, facts['program_version'])
         if sp_id:
-            sp_directory, sp_facts, sp_elements, sp_protocol = attempt_facts(
-                study, sp_id, cached=cached, frequency=False)
-            electronic_source = section_source(sp_facts, sp_id, frequency=False, directory=sp_directory)
+            sp_directory, sp_facts, sp_elements, electronic_source = attempt_facts(
+                study, sp_id, cached=cached, frequency=False, verify_spin=verify_spin)
+            sp_protocol = electronic_source['protocol']
             sp_grid = integration_grid(electronic_source['route'])
             grids.append((f'{sp_id}/single_point', sp_grid))
             program_versions.append(nonempty(sp_facts.get('program_version'), f'{sp_id}: program version missing; regenerate ag facts'))
@@ -558,7 +706,8 @@ def load_species(name, spec, study, analyses, direct_settings):
         if cached:
             # Old multi-section caches may have labeled Freq data with Opt's
             # route. Require explicit binding instead of silently endorsing it.
-            if (len(facts['job_sections']) > 1 or row.get('frequency_source') is not None
+            if (verify_spin or 'frozen_basis' in frequency_source or 'frozen_basis' in electronic_source
+                    or len(facts['job_sections']) > 1 or row.get('frequency_source') is not None
                     or 'printed_conditions' in frequency_source
                     or sp_id and (len(sp_facts['job_sections']) > 1 or 'printed_conditions' in electronic_source)):
                 require(_normalized_cached_source(row.get('frequency_source'), facts.get('multiplicity')) == frequency_source
@@ -602,6 +751,20 @@ def load_species(name, spec, study, analyses, direct_settings):
         supplied = finite(data.get('ensemble_G'), f'{name}: ensemble_G')
         require(math.isclose(ensemble, supplied, rel_tol=0, abs_tol=1e-9),
                 f'{name}: ensemble_G disagrees with conformer partition sum')
+        if verify_spin or any('frozen_basis' in c[k] for c in conformers
+                              for k in ('frequency_source', 'electronic_energy_source')):
+            # A coherent-looking edited cache could still have inherited a
+            # different energy, geometry or electronic entropy. Reproduce the
+            # direct path from local logs, including the fixed-row SPC check.
+            inputs = [{k: r[k] for k in ('attempt_id', 'spc_attempt_id', 'degeneracy') if k in r}
+                      for r in rows]
+            fresh = load_species(name, {**{k: v for k, v in spec.items() if k != 'thermo'},
+                                        'attempts': inputs}, study, analyses, settings, verify_spin=verify_spin)
+            require(fresh['program_version'] == program_versions[0], f'{name}: cached program version differs')
+            for saved, actual in zip(conformers, fresh['conformers']):
+                for field, value in saved.items():
+                    require(value == actual.get(field),
+                            f"{name}/{saved['attempt_id']}: cached {field} differs from direct analysis")
         ensemble = supplied
     enthalpy = math.fsum(p * c['qh_H_hartree'] for p, c in zip(populations, conformers))
     for conformer, population, degeneracy in zip(conformers, populations, degeneracies):

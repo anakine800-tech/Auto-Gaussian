@@ -548,3 +548,148 @@ def test_ts_route_rejects_scan_freeze_keywords(keyword, form):
 def test_ts_route_requires_parent_chk_for_read_force_constants(keyword):
     with pytest.raises(ValueError, match='prepare --parent-chk'):
         gaussian_input.ts_route_check(f'# HF/STO-3G Opt=(TS,{keyword.lower()})')
+
+# T255: inline definitions are strict only for opted-in ordinary Gaussian callers.
+_CUH = 'Cu 0.0 0.0 0.0\nH 0.0 0.0 1.5'
+_GEN = 'H Cu 0\nDef2SVP\n****'
+_MIXED = 'H 0\n6-31+G(d,p)\n****\nCu 0\nLANL2DZ\n****\n\nCu 0\nLANL2DZ'
+_SHELLS = 'S 1 1.0\n1.0D+00 1.00\nSP 1 1.0\n1.4 1 -2.0'
+_POTENTIAL = ('Cu-ECP 2 10\nd potential\n1\n0 1.0 -2.1\n'
+              's-d potential\n1\n1 2.0 -1.0\np-d potential\n1\n2 3.5 1.1')
+
+
+def _copper(kind='GenECP', tail=_MIXED, geometry=_CUH):
+    return (f'#p UB3LYP/{kind} Opt Freq\n\nSynthetic copper\n\n'
+            f'0 3\n{geometry}\n\n{tail}\n\n')
+
+
+def _general(data):
+    return gaussian_input.validate('%nprocshared=8\n%mem=10GB\n' + data, 8, 12,
+                                   allow_general_basis=True)['general_basis']
+
+
+def test_general_basis_per_center_aliases_and_forms():
+    data = _copper('GenECP 5D 7F')
+    with pytest.raises(ValueError, match='strict manual'):
+        validate('%nprocshared=8\n%mem=10GB\n' + data)
+    basis = _general(data)
+    assert basis == dict(kind='genecp', basis_function_type='5D 7F', centers=[
+        dict(element='Cu', basis={'name': 'lanl2dz'}, ecp={'name': 'lanl2dz'}),
+        dict(element='H', basis={'name': '6-31+g(d,p)'}, ecp=None)])
+    numbered = '1 0\nlanl2dz\n****\n2 0\n6-31+G(d,p)\n****\n\n1 0\nLanL2DZ'
+    assert _general(_copper('Gen Pseudo = Read 7f 5d', numbered)) == basis
+    assert _general(_copper('GenECP 6D 10F'))['basis_function_type'] == '6D 10F'
+    all_electron = _general(_copper('Gen', _GEN))
+    assert all_electron['kind'] == 'gen' and all_electron['basis_function_type'] == 'basis_default'
+    assert all(c['ecp'] is None and c['basis'] == {'name': 'def2svp'} for c in all_electron['centers'])
+
+
+def test_general_basis_keeps_distinct_contractions_on_identical_elements():
+    geometry = 'Cu 0.0 0.0 0.0\nCu 0.0 0.0 2.5'
+    first = _general(_copper('Gen', '1 0\nDef2SVP\n****\n2 0\nDef2TZVP\n****', geometry))
+    other = _general(_copper('Gen', '2 0\nDef2SVP\n****\n1 0\nDef2TZVP\n****', geometry))
+    assert first != other and first['centers'] == other['centers'][::-1]
+
+
+def test_general_basis_explicit_potential_and_contractions_have_exact_numeric_identity():
+    data = _copper(tail=f'H 0\n{_SHELLS}\n****\nCu 0\nLANL2DZ\n****\n\nCu 0\n{_POTENTIAL}')
+    basis = _general(data)
+    cu, h = basis['centers']
+    assert h['basis']['shells'][1] == dict(angular='sp', scale='1', primitives=[['1.4', '1', '-2']])
+    assert cu['ecp']['core_electrons'] == 10
+    assert cu['ecp']['channels'][-1] == dict(angular='p-d', terms=[[2, '3.5', '1.1']])
+    assert basis == _general(data.replace('1.0D+00', '0.10E1').replace('3.5 1.1', '3.500 0.11D1'))
+    assert basis != _general(data.replace('3.5 1.1', '3.5 1.10000000000000000000000000000000001'))
+
+
+@pytest.mark.parametrize('data,error', [
+    (_copper('Gen', ''), 'Gen basis section'),
+    (_copper('Gen', 'H 0\nDef2SVP\n****'), 'missing center'),
+    (_copper('Gen', 'Cu 2 0\nDef2SVP'), 'end with'),
+    (_copper('Gen', '3 0\nDef2SVP\n****'), 'out-of-range'),
+    (_copper('Gen', '-Cu H 0\nDef2SVP\n****'), 'optional'),
+    (_copper('Gen', 'Cu C H 0\nDef2SVP\n****'), 'absent element'),
+    (_copper('Gen', 'H 2 Cu 0\nDef2SVP\n****'), 'duplicate'),
+    (_copper('Gen', _GEN + '\n1 0\nDef2SVP\n****'), 'duplicate'),
+    (_copper('Gen', _GEN.replace('Def2SVP', '@basis.inc')), 'includes'),
+    (_copper('Gen', _GEN.replace('Def2SVP', 'basis.inc')), 'unsupported name'),
+    (_copper('Gen', _GEN.replace('Def2SVP', 'SP 1 1.0\n1.0 1.0')), 'primitive'),
+    (_copper('Gen', _GEN.replace('Def2SVP', 'S 1 1.0\n1.0D9999 1.0')), 'invalid exponent'),
+    (_copper('Gen', _GEN.replace('Def2SVP', 'S 1 1.0\n-1.0 1.0')), 'invalid exponent'),
+    (_copper('Gen', _MIXED), 'section'),
+    (_copper('GenECP', _GEN), 'ECP section'),
+    (_copper('Gen Pseudo=Read', _GEN), 'ECP section'),
+    (_copper('Gen', _MIXED.split('\n\n')[0]), 'missing potential'),
+    (_copper('GenECP Pseudo=Read'), 'Pseudo=Read'),
+    (_copper('GenECP 5D 6D'), 'Conflicting'),
+    (_copper('GenECP 7F 10F'), 'Conflicting'),
+    (_copper('GenECP 5D Stable=(Opt,6D)'), 'Conflicting'),
+    (_copper('Gen', 'Fe H 0\nSDD\n****', _CUH.replace('Cu', 'Fe'))
+     .replace('0 3\n', '0 2\n'), 'missing potential'),
+    (_copper('GenECP SCRF=Read'), 'reader'),
+    (_copper('GenECP Opt=ModRedundant').replace(' Opt Freq', ' Freq'), 'reader'),
+    (_copper('GenECP IRC'), 'unsupported keyword'),
+    (_copper('GenECP', _MIXED + '\n1 0\nSDD'), 'duplicate'),
+    (_copper('GenECP', _GEN + '\n\nH 0\nSDD'), 'only Cu'),
+    (_copper('GenECP', _GEN + '\n\nH 0\n' + _POTENTIAL), 'matching'),
+    (_copper('GenECP', _GEN + '\n\nCu 0\n' + _POTENTIAL.replace('2 10', '2 30')), 'core electron'),
+    (_copper('GenECP', _GEN + '\n\nCu 0\n' + _POTENTIAL.replace('p-d', 's-d')), 'p-d potential'),
+    (_copper('GenECP', _GEN + '\n\nCu 0\n' + _POTENTIAL.rsplit('\n', 1)[0]), 'truncated'),
+    (_copper().replace('\n0 3\n', '\n0 2\n'), 'parity'),
+])
+def test_general_basis_invalid_prepare_precedes_allocation(cfg, tmp_path, data, error):
+    study.init(cfg, 'copper')
+    source = tmp_path / 'cuh.gjf'
+    source.write_text(data)
+    with pytest.raises(ValueError, match=error):
+        attempt.prepare(cfg, study_name='copper', template='gaussian', input_path=source,
+                        tier='simple', walltime='00:05:00', label='cu', method_basis='Synthetic parser test')
+    assert list((Path(cfg['local']['studies_root']) / 'copper/attempts').iterdir()) == []
+
+
+@pytest.mark.parametrize('data', [_copper('Gen', _GEN), _copper(), _copper('Gen Pseudo=Read')])
+@pytest.mark.parametrize('ending', [b'\n', b'\r\n'])
+def test_prepare_and_verify_general_basis_preserve_original_tail(cfg, tmp_path, data, ending):
+    study.init(cfg, 'copper')
+    source = tmp_path / 'cuh.gjf'
+    original = data.encode().replace(b'\n', ending)
+    source.write_bytes(original)
+    options = dict(study_name='copper', template='gaussian', input_path=source, tier='simple',
+                   walltime='00:05:00', label='cu', method_basis='Synthetic parser test')
+    with pytest.raises(ValueError, match='strict manual'):
+        attempt._prepare(cfg, **options, publication=lambda: pytest.fail('autonomous publication'))
+    manifest = attempt.prepare(cfg, **options)
+    path = attempt.find(cfg, manifest['attempt_id'])
+    assert manifest['attempt_id'] == 'copper-001-cu'
+    assert attempt.read_manifest(path) == manifest
+    assert manifest['science']['general_basis'] == _general(data)
+    assert 'input_validation' not in manifest
+    expected = ending.join((b'%nprocshared=8', b'%mem=10GB', original))
+    assert source.read_bytes() == original
+    assert manifest['auto_nprocshared'] == 8 and manifest['auto_mem_gb'] == 10
+    files = attempt.verified_files(cfg, path, manifest)
+    assert files['cuh.gjf'] == expected
+    assert (manifest['inputs'], manifest['bundle_sha256']) == attempt.bundle(files)
+    forged = deepcopy(manifest)
+    forged['science']['general_basis']['centers'][0]['basis']['name'] = 'other'
+    with pytest.raises(ValueError, match='Scientific summary differs'):
+        attempt.verified_files(cfg, path, forged)
+    del forged['science']['general_basis']
+    with pytest.raises(ValueError, match='Scientific summary differs'):
+        attempt.verified_files(cfg, path, forged)
+    (path / 'inputs' / 'cuh.gjf').write_bytes(expected.replace(b'****', b' ****'))
+    with pytest.raises(ValueError, match='Input bundle differs'):
+        attempt.verified_files(cfg, path, manifest)
+
+
+def test_general_basis_cannot_be_added_to_historical_water_summary(cfg, prepared):
+    path, manifest = prepared
+    files = attempt.verified_files(cfg, path, manifest)
+    assert 'general_basis' not in manifest['science']
+    assert files['water.gjf'] == INPUT.encode()
+    assert sha256(files['water.gjf']).hexdigest() == 'c67d2147a7aaedaa279dea44742b1e5d4d5fe6e5a8c3229cfb2f469b0758b761'
+    assert (manifest['inputs'], manifest['bundle_sha256']) == attempt.bundle(files)
+    forged = deepcopy(manifest)
+    forged['science']['general_basis'] = _general(_copper())
+    with pytest.raises(ValueError, match='Scientific summary differs'):
+        attempt.verified_files(cfg, path, forged)

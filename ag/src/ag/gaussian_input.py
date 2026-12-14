@@ -253,11 +253,12 @@ def fill_memory(data, cores, mem_gb):
 
 
 def validate(text, cores, mem_gb, *, parent_chk=False, require_real_coordinates=False, added_link0_lines=0,
-             claimed_input=False):
+             claimed_input=False, allow_general_basis=False):
     """Check real coordinates when preparing or admitting a strict Gaussian input.
 
     added_link0_lines maps diagnostics back to the source (zero for frozen bytes).
     Historical readers and other formats use their existing coordinate grammar.
+    Inline basis data require explicit opt-in by a strict ordinary Gaussian caller.
     """
     lines = text.splitlines()
     link = {}
@@ -335,6 +336,11 @@ def validate(text, cores, mem_gb, *, parent_chk=False, require_real_coordinates=
         if re.search(r'\b(?:gen|genecp|extrabasis|pseudo|nboread)\b|'
                      r'\bscrf\s*=?\s*(?:read\b|\([^()]*\bread\b)', route, re.I):
             raise ValueError('Strict Connectivity does not support general basis or additional readers')
+    general = bool(re.search(r'\b(?:gen|genecp|pseudo)\b', route, re.I))
+    if general and not allow_general_basis and not claimed_input:
+        raise ValueError('Custom basis requires the strict manual Gaussian path')
+    if general and allow_general_basis and mode:
+        raise ValueError('General basis requires a single Cartesian structure')
     if mode:
         if connectivity:
             raise ValueError('Strict Connectivity is unsupported with QST2/QST3')
@@ -352,7 +358,11 @@ def validate(text, cores, mem_gb, *, parent_chk=False, require_real_coordinates=
         raise ValueError(f'line {section_lines[2]}: Invalid charge/multiplicity or missing coordinates')
     symbols = cartesian(geom[1:], first_line=section_lines[2] + 1, require_real=require_real_coordinates)
     check_electrons(symbols, int(match[1]), int(match[2]), location=f'line {section_lines[2]}')
-    scan_data = {}
+    additional = {}
+    if general and allow_general_basis:
+        from ag._gaussian_basis import parse
+        additional['general_basis'] = parse(route, symbols, tail)
+        tail = []
     if connectivity:
         if not tail:
             raise ValueError('Geom=Connectivity requires a connectivity table after the coordinates')
@@ -367,9 +377,9 @@ def validate(text, cores, mem_gb, *, parent_chk=False, require_real_coordinates=
         if re.search(r'\bunits?\b', route, re.I):
             raise ValueError('ModRedundant summaries require default angstrom units; omit Units')
         from ag._scan import modredundant as parse_modredundant
-        scan_data = parse_modredundant(tail[0], '\n'.join(geom[1:]))
+        additional = parse_modredundant(tail[0], '\n'.join(geom[1:]))
     return dict(charge=int(match[1]), multiplicity=int(match[2]), route=route,
-                geometry='\n'.join(geom[1:]), n_atoms=len(geom) - 1, **scan_data,
+                geometry='\n'.join(geom[1:]), n_atoms=len(geom) - 1, **additional,
                 stereochemistry_warning='Review stereochemistry against the source structure.')
 
 

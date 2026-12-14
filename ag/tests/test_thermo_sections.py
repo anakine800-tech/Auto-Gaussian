@@ -393,3 +393,42 @@ def test_matching_checkpoint_solvent_does_not_relax_freq_convergence(tmp_path):
     log.write_text(before + TABLE.replace('YES', 'NO', 1) + after)
     with pytest.raises(ValueError, match='freq_step_converged'):
         calculate_thermo([directory])
+
+
+@pytest.mark.parametrize('last_spin', [False, True])
+def test_open_shell_evidence_is_local_to_job_and_last_scf(tmp_path, last_spin):
+    directory = synthetic(tmp_path, opt='UHF/STO-3G', freq='UHF/STO-3G', multiplicity=3)
+    log = directory / 'outputs/input.log'
+    text = log.read_text().replace('E(RHF)', 'E(UHF)')
+    old = (' S**2 before annihilation     2.3400,   after     2.0100\n'
+           ' The wavefunction is already stable.\n')
+    text = text.replace(' Step number 1', old + ' Step number 1')
+    final = ' SCF Done:  E(UHF) =  -75.000000000 A.U. after 1 cycles\n'
+    text = text.replace(final, final + old + final +
+                        (' S**2 before annihilation     2.1000,   after     2.0001\n'
+                         if last_spin else '') + ' Stability analysis using Davidson\n'
+                        ' Eigenvector 1: A Eigenvalue= 0.9 <S**2> = 21.0\n')
+    log.write_text(text)
+    row = calculate_thermo([directory])['rows'][0]
+    freq, opt = row['frequency_source']['spin_sections']
+    assert (freq['section_index'], opt['section_index']) == (2, 1)
+    assert freq['multiplicity'] == opt['multiplicity'] == 3
+    assert (opt['s2'], opt['s2_after_annihilation']) == (2.34, 2.01)
+    assert opt['wavefunction_stability'] == 'stable'
+    assert 'already stable' in text.splitlines()[opt['wavefunction_stability_line_number'] - 1]
+    assert freq['wavefunction_stability'] == 'unknown'
+    assert freq['wavefunction_stability_line_number'] is None
+    assert freq['s2'] == (2.1 if last_spin else None)
+    assert freq['s2_after_annihilation'] == (2.0001 if last_spin else None)
+    assert freq['s2_line'] == (freq['scf_line'] + 1 if last_spin else None)
+    assert 'SCF Done' in text.splitlines()[freq['scf_line'] - 1]
+
+
+@pytest.mark.parametrize('state', ['Charge = 0 Multiplicity = 1', 'Charge = 2 Multiplicity = 3'])
+def test_open_shell_opt_state_conflict_names_section(tmp_path, state):
+    directory = synthetic(tmp_path, opt='UHF/STO-3G', freq='UHF/STO-3G', multiplicity=3)
+    log = directory / 'outputs/input.log'
+    log.write_text(log.read_text().replace('Charge = 0 Multiplicity = 3', state, 1)
+                   .replace('E(RHF)', 'E(UHF)'))
+    with pytest.raises(ValueError, match=r'water: section 1 .*charge/multiplicity'):
+        calculate_thermo([directory])

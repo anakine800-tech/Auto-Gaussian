@@ -535,7 +535,14 @@ def test_fragment_sources_fail_closed(cfg, tmp_path, change, error):
     if change == 'gen': route = route.replace('6-31+G(d,p)', 'Gen')
     if change == 'extra_basis': route += ' ExtraBasis'
     if change == 'units': route += ' Units=Bohr'
-    f, _ = solvent_attempt(cfg, tmp_path, geometry=geometry, route=route)
+    if change == 'gen':
+        # Supply a valid ordinary Gaussian input so CP sees the unsupported route.
+        gen_geometry = geometry + '\n\nO H 0\nSTO-3G\n****'
+        f, _ = prepare_cp(cfg, tmp_path, template='gaussian', fragments=None,
+                          route=route, geometry=gen_geometry)
+        (f / 'outputs/water.log').write_text(synthetic_log(geometry, route=route, solvent=True))
+    else:
+        f, _ = solvent_attempt(cfg, tmp_path, geometry=geometry, route=route)
     log = f / 'outputs/water.log'
     text = log.read_text()
     if change == 'solvent': text = text.replace('DiChloroEthane', 'Water')

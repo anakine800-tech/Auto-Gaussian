@@ -1100,6 +1100,8 @@ CSV 必须含 `channel_id,product_branch,ensemble_manifests`，可选 `note`；
 
 ## 本地分析命令：thermo / profile 输入一致性
 
+T255 的手动普通 Gaussian 支持受限内联 Gen/GenECP（含 Gen Pseudo=Read）。基组与 ECP 的中心定义从冻结字节核对。拒绝外部文件、可选中心、缺失或重复中心。离线 thermo/profile 输出分段自旋来源。profile 通过 spec 的 surfaces 和 spin_comparisons 显式比较等组成、等电荷的不同多重度，只在共同参考和同层口径得到核对时输出带符号的自由能差。见 [剖面卡](../skills-next/auto-g16-recipes/cards/profile.md#自旋面与共同参考态)。真实铜体系验证及科学方法确认另行完成。
+
 `ag thermo` 只汇总同一组成、电荷、多重度且频率层方法/程序版本一致的构象集合。
 单点修正必须全有或全无；全有时单点层的方法/程序版本也必须一致。
 不一致时列出 Attempt 和差异字段，不生成布居表。
