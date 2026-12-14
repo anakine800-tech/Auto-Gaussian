@@ -133,8 +133,10 @@ set_at = "<含时区的 ISO 时间>"
 `ag status <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json` 按输入顺序返回状态列表。也可用
 `ag status --study <STUDY>` 查询该 study。普通的已绑定 Attempt 在一个只读探针中查询调度器、回执和声明输出。
 单个 Attempt 的远端查询预算为 180 秒，包括共享探针、连接重试及后续证据查询。超时保留原 status.json。
-APFS 重挂载后，确切绑定 Slurm Attempt 的手动操作可以核验已闭合的原写入登记封存。
-PBS 无封存历史登记继续执行原目录连续性检查，预留诊断通过脱敏的 `stage`、`reason` 返回。
+APFS 重挂载后，确切绑定 PBS 或 Slurm Attempt 的手动操作可以核验已闭合的原写入登记封存。
+PBS 退役回执凭原件封存和完整目录摘要回认设备号漂移，仍须核验实时账号普查。
+PBS 无封存历史登记继续执行原目录连续性检查。退役回执核验失败时，预留诊断返回脱敏的
+`reservation_registry / retirement_unverified`。
 同一入口的多个已绑定 Attempt 共用一条队列查询。批量队列无法安全拆分时逐单执行确切查询。
 待核清的 UNKNOWN、自主观察以及已有取消声明的 Attempt 按各自核验顺序查询。取消复核使用取得锁后读取的原始确切队列证据。
 

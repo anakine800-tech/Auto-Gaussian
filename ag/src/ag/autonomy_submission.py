@@ -565,7 +565,7 @@ def _publish_study_record(store, name, raw, path, identity):
 
 
 def sealed_writer_remount(store, name, raw, path, identity):
-    """Verify the existing seal on the original claim without rebinding it."""
+    """Verify existing APFS evidence on an original registry record without rebinding it."""
     current = study_identity(path, apfs=True)
     digest = current.pop('apfs_directory_sha256', None)
     if current != identity or digest is None:

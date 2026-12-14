@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
-from ag import _autonomy_store as disk, _study_directory, approval, attempt, config
+from ag import _autonomy_store as disk, approval, attempt, config
 from ag import autonomy_submission as records, node_targeting, pbs, remote, status, study
 from ag.transport import SSHTransport, require_ok
 
@@ -45,7 +45,7 @@ def _tree(path, reads, root=None):
         os.close(handle)
 
 
-def _scope(path, live, originals, submitted, *, expected_directory=None):
+def _scope(path, live, originals, submitted, *, expected_directory=None, recorded_device=None):
     reads = records._CAPTURE_READS.get()
     bucket = Path.home() / '.config/ag/manual-writers' / live['study_key']
     writers = []
@@ -69,7 +69,15 @@ def _scope(path, live, originals, submitted, *, expected_directory=None):
                                 complete_sha256=sha256(completed_bytes).hexdigest()))
         _require(writers and names == expected, 'Historical writer cohort is incomplete or has new records')
 
-    fingerprint = approval.digest(list(_tree(path, reads)))
+    tree = list(_tree(path, reads))
+    if recorded_device is not None:
+        # The original seal authenticates the volume and root. Keep the
+        # receipt's device number only for entries on that verified mount.
+        for entry in tree:
+            _require(entry[1] == live['study_device'], 'Retired study contains a different mounted volume')
+            entry[1] = recorded_device
+        live = dict(live, study_device=recorded_device)
+    fingerprint = approval.digest(tree)
     _require(expected_directory is None or fingerprint == expected_directory, 'Retired study directory changed')
     jobs = []
     for folder in sorted((path / 'attempts').iterdir()):
@@ -275,16 +283,22 @@ def _load(key):
              'Sealed terminal receipts do not cover the historical job list')
     for row in proposal['terminal']:
         _check_terminal(row['job'], row['start'], row['end'])
-    identity = records.study_identity(Path(proposal['scope']['study_path']), apfs=True)
-    _require(identity == proposal['scope']['identity'], 'Retirement study directory identity changed')
-    if identity.get('apfs_directory_sha256'):
+    scope = proposal['scope']
+    study_path = Path(scope['study_path'])
+    identity = records.study_identity(study_path, apfs=True)
+    original = scope['identity']
+    digest = identity.get('apfs_directory_sha256')
+    if identity != original:
+        device = original['study_device']
+        _require(digest is not None and type(device) is int and device != identity['study_device']
+                 and dict(identity, study_device=device) == original,
+                 'Retirement study directory identity changed')
+    if digest is not None:
         with records._registry(REGISTRY) as registry:
-            fd = registry.open(key + '.json', os.O_RDONLY)
-            try:
-                _require(_study_directory.matches_binding(fd, raw, identity['apfs_directory_sha256']) is True,
-                         'Historical PBS retirement lost its original file binding')
-            finally:
-                os.close(fd)
+            directory_identity = dict(identity)
+            del directory_identity['apfs_directory_sha256']
+            _require(records.sealed_writer_remount(registry, path.name, raw, study_path, directory_identity),
+                     'Historical PBS retirement lost its original file binding')
     return record, raw
 
 
@@ -304,9 +318,14 @@ class Verifier:
             raise ValueError('Historical PBS directory lacks a sealed retirement') from exc
         _require(self.offline or self.live.get(key) == sha256(raw).hexdigest(),
                  'Historical PBS retirement requires a fresh complete live census')
+        saved = record['proposal']['scope']
+        _require(Path(saved['study_path']) == path and records.study_identity(path, apfs=True) == identity,
+                 'Retirement study directory identity changed')
+        old_device = saved['identity']['study_device']
+        recorded_device = old_device if old_device != identity['study_device'] else None
         scope = _scope(path, identity, originals, submitted,
-                       expected_directory=record['proposal']['scope']['directory_sha256'])
-        _require(record['proposal']['scope'] == scope, 'Retired study or its writer evidence changed')
+                       expected_directory=saved['directory_sha256'], recorded_device=recorded_device)
+        _require(saved == scope, 'Retired study or its writer evidence changed')
         _require(record['proposal']['sites'] == _sites(self.cfg, scope), 'Retirement PBS site bindings changed')
         self.checked.add(path.name)
 
