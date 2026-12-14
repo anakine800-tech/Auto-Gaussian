@@ -270,3 +270,14 @@ def test_prepare_basis_checker_catches_missing_parameter(wrapper, template):
     # A mention inside another argument is not the method-basis option.
     with pytest.raises(AssertionError, match='must include --method-basis'):
         check_prepare_method_basis(wrapper.format(command=command + ' --card "--method-basis text"'))
+
+
+def test_t255_profile_documents_spin_spec_and_method_limits():
+    profile = (CARDS / 'profile.md').read_text()
+    thermo = (CARDS / 'thermo.md').read_text()
+    assert len(profile.splitlines()) < 283
+    assert all(field in profile for field in ('surfaces', 'spin_comparisons', 'ΔG(B−A)', 'R/U/RO'))
+    assert 'R ln(2S+1)' in thermo and '多重度留在电子态字段' in thermo
+    for skill in ('auto-g16-recipes', 'auto-g16-study'):
+        text = (SKILLS / skill / 'SKILL.md').read_text()
+        assert '#自旋面与共同参考态' in text and '方法表' in text

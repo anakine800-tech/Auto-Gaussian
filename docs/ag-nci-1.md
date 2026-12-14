@@ -11,7 +11,8 @@ IGMH 使用 Hirshfeld 分区的实际波函数；原子对 δG 指数不能当�
 
 ## 输入及固定版本
 
-仅 default PBS；`programs.multiwfn` 为可执行文件绝对路径或 `~/` 路径，允许空格，
+Multiwfn 仅支持 PBS 入口。入口须配置可用的 `programs.multiwfn`，如设置了 `allowed_templates`，其中须包含 `multiwfn`。
+`programs.multiwfn` 为可执行文件绝对路径或 `~/` 路径，允许空格，
 禁止 shell 特殊字符与 `..`。兼容 `[programs.multiwfn] root = "<安装目录>"`，
 此时执行该目录中的 `Multiwfn`。实际值只保存在本机配置，不进仓库。
 

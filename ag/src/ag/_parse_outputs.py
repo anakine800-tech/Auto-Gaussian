@@ -577,6 +577,26 @@ def annotate_fetch_sources(facts, directory):
             facts.get('fact_sources', {})['opt_converged'] = None
 
 
+def final_scf_spin(text):
+    facts = {}
+    # Each SCF Done starts new evidence. Never borrow an earlier SCF's spin or
+    # a stability/excited-state <S**2> label when the final SCF has no such row.
+    facts.update(s2=None, s2_after_annihilation=None, s2_line=None)
+    scf_spin = False
+    for index, line in enumerate(text.splitlines(), 1):
+        if re.match(r'\s*SCF Done:', line):
+            facts.update(s2=None, s2_after_annihilation=None, s2_line=None)
+            scf_spin = True
+        elif re.match(r'\s*(?:Leave Link|Stability analysis|Eigenvectors of the stability matrix|Excited State)\b', line, re.I):
+            scf_spin = False
+        elif scf_spin:
+            match = re.fullmatch(r'\s*S\*\*2 before annihilation\s+(' + NUMBER
+                                 + r'),\s*after\s+(' + NUMBER + r')\s*', line, re.I)
+            if match:
+                facts.update(s2=number(match[1]), s2_after_annihilation=number(match[2]), s2_line=index)
+    return facts
+
+
 def _parse_gaussian_section(text, *, internal=False):
     from cclib.io import ccread
     from cclib.parser.utils import PeriodicTable, convertor
@@ -616,21 +636,7 @@ def _parse_gaussian_section(text, *, internal=False):
         'h': last_number(r'Sum of electronic and thermal Enthalpies=', text),
         'g': last_number(r'Sum of electronic and thermal Free Energies=', text),
     }
-    # Each SCF Done starts new evidence. Never borrow an earlier SCF's spin or
-    # a stability/excited-state <S**2> label when the final SCF has no such row.
-    facts.update(s2=None, s2_after_annihilation=None, s2_line=None)
-    scf_spin = False
-    for index, line in enumerate(text.splitlines(), 1):
-        if re.match(r'\s*SCF Done:', line):
-            facts.update(s2=None, s2_after_annihilation=None, s2_line=None)
-            scf_spin = True
-        elif re.match(r'\s*(?:Leave Link|Stability analysis|Eigenvectors of the stability matrix|Excited State)\b', line, re.I):
-            scf_spin = False
-        elif scf_spin:
-            match = re.fullmatch(r'\s*S\*\*2 before annihilation\s+(' + NUMBER
-                                 + r'),\s*after\s+(' + NUMBER + r')\s*', line, re.I)
-            if match:
-                facts.update(s2=number(match[1]), s2_after_annihilation=number(match[2]), s2_line=index)
+    facts.update(final_scf_spin(text))
     frequencies = list(getattr(data, 'vibfreqs', []))
     facts['n_imag'] = sum(f < 0 for f in frequencies) if frequencies else None
     if facts['n_imag'] is not None:

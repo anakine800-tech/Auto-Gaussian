@@ -20,7 +20,9 @@ description: 为 ag 新架构提供 Opt+Freq、单点、RDKit 或 CREST 初筛�
 | [rdkit-screen](cards/rdkit-screen.md) | 力场可参数化的主族单分子初筛 | 已签结构，structures Skill 可用 |
 | [crest-screen](cards/crest-screen.md) | 主族闭壳层单分子构象搜索 | 已签结构、可用 CREST 模板 |
 | [thermo](cards/thermo.md) | 同一物种的相对自由能与布居 | 合格 Opt+Freq、最终去重集合及简并度 |
-| [profile](cards/profile.md) | 守恒的反应能量曲线、催化循环能量跨度与 TS 扰动 | 同口径物种系综、已审阅 TS、完整状态组成 |
+| [profile](cards/profile.md) | 守恒反应曲线、循环跨度、TS 扰动及独立自旋面比较 | 同口径物种系综、完整组成和分段来源。路径含 TS 时须审核方向 |
+
+T255 的 [thermo](cards/thermo.md) 和 [profile](cards/profile.md#自旋面与共同参考态) 可离线核对通用基组和开壳层证据。金属与开壳层的科研方法按方法表执行，扩展范围须完成真实验证并签字。
 | [counterpoise](cards/counterpoise.md) | RC、离子对、TS 的气相 BSSE 诊断；不进入主线剖面 | 两个已审阅单重态片段、无跨片段共价键或不确定接触 |
 | [kinetics](cards/kinetics.md) | Eyring 时间尺度、可逆性、通道选择性与隧穿边界 | 同口径自由能、参考盆地及快交换/浓度假设经审阅 |
 | [failure-diagnosis](cards/failure-diagnosis.md) | 已有结果的诊断与新 Attempt 建议 | 本地 facts、输出及原输入 |

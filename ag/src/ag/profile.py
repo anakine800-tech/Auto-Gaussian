@@ -333,17 +333,8 @@ def sensitivity(states, perturb, cycle):
                      'For non-cycles only the highest local forward barrier is compared, not a kinetic RDS.'}
 
 
-def calculate_profile(definition, *, perturb=None):
-    path = Path(definition).expanduser().resolve()
-    require(path.parent.name == 'analyses', 'Profile definition must be in study/analyses/')
-    study, analyses = path.parent.parent, path.parent
-    data = read_json(path)
-    require(set(data) <= {'species', 'states', 'reference', 'temperature_K', 'standard_state',
-                         'explicit_solvent_concentrations_M', 'thermo_settings', 'catalytic_cycle', 'selectivity'},
-            'Unknown profile field')
-    specs, states = data.get('species'), data.get('states')
-    require(isinstance(specs, dict) and bool(specs), 'Missing species definitions')
-    require(isinstance(states, list) and len(states) >= 3 and len(states) % 2 == 1,
+def _check_states(states, specs, reference, *, single=False):
+    require(isinstance(states, list) and len(states) >= (1 if single else 3) and len(states) % 2 == 1,
             'Provide ordered minimum/ts/minimum states for each step')
     used, state_ids = set(), []
     for index, state in enumerate(states):
@@ -360,11 +351,211 @@ def calculate_profile(definition, *, perturb=None):
             require(name in specs, f'{sid}: missing species {name}')
             integer(coefficient, f'{sid}/{name}: stoichiometry', positive=True)
             used.add(name)
+    require(reference in state_ids, 'Reference state is missing')
+    return used, state_ids
+
+
+def _state_rows(states, reference, species, multiplicity=None):
+    target = multiplicity or _multiplicity(states[0], species)
+    rows = []
+    for state in states:
+        elements, charge, ts_count = Counter(), 0, 0
+        for name, coefficient in state['species'].items():
+            item = species[name]
+            elements.update({e: n * coefficient for e, n in item['elements'].items()})
+            charge += item['charge'] * coefficient
+            ts_count += item['n_imag'] * coefficient
+        require(ts_count == (1 if state['kind'] == 'ts' else 0),
+                f"{state['id']}: minimum requires only n_imag=0; ts requires exactly one TS species")
+        rows.append({**state, 'elements': dict(elements), 'charge': charge,
+                     'molecule_count': sum(state['species'].values()),
+                     'G_kcal': math.fsum(species[s]['corrected_G_kcal'] * n for s, n in state['species'].items())})
+        require(_multiplicity(state, species) == target,
+                f"{state['id']}: multiplicity differs from surface, cannot compute a cross-spin barrier")
+        if multiplicity is not None:
+            rows[-1]['multiplicity'] = target
+    ref = next(row for row in rows if row['id'] == reference)
+    for row in rows:
+        require(row['elements'] == ref['elements'], f"{row['id']}: elemental composition is not conserved")
+        require(row['charge'] == ref['charge'], f"{row['id']}: total charge is not conserved")
+        # Subtract species contributions before summing: spectator species
+        # cancel exactly and large absolute molecular energies lose fewer bits.
+        row['relative_G_kcal'] = _delta(row, ref, species)
+    return rows
+
+
+def _compare_layers(species, *, surfaces):
+    """Compare common elements even if the first species is a spectator."""
+    for layer in ('frequency', 'single_point'):
+        reference, centers, spin_methods = None, {}, {}
+        for name, item in species.items():
+            value = item['protocol'][layer]
+            fields = dict(value or {})
+            by_element = fields.pop('basis_by_element', {})
+            if surfaces and fields:
+                method = fields['method']
+                mult = item['multiplicity']
+                require(spin_methods.setdefault(mult, method) == method,
+                        f'{name}: inconsistent {layer} protocol for multiplicity {mult}')
+                fields['method'] = re.sub(r'^(?:ro|r|u)', '', method, count=1)
+            if reference is None:
+                reference = fields
+            require(fields == reference,
+                    f'{name}: inconsistent method/basis/dispersion/solvent protocol ({layer})')
+            for element, assignment in by_element.items():
+                # An atom number identifies a center within a molecule only.
+                # Do not guess the atom mapping across different species.
+                if element in centers:
+                    require(not isinstance(assignment, dict) and not isinstance(centers[element], dict),
+                            f'{name}: {layer} {element} needs explicit inter-species center mapping')
+                    require(centers[element] == assignment,
+                            f'{name}: inconsistent {layer} basis/ECP for {element}')
+                centers[element] = assignment
+
+
+def _multiplicity(state, species):
+    # With two open fragments several coupled states can have the same
+    # composition. A sum of fragment multiplicities cannot select one.
+    opened = [(species[s]['multiplicity'], n) for s, n in state['species'].items()
+              if species[s]['multiplicity'] != 1]
+    require(sum(n for _, n in opened) <= 1,
+            f"{state['id']}: multiple open-shell fragments need spin coupling review")
+    return opened[0][0] if opened else 1
+
+
+def _delta(row, ref, species):
+    return math.fsum((row['species'].get(s, 0) - ref['species'].get(s, 0))
+                     * item['corrected_G_kcal'] for s, item in species.items())
+
+
+def _spin_result(data, species, temperature, standard_state, concentrations, warnings):
+    """Independent paths have independent zeros. Cross-state pairs use one zero."""
+    common = data.get('reference')
+    pairs = data.get('spin_comparisons', [])
+    require(isinstance(pairs, list), 'spin_comparisons must be a list')
+    surfaces, states = [], {}
+    for spec in data['surfaces']:
+        label = spec['id']
+        rows = _state_rows(spec['states'], spec['reference'], species, spec['multiplicity'])
+        for row in rows:
+            row['surface'] = label
+            states[row['id']] = row
+        steps = step_table(rows)
+        step_decomposition(steps, rows, species, temperature, standard_state)
+        members = sorted({s for row in rows for s in row['species']})
+        surfaces.append(dict(id=label, multiplicity=spec['multiplicity'], states=rows,
+                             reference=spec['reference'], species=members, steps=steps))
+    if common is not None:
+        require(common in states and states[common]['kind'] == 'minimum',
+                'Common reference must name a minimum on one surface')
+        ref = states[common]
+        for row in states.values():
+            require((row['elements'], row['charge']) == (ref['elements'], ref['charge']),
+                    f"{row['id']}: composition or total charge differs from common reference")
+            row['common_G_kcal'] = _delta(row, ref, species)
+    else:
+        warnings.append('缺少共同参考态，只展示各自旋面。')
+    compared = []
+    for pair in pairs:
+        require(isinstance(pair, dict) and set(pair) == {'a', 'b', 'reason'},
+                'Each spin comparison needs a, b and reason')
+        nonempty(pair['reason'], 'spin comparison reason (including R/U/RO)')
+        require(pair['a'] in states and pair['b'] in states, 'Unknown spin comparison state')
+        a, b = states[pair['a']], states[pair['b']]
+        require(a['surface'] != b['surface'] and a['multiplicity'] != b['multiplicity'],
+                'Spin comparison requires two distinct multiplicities on separate surfaces')
+        if common is None:
+            continue
+        sources = {key: {s: {'attempts': species[s]['attempts'],
+                             'methods': {layer: p['method'] if p else None
+                                         for layer, p in species[s]['protocol'].items()},
+                             'spc_attempts': [c['spc_attempt_id'] for c in species[s]['conformers']]}
+                         for s in row['species']} for key, row in (('a', a), ('b', b))}
+        compared.append(dict(pair, reference=common, delta_G_kcal=_delta(b, a, species),
+                             units='kcal/mol', sources=sources))
+    result = dict(schema='ag-profile/1', units='kcal/mol', reference=common, temperature_K=temperature,
+                  standard_state=standard_state, explicit_solvent_concentrations_M=concentrations,
+                  species=species, surfaces=surfaces, spin_comparisons=compared, warnings=warnings,
+                  note='ΔG(B−A) = G(B) − G(A)。跨态差值不能确定交叉点、跃迁、能垒或速率。'
+                       '自旋、耦合和波函数适用性待人审阅。电子自旋熵仅随热化学结果计入一次。')
+    json.dumps(result, allow_nan=False)
+    return result
+
+
+def _source_notes(species):
+    from ag.thermo import spin_notes
+    lines = []
+    for name, item in species.items():
+        for conf in item['conformers']:
+            for key in ('frequency_source', 'electronic_energy_source'):
+                if key == 'electronic_energy_source' and not conf['spc_attempt_id']:
+                    continue
+                source = conf[key]
+                if 'spin_sections' in source:
+                    lines += ['', f"### {name} / {key} / {source['attempt_id']}", *spin_notes(source)]
+                    if 'frozen_basis' in source:
+                        lines.append('- SHA-256 ' + source['frozen_basis']['input_sha256'])
+    return lines
+
+
+def _spin_markdown(result):
+    lines = ['# 自旋面自由能', '', f"{result['temperature_K']} K / {result['standard_state']} / kcal/mol",
+             '', f"共同参考态 {result['reference'] or '未给出'}", '', result['note']]
+    for face in result['surfaces']:
+        lines += ['', f"## {face['id']} / 多重度 {face['multiplicity']} / 面内参考 {face['reference']}", '']
+        for row in face['states']:
+            components = ' + '.join(f'{n} {s}' for s, n in row['species'].items())
+            shared = f" / 共同参考 {row['common_G_kcal']:+.6f}" if 'common_G_kcal' in row else ''
+            lines.append(f"- {row['id']} ({row['kind']}) {components} / 面内 {row['relative_G_kcal']:+.6f}{shared}")
+        for step in face['steps']:
+            lines.append(f"- {step['reactant']} → {step['ts']} → {step['product']} "
+                         f"正逆能垒 {step['forward_barrier_kcal']:.6f} / {step['reverse_barrier_kcal']:.6f}")
+        for name in face['species']:
+            item = result['species'][name]
+            layers = ', '.join(f"{k}={v['method']}" for k, v in item['protocol'].items() if v)
+            lines.append(f"- {name} / {layers} / " + ', '.join(item['attempts']))
+    for pair in result['spin_comparisons']:
+        lines += ['', f"ΔG({pair['b']}−{pair['a']}) = {pair['delta_G_kcal']:+.6f} kcal/mol。{pair['reason']}"]
+    lines += ['', *result['warnings'], *_source_notes(result['species'])]
+    return '\n'.join(lines + [''])
+
+
+def calculate_profile(definition, *, perturb=None):
+    path = Path(definition).expanduser().resolve()
+    require(path.parent.name == 'analyses', 'Profile definition must be in study/analyses/')
+    study, analyses = path.parent.parent, path.parent
+    data = read_json(path)
+    require(set(data) <= {'species', 'states', 'reference', 'temperature_K', 'standard_state',
+                         'explicit_solvent_concentrations_M', 'thermo_settings', 'catalytic_cycle', 'selectivity',
+                         'surfaces', 'spin_comparisons'},
+            'Unknown profile field')
+    specs, states = data.get('species'), data.get('states')
+    require(isinstance(specs, dict) and bool(specs), 'Missing species definitions')
+    multi = 'surfaces' in data
+    reference = data.get('reference')
+    if multi:
+        require(not {'states', 'catalytic_cycle', 'selectivity'}.intersection(data) and perturb is None,
+                'Use only separate paths in spin mode, without cycle, selectivity or perturb')
+        require(isinstance(data['surfaces'], list) and len(data['surfaces']) >= 2,
+                'Provide at least two surfaces')
+        used, ids, state_ids = set(), set(), set()
+        for face in data['surfaces']:
+            require(isinstance(face, dict) and set(face) == {'id', 'multiplicity', 'states', 'reference'},
+                    'Each surface needs id, multiplicity, states and reference')
+            label = nonempty(face['id'], 'surface id')
+            require(label not in ids, f'Duplicate surface: {label}')
+            ids.add(label)
+            integer(face['multiplicity'], label, positive=True)
+            members, labels = _check_states(face['states'], specs, face['reference'], single=True)
+            require(state_ids.isdisjoint(labels), 'State IDs must be unique across surfaces')
+            state_ids.update(labels)
+            used.update(members)
+    else:
+        require('spin_comparisons' not in data, 'spin_comparisons requires surfaces')
+        used, _ = _check_states(states, specs, reference)
     selections, selection_species = selectivity_definitions(data, specs)
     used.update(selection_species)
     require(used == set(specs), 'Unused species definitions: remove them or include them in states/selectivity')
-    reference = data.get('reference')
-    require(reference in state_ids, 'Reference state is missing')
     cycle = data.get('catalytic_cycle', False)
     require(type(cycle) is bool, 'catalytic_cycle must be boolean')
     if perturb is not None:
@@ -396,13 +587,17 @@ def calculate_profile(definition, *, perturb=None):
             for key in ('attempt_id', 'spc_attempt_id'):
                 if isinstance(row, dict) and row.get(key):
                     reject_cp(local_path(study, study / 'attempts', row[key]))
-    species = {name: load_species(name, spec, study, analyses, direct_settings)
-               for name, spec in specs.items()}
+    species = {}
+    for name, spec in specs.items():
+        try:
+            species[name] = load_species(name, spec, study, analyses, direct_settings, verify_spin=multi)
+        except ValueError as exc:
+            raise ValueError(f'{name}: {exc}') from exc
     baseline = next(iter(species.values()))
     for name, item in species.items():
         require(item['program_version'] == baseline['program_version'], f'{name}: inconsistent program versions within profile')
         require(item['settings'] == baseline['settings'], f'{name}: inconsistent temperature/standard state/low-frequency settings')
-        require(item['protocol'] == baseline['protocol'], f'{name}: inconsistent method/basis/dispersion/solvent protocol')
+    _compare_layers(species, surfaces=multi)
     settings = baseline['settings']
     for key, value in overrides.items():
         require(settings[key] == value, f'Requested thermo_settings {key} differs from source')
@@ -431,37 +626,22 @@ def calculate_profile(definition, *, perturb=None):
                                             - item['corrected_G_kcal'] / HARTREE_TO_KCAL) / temperature
         item['corrected_lowest_conformer_G_kcal'] = (item['lowest_conformer_G_hartree'] * HARTREE_TO_KCAL
                                                     + standard_correction + solvent_correction)
-    rows = []
-    for state in states:
-        elements, charge, ts_count = Counter(), 0, 0
-        for name, coefficient in state['species'].items():
-            item = species[name]
-            elements.update({e: n * coefficient for e, n in item['elements'].items()})
-            charge += item['charge'] * coefficient
-            ts_count += item['n_imag'] * coefficient
-        require(ts_count == (1 if state['kind'] == 'ts' else 0),
-                f"{state['id']}: minimum requires only n_imag=0; ts requires exactly one TS species")
-        rows.append({**state, 'elements': dict(elements), 'charge': charge,
-                     'molecule_count': sum(state['species'].values()),
-                     'G_kcal': math.fsum(species[s]['corrected_G_kcal'] * n for s, n in state['species'].items())})
-    ref = rows[state_ids.index(reference)]
-    for row in rows:
-        require(row['elements'] == ref['elements'], f"{row['id']}: elemental composition is not conserved")
-        require(row['charge'] == ref['charge'], f"{row['id']}: total charge is not conserved")
-        # Subtract species contributions before summing: spectator species
-        # cancel exactly and large absolute molecular energies lose fewer bits.
-        row['relative_G_kcal'] = math.fsum((row['species'].get(s, 0) - ref['species'].get(s, 0))
-                                         * species[s]['corrected_G_kcal'] for s in species)
+    warnings = grid_warnings([
+        (f"{name}/{conformer['attempt_id']}/{layer}", grid)
+        for name, item in species.items() for conformer in item['conformers']
+        for layer, grid in conformer['integration_grid'].items() if grid is not None])
+    if multi:
+        return _spin_result(data, species, temperature, standard_state, concentrations, warnings)
+    rows = _state_rows(states, reference, species)
+    require(all(species[n]['multiplicity'] == _multiplicity(rows[0], species) for n in selection_species),
+            'Selectivity cannot mix spin multiplicities')
     result = {'schema': 'ag-profile/1', 'units': 'kcal/mol', 'reference': reference,
               'temperature_K': temperature, 'standard_state': standard_state,
               'explicit_solvent_concentrations_M': concentrations,
               'species': species, 'states': rows, 'steps': step_table(rows), 'formulas': FORMULAS,
               'catalytic_cycle': cycle,
               'note': 'Finite supplied conformer ensembles; equilibration, mechanism and cycle closure are reviewed scientific assumptions.'}
-    result['warnings'] = grid_warnings([
-        (f"{name}/{conformer['attempt_id']}/{layer}", grid)
-        for name, item in species.items() for conformer in item['conformers']
-        for layer, grid in conformer['integration_grid'].items() if grid is not None])
+    result['warnings'] = warnings
     if cycle:
         result['energetic_span'] = energetic_span(rows)
     if perturb is not None:
@@ -481,6 +661,9 @@ def calculate_profile(definition, *, perturb=None):
 
 
 def markdown(result):
+    if 'surfaces' in result:
+        return _spin_markdown(result)
+
     def cell(value):
         return str(value).replace('|', '\\|').replace('\n', ' ')
     lines = ['# Reaction free-energy profile', '',
@@ -608,6 +791,7 @@ def markdown(result):
             note = conformer.get('frequency_evidence', {}).get('note')
             if note:
                 lines += ['', f"{cell(name)}/{cell(conformer['attempt_id'])}: {cell(note)}", '']
+    lines += _source_notes(result['species'])
     return '\n'.join(lines + [''])
 
 
