@@ -216,11 +216,17 @@ class _ReservationEvidenceError(ValueError):
     pass
 
 
+class _RetirementEvidenceError(_ReservationEvidenceError):
+    pass
+
+
 def _reservation_diagnostic(cfg, error):
     # Only fixed labels reach the redactor. Raw failures may carry identifiers
     # that are outside the scope of SSH redaction.
     stage, reason = 'reservation_reconciliation', 'evidence_unverified'
-    if isinstance(error, _ReservationEvidenceError):
+    if isinstance(error, _RetirementEvidenceError):
+        stage, reason = 'reservation_registry', 'retirement_unverified'
+    elif isinstance(error, _ReservationEvidenceError):
         stage = 'reservation_registry'
         error = error.__cause__
         if str(error) == 'Original PBS directory evidence is missing or inconsistent':
@@ -248,7 +254,12 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
     options = {}
     if shared_account_server is not None:
         options['observed_account'] = (records.account_identity(cfg), shared_account_server, own)
-    retirement = pbs_retirement.live_verifier(source, **options)
+    try:
+        retirement = pbs_retirement.live_verifier(source, **options)
+    except TransportError:
+        raise
+    except (ValueError, OSError) as exc:
+        raise _RetirementEvidenceError('PBS retirement evidence could not be verified') from exc
     with records.machine_lock(create=False):
         options = {'retirement': retirement} if retirement is not None else {}
         try:

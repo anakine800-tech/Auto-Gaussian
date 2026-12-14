@@ -18,14 +18,14 @@ from test_unknown_start_binding import StartFake
 from test_t229_directory_identity import mounts
 
 
-@pytest.mark.parametrize('failure', [None, 'missing', 'conflicting', 'unfinished', 'bad-completion', 'pbs'])
+@pytest.mark.parametrize('failure', [None, 'missing', 'conflicting', 'unfinished', 'bad-completion', 'unbound-pbs'])
 def test_remounted_slurm_manual_writer_checks_original_seal(multi, tmp_path, mounts, failure):
     devices, digests = mounts
     root = Path(multi['local']['studies_root']) / 'water'
     devices[root] = 1
     if failure == 'missing':
         digests[root] = None
-    path, _ = prepare(multi, tmp_path, 'default' if failure == 'pbs' else 'batch')
+    path, _ = prepare(multi, tmp_path, 'default' if failure == 'unbound-pbs' else 'batch')
     with autonomy.manual_write_guard(multi, root.name, action='prepare') as registration:
         pass
     writer = registration['writer_id']
@@ -45,7 +45,8 @@ def test_remounted_slurm_manual_writer_checks_original_seal(multi, tmp_path, mou
         digests[root] = 'a' * 64
 
     def next_writer():
-        return autonomy.manual_write_guard(multi, root.name, action='submit', attempt_ids=[path.name])
+        ids = [] if failure == 'unbound-pbs' else [path.name]
+        return autonomy.manual_write_guard(multi, root.name, action='submit', attempt_ids=ids)
 
     if failure:
         with pytest.raises(ValueError, match='binding changed|directory seal|completion does not match'):
