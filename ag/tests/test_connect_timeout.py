@@ -14,7 +14,8 @@ from test_slurm import multi  # noqa: F401 — synthetic multi-entry fixture
 
 def options(cfg, seconds):
     return ['-F', cfg['ssh']['config_file'], '-o', 'BatchMode=yes',
-            '-o', 'StrictHostKeyChecking=yes', '-o', f'ConnectTimeout={seconds}']
+            '-o', 'StrictHostKeyChecking=yes', '-o', f'ConnectTimeout={seconds}',
+            '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
 
 
 @pytest.mark.parametrize('layout', ['legacy', 'named', 'hybrid'])
