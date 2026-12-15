@@ -20,13 +20,28 @@ export GAUSS_SCRDIR="$$scratch"
 # Completion receipts adapted from the idea in
 # archive/auto_g16/execution/_program_completion_wrapper.py; no legacy imports.
 # Noclobber prevents a second launch from replacing either receipt.
+# Stage a complete receipt in the Attempt directory before exclusive publication.
+ag_publish_receipt() (
+    ag_receipt=$$1
+    shift
+    ag_mode=$$(umask) || exit $$?
+    ag_temp=$$(mktemp -- "./.$$ag_receipt.tmp.XXXXXXXX") || exit $$?
+    trap 'unlink "$$ag_temp"' 0
+    trap 'exit 1' HUP INT TERM XFSZ
+    printf "$$@" >> "$$ag_temp" || exit $$?
+    # Match the mode of an ordinary redirection under the inherited umask.
+    chmod "$$(printf '%03o' "$$((0666 & ~0$$ag_mode))")" "$$ag_temp" || exit $$?
+    ln -PT -- "$$ag_temp" "./$$ag_receipt"
+)
+
 ag_run() {
     case "$${${jobid_variable}:-}" in ''|*[!A-Za-z0-9_.-]*) exit 42 ;; esac
     test ! -e ag-start.json
     test ! -L ag-start.json
     test ! -e ag-exit.json
     test ! -L ag-exit.json
-    printf '{"started_at":"%s","${receipt_job_key}":"%s"}\n' "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$${jobid_variable}" > ag-start.json
+    ag_publish_receipt ag-start.json '{"started_at":"%s","${receipt_job_key}":"%s"}\n' \
+        "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$${jobid_variable}" || exit $$?
     if "$$@"; then
         ag_code=0
     else
@@ -34,6 +49,7 @@ ag_run() {
     fi
     test ! -e ag-exit.json
     test ! -L ag-exit.json
-    printf '{"returncode":%s,"finished_at":"%s","${receipt_job_key}":"%s"}\n' "$$ag_code" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$${jobid_variable}" > ag-exit.json
+    ag_publish_receipt ag-exit.json '{"returncode":%s,"finished_at":"%s","${receipt_job_key}":"%s"}\n' \
+        "$$ag_code" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$${jobid_variable}" || exit $$?
     exit "$$ag_code"
 }

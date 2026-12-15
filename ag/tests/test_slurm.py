@@ -12,6 +12,7 @@ import pytest
 from ag import budget, attempt, cancel, cli, config, doctor, fetch, monitor, remote, render, slurm, state, status, study, submission, submit
 from ag.transport import Result, SSHConnectionError, SSHTransport
 from test_core import cfg, Fake, INPUT, allow, write_config
+from test_completion import use_gnu_ln_fixture
 
 
 @pytest.fixture
@@ -510,6 +511,7 @@ def test_slurm_local_guard_runs_once(multi, tmp_path, environment):
         realpath = binary / 'realpath'
         realpath.write_text(f'#!{sys.executable}\nimport pathlib, sys\nprint(pathlib.Path(sys.argv[-1]).resolve(strict=True))\n')
         realpath.chmod(0o700)
+    use_gnu_ln_fixture(binary)
     program = binary / 'g16'
     program.write_text(f'#!{sys.executable}\nimport json, pathlib, os\n'
                        "assert json.loads(pathlib.Path('ag-start.json').read_text())['job_id'] == '123'\n"

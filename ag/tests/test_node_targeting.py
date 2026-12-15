@@ -9,6 +9,7 @@ import subprocess
 import pytest
 from ag import approval, attempt, capacity, config, confirm, monitor, node_targeting as nt, remote, render, state, status, study, submit
 from ag.transport import Result, TransportError
+from test_thread_env import receipt_baselines
 from test_core import cfg, Fake
 
 
@@ -563,7 +564,8 @@ def test_half_quarter_render_bytes_stay_compatible(targeted, fraction, tier, cor
              tier=tier, cores=cores, mem_gb=cores*2, walltime='01:00:00',
              attempt_id='001-synthetic', study_id='smoke', pbs_job_name='agsynthetic',
              remote_dir='smoke/001-synthetic')
-    assert sha256(render.render(cfg, m, 'water.gjf').encode()).hexdigest() == digest
+    _, legacy = receipt_baselines(cfg, m, 'water.gjf')
+    assert sha256(legacy.encode()).hexdigest() == digest
 
 
 def shared_observation(*, used=16, memory='16gb', owners=('fixture', 'peer'), node_state='free'):

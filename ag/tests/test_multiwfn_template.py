@@ -10,6 +10,7 @@ import sys
 import pytest
 from ag import attempt, cli, config, nci_report, remote, render, state, study, submission, submit, fetch, status
 from ag.transport import Result
+from test_completion import use_gnu_ln_fixture
 from test_core import cfg, Fake, INPUT
 
 XYZ = '6\nSynthetic water dimer\nO 0 0 0\nH 0 0 1\nH 0 1 0\nO 0 0 3\nH 0 0 4\nH 0 1 3\n'
@@ -211,6 +212,7 @@ def test_job_fake_program_receipts_no_overwrite(nci_cfg,tmp_path,code,missing):
         realpath = program.parent/'realpath'
         realpath.write_text('#!'+sys.executable+'\nimport pathlib,sys\nprint(pathlib.Path(sys.argv[-1]).resolve(strict=True))\n')
         realpath.chmod(0o700)
+    use_gnu_ln_fixture(program.parent)
     env={**os.environ,'PATH':str(program.parent)+os.pathsep+os.environ['PATH'],
          'PBS_O_WORKDIR':str(work),'PBS_JOBID':'42.fixture'}
     result=subprocess.run(['sh',str(work/'job.pbs')],env=env,capture_output=True)

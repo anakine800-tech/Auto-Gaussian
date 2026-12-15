@@ -13,7 +13,7 @@ import pytest
 from ag import attempt, autonomy, fetch, node_targeting as nt, remote, render, state, status
 from ag.transport import Result
 from test_autonomy import env, _publication_context, _late_observation, image_tree
-from test_completion import ObservationFake, exit_receipt
+from test_completion import ObservationFake, exit_receipt, use_gnu_ln_fixture
 from test_core import cfg, job_text, seed_submission
 from test_node_targeting import targeted
 
@@ -305,6 +305,7 @@ def test_actual_frozen_guard_runs_before_any_start_receipt(targeted, tmp_path, n
                         "assert sys.argv[1:3] == ['-e', '--']\n"
                         'print(pathlib.Path(sys.argv[3]).resolve(strict=True))\n')
         tool.chmod(0o700)
+    use_gnu_ln_fixture(binary)
     program = binary / 'g16'
     program.write_text('#!/bin/sh\ntest -f ag-start.json\ntest ! -e ag-exit.json\n'
                        'printf synthetic > program-was-run\n')

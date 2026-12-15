@@ -253,6 +253,17 @@ def test_timeout_stderr_recorded(cfg, prepared, monkeypatch):
     assert 'timed out' in state.read(p)['ssh_error']['stderr']
 
 
+def use_gnu_ln_fixture(binary):
+    if sys.platform == 'linux':
+        return
+    ln = binary / 'ln'
+    ln.write_text(f'#!{sys.executable}\nimport os, sys\n'
+                  "if sys.argv[1:3] != ['-PT', '--']:\n"
+                  "    os.execv('/bin/ln', ['/bin/ln', *sys.argv[1:]])\n"
+                  "os.link(sys.argv[3], sys.argv[4], follow_symlinks=False)\n")
+    ln.chmod(0o700)
+
+
 @pytest.mark.parametrize('template', ['gaussian', 'xtb', 'crest'])
 @pytest.mark.parametrize('code', [0, 9])
 def test_actual_template_launch_receipts_and_return_code(cfg, prepared, tmp_path, template, code):
@@ -270,6 +281,7 @@ def test_actual_template_launch_receipts_and_return_code(cfg, prepared, tmp_path
                             "assert sys.argv[1:3] == ['-e', '--']\n"
                             'print(pathlib.Path(sys.argv[3]).resolve(strict=True))\n')
         realpath.chmod(0o700)
+    use_gnu_ln_fixture(binary)
 
     cfg['programs']['gaussian']['g16root'] = str(binary)
     cfg['programs']['xtb']['root'] = str(binary.parent)

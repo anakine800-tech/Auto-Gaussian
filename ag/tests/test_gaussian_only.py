@@ -12,6 +12,7 @@ from ag.transport import Result, SSHTransport, TransportError
 from test_core import cfg, Fake, INPUT, write_config
 from test_route import routed
 from test_slurm import SlurmFake
+from test_thread_env import receipt_baselines
 
 
 def load(raw):
@@ -236,8 +237,8 @@ LEGACY_RENDER_HASHES = {('pbs', 'gaussian', False, False): '1ed6bb843452df72b775
 @pytest.mark.parametrize('case,expected', LEGACY_RENDER_HASHES.items())
 def test_full_config_render_bytes_match_v460(case, expected):
     raw, manifest = render_case(*case)
-    text = render.render(raw, manifest, 'water.gjf')
-    assert sha256(text.encode()).hexdigest() == expected
+    _, legacy = receipt_baselines(raw, manifest, 'water.gjf')
+    assert sha256(legacy.encode()).hexdigest() == expected
 
 
 @pytest.mark.parametrize('scheduler', ['pbs', 'slurm'])
