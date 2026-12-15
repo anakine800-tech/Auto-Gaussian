@@ -61,10 +61,10 @@ T242 的开发、包装和 CI 验收使用离线环境与合成数据。真实�
 
 | 对象 | 时点与范围 | 已核对的证据与待办 |
 | --- | --- | --- |
-| T237 | 合并后、部署前或部署后可在获准非研究窗口补做 PBS 短窗口取回与落点补查。 | 发布准备保留离线结果，现场只登记实际补证。[T237 §7](T237-autonomy-fault-isolation-and-pbs-incomplete-window.md#7-真实环境验证) |
-| T238 | 部署后按原工单单独授权一条非研究具名节点作业，核对策略和绑定回执。 | 当前记录为离线与 CI。实际验证另记。[T238 §7](T238-policy-approval-node-targeting-and-relaxed.md#7-真实环境验证) |
+| T237 | 合并后、部署前或部署后可在获准非研究窗口补做 PBS 短窗口取回与落点补查。 | 发布准备保留离线结果，现场只登记实际补证。[T237 §7](../historical/redesign-tasks/T237-autonomy-fault-isolation-and-pbs-incomplete-window.md#7-真实环境验证) |
+| T238 | 部署后按原工单单独授权一条非研究具名节点作业，核对策略和绑定回执。 | 当前记录为离线与 CI。实际验证另记。[T238 §7](../historical/redesign-tasks/T238-policy-approval-node-targeting-and-relaxed.md#7-真实环境验证) |
 | T239 | **经负责人明确批示顺延至 `v4.8.3` 部署后**，与 T240 一并按单独授权的非研究窗口补测（核对旧作业未启动、叠加占用、先取得新作业确切绑定、再取消旧作业，以及旧实例离队和相应核算证据）；不再作为 `v4.8.3` 发版前阻塞项。 | 当前记录为离线与 CI。**完成实测前，双机自主规则默认关闭 `reroute`**，不得视为已获生产改投授权。[T239 §7](T239-lightweight-reroute-submit-new-then-cancel-old.md#7-真实环境验证) |
-| T240 | `v4.8.3` 部署后另获授权，对指定非研究作业执行原工单范围内的取消核验。两类授权均核对其适用边界，单次远程取消绑定确切 Attempt。 | 当前记录为离线与 CI。真实取消验收待部署和授权。[T240 §7](T240-manual-cancel-auth.md#7-真实环境验证边界) |
+| T240 | `v4.8.3` 部署后另获授权，对指定非研究作业执行原工单范围内的取消核验。两类授权均核对其适用边界，单次远程取消绑定确切 Attempt。 | 当前记录为离线与 CI。真实取消验收待部署和授权。[T240 §7](../historical/redesign-tasks/T240-manual-cancel-auth.md#7-真实环境验证边界) |
 
 后端发布 PR 审阅并由负责人合并后，核对被批准的发布提交与前端 `v4.8.2` 兼容验证记录。负责人在 GitHub 网页为 `Auto-Gaussian` 创建 `v4.8.3` tag 和 Release。读取发布结果，核对 `v4.8.3^{commit}`、完整 SHA、Release 链接和公开状态，写入交接。运行机器按获准的固定发布目标（后端 `v4.8.3` + 前端 `v4.8.2`）维护。[发布规则](../DEVELOPING.md#pr-与发布)
 

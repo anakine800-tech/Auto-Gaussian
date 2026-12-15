@@ -1,37 +1,16 @@
 # 文档索引
 
-按角色进入。现行约束以 [AGENTS.md](../AGENTS.md) 为准，历史记录用于追溯版本、决策和验证范围。
+## 现行权威文档（日常开发与运维必读）
 
-## 负责人（研究者、合并者）
+- **开发与审阅**　从[仓库规则](../AGENTS.md)和[本次工单](redesign-tasks/)开始，按[开发手册](DEVELOPING.md)核对模块、测试和 PR 流程。已知故障见[经验记录](LESSONS.md)。新工单沿用[模板](redesign-tasks/TEMPLATE.md)和[待办登记](redesign-tasks/open-tasks.txt)。
+- **安装与运维**　[项目入口](../README.md)和 [CLI 手册](../ag/README.md)列出安装、配置和命令。[运维手册](OPERATIONS.md)说明双机部署、监控、备份和回退。
+- **研究工作流**　[Study](../skills-next/auto-g16-study/SKILL.md)负责组织研究。[方法与验收表](../skills-next/auto-g16-study/references/acceptance-methods.md)、[计算卡片](../skills-next/auto-g16-recipes/SKILL.md)和[结构准备](../skills-next/auto-g16-structures/SKILL.md)列出各步骤的输入和审阅要求。
+- **证据与目录规范**　[事实字段](ag-facts-1.md)、[对象登记](ag-catalog-1.md)、[候选与通道](ag-catalog-2.md)、[候选诊断](g0.md)、[父 checkpoint 报告](parent-chk-report.md)和[具名节点](T145-node-targeting.md)。
+- **分析结果规范**　[Counterpoise](ag-cp-1.md)、[系综](ag-ensemble-1.md)、[通道覆盖](ag-channel-coverage-1.md)、[IRC 审阅](ag-irc-review-1.md)、[活化应变](ag-asm-1.md)和[非共价相互作用](ag-nci-1.md)。
 
-- [项目入口](../README.md) · [CLI 手册](../ag/README.md) — 安装、配置与日常命令。
-- [运维与部署授权](OPERATIONS.md#部署目标与授权适用表) · [发布交接](handoff-v4.md) — 配对版本、备份、验收和回退。
-- [CHANGELOG](../CHANGELOG.md) · [前端仓库](https://github.com/anakine800-tech/Auto-Gaussian-Frontend) — 发布内容与配套界面。
-- [事实字段](ag-facts-1.md) · [对象及采用记录](ag-catalog-2.md) · [候选诊断](g0.md) — 核对记录含义与兼容边界。
-- [角色与审批](DEVELOPING.md#角色与审批) — 授权、签字与合并分工。
+## 历史工单与归档资料（仅供溯源）
 
-## LLM 研究会话
-
-- [Study Skill](../skills-next/auto-g16-study/SKILL.md) · [study.md 模板](../skills-next/auto-g16-study/references/study-md-template.md) — 研究推进与里程碑签字。
-- [Recipes Skill](../skills-next/auto-g16-recipes/SKILL.md) · [方法与验收设置](../skills-next/auto-g16-study/references/acceptance-methods.md) — 选卡、核对方法与判据。
-- [结构 Skill](../skills-next/auto-g16-structures/SKILL.md) — 结构读入、立体化学与构象准备。
-- [TS 工作流](../skills-next/auto-g16-recipes/cards/ts.md) — [初猜](../skills-next/auto-g16-recipes/cards/ts-guess.md)、[搜索与频率](../skills-next/auto-g16-recipes/cards/ts-search.md)、[IRC 与端点](../skills-next/auto-g16-recipes/cards/irc.md)。
-
-## Codex 开发
-
-1. [AGENTS.md](../AGENTS.md) — 硬内核、范围与 Git 规则。
-2. 本次任务单。新工单用 [模板](redesign-tasks/TEMPLATE.md)，待办见 [open-tasks.txt](redesign-tasks/open-tasks.txt)。
-3. [开发手册](DEVELOPING.md) — 模块、操作顺序及验证流程。
-4. [开发与现场经验](LESSONS.md) — 已知故障与回归边界。
-
-## 审阅者
-
-- [安全硬内核](../AGENTS.md#3-硬内核任何情况下都不能违反) · [测试与敏感信息](DEVELOPING.md#测试与敏感信息) — 核对差异的风险和证据覆盖。
-- [PR 与发布](DEVELOPING.md#pr-与发布) · [卡片一致性测试](../skills-next/tests/test_card_consistency.py) — 审阅格式与现有检查。
-
-## 历史文档
-
-- [历史流程验收](handoff-v4.md#验收与验证状态) · [发布记录](../CHANGELOG.md) · [历次运维交接](OPERATIONS.md#1-标准更新步骤)。
-- [v4 改造记录](REDESIGN-PLAN.md) · [开发任务单](redesign-tasks/)。旧版归档保存在 Git 基线 `db8f611db5b771e8f40e05281b73dd72592ecb42`（`v4.9.0`），永久归档标签为 `archive-snapshot-202612`。
-- [调研目录](research/) · [ORCA 接入调研](research/orca.md) · [仓库瘦身评估](research/repo-slimming.md)。
-- [TS 初猜指南整理版](../skills-next/auto-g16-recipes/references/ts-initial-guess-guide.md) — 来源、章节去向及更正。
+- [已合并的历史工单](historical/redesign-tasks/)与[阶段调研报告](historical/research/)保留当时的任务范围和验证记录。现行手册和测试仍引用的工单保留在[原目录](redesign-tasks/)。
+- [v4 改造方案](REDESIGN-PLAN.md)、[历史流程验收](handoff-v4.md#验收与验证状态)与[发布记录](../CHANGELOG.md)记录各版决策、实测范围和遗留事项。
+- [原始反应计算流程设计](historical/end-to-end-reaction-computation-workflow.md)、[旧版 TS–Freq–IRC 指南](historical/ts-freq-irc.md)及[仍被引用的专题调研](research/)可用于追查方法来源。
+- 旧版完整归档保存在 Git 标签 `archive-snapshot-202612`，对应 v4.9.0 基线 `db8f611db5b771e8f40e05281b73dd72592ecb42`。

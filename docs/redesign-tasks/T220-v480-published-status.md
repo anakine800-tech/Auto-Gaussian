@@ -6,7 +6,7 @@ Task: T220
 
 - 分支 `codex/t220-v480-published-status`，独立工作树、一单一 PR；以已发布 main 为基线，后端 v4.8.0 为 `568c45c2b605b62a750465a26ba0296be4ae7cba`。
 - 实际问题：两仓 v4.8.0 已发布、开发机已部署，首页和运维入口仍写准备发布、未部署或临时配置待决定。只修正文档状态和相关锚点，区分发布当时与后续配置维护。
-- 依据：AGENTS.md、DEVELOPING.md、LESSONS.md、develop-feature/maintain-project 及其路由说明、[T218 历史发布任务](T218-release-v4.8.0-backend.md)、两仓正式 Release/发布 PR/CI，以及协调方交付的私有发布、页面、doctor 和后续配置维护记录。私有来源只读，不复制进仓库。无新增约束或抽象。
+- 依据：AGENTS.md、DEVELOPING.md、LESSONS.md、develop-feature/maintain-project 及其路由说明、[T218 历史发布任务](../historical/redesign-tasks/T218-release-v4.8.0-backend.md)、两仓正式 Release/发布 PR/CI，以及协调方交付的私有发布、页面、doctor 和后续配置维护记录。私有来源只读，不复制进仓库。无新增约束或抽象。
 
 ## 允许改动的路径
 

@@ -40,7 +40,7 @@
 
 ## 验收与测试
 
-具体合成输入和分支见[试点验收与走读](../../skills-next/auto-g16-study/references/autonomous-offline-walkthrough.md#首个试点验收)。覆盖无变化、暂停/结束、五类 facts、快照/SSH/UNKNOWN、失败补救次数、预算/失权及待人签字。取消/改投只验收正确提醒、零远程取消；最终组合还须证明旧规则也不能开启停止核验或后继入口。
+具体合成输入和分支见[试点验收与走读](../../../skills-next/auto-g16-study/references/autonomous-offline-walkthrough.md#首个试点验收)。覆盖无变化、暂停/结束、五类 facts、快照/SSH/UNKNOWN、失败补救次数、预算/失权及待人签字。取消/改投只验收正确提醒、零远程取消；最终组合还须证明旧规则也不能开启停止核验或后继入口。
 
 能调用本地正式接口的行为在隔离合成 study 验证；当前已完成新卡片分支走读、固定 T186 的提醒保存及相关关闭/失败证据核验，未重跑跨功能组合。保留输入、实际分支、拟动作及未执行远程动作的证据；不得用字符串镜像测试冒充演练，也不以旧结果替代新定稿。
 
@@ -53,4 +53,4 @@
 - 固定 T186 本轮实际核验：20 项帮助、9 次本地状态命令、2 次旧自主取消参数预期拒绝；44 项现有相关行为测试通过。提醒位于 summary 首行，pending/objects 及其他分支保留，网络/Transport 尝试 0、Attempt 0、study.md 未变。模板同步 SCF 整数至少 8、列表不要求去重的实际边界。
 - 当前后续依赖为**环境/接口集成**：T185 定稿后的最终组合、敏感路径审阅及获准真实验证由协调流程完成；接口不变时不为本单提前重跑组合。T187 不再是阻塞，科学结论及运行授权不由离线文档验证代替。
 - 本轮相关文档格式/一致性测试 183 passed，链接与锚点 54 项通过；未跑全量或 AST 比对。
-- 本轮只改上述五个允许文件；历史来源及证据界限见[离线演练](../../skills-next/auto-g16-study/references/autonomous-offline-walkthrough.md#历史来源与证据边界)。PR 保持 Draft，由人合并。
+- 本轮只改上述五个允许文件；历史来源及证据界限见[离线演练](../../../skills-next/auto-g16-study/references/autonomous-offline-walkthrough.md#历史来源与证据边界)。PR 保持 Draft，由人合并。

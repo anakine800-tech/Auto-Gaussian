@@ -6,7 +6,7 @@ Task: T180
 
 - 分支 `codex/t180-v470-published-status`，独立工作树、一单一 PR；基于已发布的后端 v4.7.0：`d2e6308e5f15964c363549d98e16239806650eb1`。
 - 实际问题：两仓已正式发布且本机开发环境已部署，当前文档入口仍写候选、未来提交或待配套。更新这些状态，使读者能区分固定发布 tag、本次后续文档提交与各机器部署状态。
-- 依据：AGENTS.md、DEVELOPING.md、LESSONS.md、maintain-project 及其路由；[T178 历史发布任务](T178-release-v4.7.0-backend.md)、两仓 Release/发布 PR 和协调方交付的私有验证记录。无新增约束或抽象。
+- 依据：AGENTS.md、DEVELOPING.md、LESSONS.md、maintain-project 及其路由；[T178 历史发布任务](../../redesign-tasks/T178-release-v4.7.0-backend.md)、两仓 Release/发布 PR 和协调方交付的私有验证记录。无新增约束或抽象。
 
 ## 允许改动的路径
 

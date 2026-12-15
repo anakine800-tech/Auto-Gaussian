@@ -5,7 +5,7 @@
 关键底层诊断未保存，历史根因无法判定；不再以追索原事故根因作为本轮发布待办。
 本报告独立复现的缺失误判与 receipt 检查/读取窗口已由 [T175 #370](https://github.com/anakine800-tech/Auto-Gaussian/pull/370)
 修复并合并，合并提交为 `c1a0d084fd5f53d1fb4ab15dd3c57c12ad447a8f`。
-具体已验证对象和未覆盖场景见 [后续实现记录](observation-read-safety.md#合并后状态2026-10-29)。
+具体已验证对象和未覆盖场景见 [后续实现记录](../historical/research/observation-read-safety.md#合并后状态2026-10-29)。
 这不证明两个代码缺陷就是历史事故根因，也不声称原现场已复现。
 下文“当前缺陷”“建议另开”等均指调查基线及当时建议；原始证据、结论与复现正文保留。
 
@@ -28,7 +28,7 @@
 | 时间/节点 | 可追踪来源 | 证据类型与能支持的结论 |
 | --- | --- | --- |
 | 10-16 11:52:33，改前 `f34f732c769bf0a47383ca3108347927586780ab` | [提交](https://github.com/anakine800-tech/Auto-Gaussian/commit/f34f732c769bf0a47383ca3108347927586780ab)，`ag/src/ag/remote.py` 的三个函数 | 实现事实：receipt/普通 output 使用 `test ! -e`；incomplete 已有 T47 父目录检查。 |
-| T62 初始实现 `c6ea5eb` → 修订 `817c98c` | [T62 工单](../redesign-tasks/T62-small-fixes.md)“第 1 项”“审阅补充 v2”；[初始提交](https://github.com/anakine800-tech/Auto-Gaussian/commit/c6ea5eb)、[修订提交](https://github.com/anakine800-tech/Auto-Gaussian/commit/817c98c) | 实现事实：ENOENT 模式从 `*': No such file or directory'` 放宽为 `*'No such file or directory'`。工单与回复转述审阅要求，不充当原始审阅意见。 |
+| T62 初始实现 `c6ea5eb` → 修订 `817c98c` | [T62 工单](../historical/redesign-tasks/T62-small-fixes.md)“第 1 项”“审阅补充 v2”；[初始提交](https://github.com/anakine800-tech/Auto-Gaussian/commit/c6ea5eb)、[修订提交](https://github.com/anakine800-tech/Auto-Gaussian/commit/817c98c) | 实现事实：ENOENT 模式从 `*': No such file or directory'` 放宽为 `*'No such file or directory'`。工单与回复转述审阅要求，不充当原始审阅意见。 |
 | 10-16 12:32:14，#278 评论 | [comment 6208131526](https://github.com/anakine800-tech/Auto-Gaussian/pull/278#issuecomment-6208131526) | **开发者报告**：本地 shell 的带/不带引号示例都能匹配原模式；不声称复现现场问题。报告离线测试 2387 passed、3 skipped，真实验证待执行。不是现场恢复证据。 |
 | 10-16 12:36:41，T62 合并 `0b79950ea70209cbd39ae4f34380075e4066e8a9` | [PR #278](https://github.com/anakine800-tech/Auto-Gaussian/pull/278)、[提交](https://github.com/anakine800-tech/Auto-Gaussian/commit/0b79950ea70209cbd39ae4f34380075e4066e8a9)；提交自身时间为 12:36:40 | 实现事实：三个命令新增 `ls -d` 分类，status 新增 unreadable 分支；其余五项不在本次调查范围。 |
 | 10-16 16:09:47，#281 创建 | [PR #281 正文](https://github.com/anakine800-tech/Auto-Gaussian/pull/281)；[既有经验](../LESSONS.md#远程观察改动真实验证失败) | **现场回报的开发者转述**：运行中 PBS 作业的 `ag-start.json` 持续被 receipt 报 unreadable、看不到底层原因。没有现场原始 stdout/stderr、命令返回码或文件权限记录。 |

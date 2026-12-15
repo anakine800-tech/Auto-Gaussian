@@ -16,8 +16,8 @@ Python 3.11.15、RDKit 2026.03.3。只新增测试、合成 XYZ、报告和工�
 
 ## 模型、独立预期与可复现方式
 
-测试：[test_inference_risk.py](../../ag/tests/test_inference_risk.py)。
-全部坐标：[fixtures/inference](../../ag/tests/fixtures/inference)。
+测试：[test_inference_risk.py](../../../ag/tests/test_inference_risk.py)。
+全部坐标：[fixtures/inference](../../../ag/tests/fixtures/inference)。
 工单：[T68](../redesign-tasks/T68-rdkit-inference-validation.md)。
 
 12 个基础模型在测试的 `SMILES` 中明示连接、氢数、电荷、立体标签。XYZ 生成过程为
@@ -81,7 +81,7 @@ CLI 测试逐个核对输入 manifest、facts 和 XYZ 的字节与 mtime 保持�
 
 ### R1：形式电荷/键级是被选中的表示，不是坐标给出的唯一事实
 
-本模型声明 `[CH2-][N+](=O)[O-]`，推断得到 `C=[N+]([O-])[O-]`。
+本模型声明 `[CH2-][N+](../../research/=O)[O-]`，推断得到 `C=[N+](../../research/[O-])[O-]`。
 编号 1–4 为 C/N/O/O；形式电荷由 `(-1,+1,0,-1)` 变成 `(0,+1,-1,-1)`，
 C–N 从单键变双键，原 N=O 从双键变单键，总电荷一直为 -1，氢没有移动。
 测试允许这两种明示的共振图作为同一身份的预期，同时用两个 `strict=True`、
@@ -130,7 +130,7 @@ T89 在比较阶段加入含全部 H、按原子编号的共振判断；不改�
 影响：直接影响 `ag topology` 的 minimum 状态汇总；`ag irc-compare` 在本例正确保留 unknown。
 建议另开工单审阅：不确定边导致的片段数变化是否应保留 unknown，并区分“确定边分量数变化”
 和“化学片段已解离”。相关实现见
-[topology.py](../../ag/src/ag/topology.py) 与 [irc_compare.py](../../ag/src/ag/irc_compare.py)。
+[topology.py](../../../ag/src/ag/topology.py) 与 [irc_compare.py](../../../ag/src/ag/irc_compare.py)。
 
 **已由 T73 修复。** 以下为修复后的口径，以上 T68 原始观察保留：
 `topology` 对提交和最终结构分别按不确定接触“相连／不相连”计算片段数；

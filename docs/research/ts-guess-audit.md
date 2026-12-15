@@ -31,7 +31,7 @@
 
 - `ag/src/ag/profile.py:calculate_profile`（296–440）、`step_table`（71）、`selectivity_results`（194）、`selectivity_distribution`（167）、`sensitivity`（267）、`step_decomposition`（99）。
 - `ag/src/ag/_profile_sources.py:protocol`（151）、`settings_checked`（199）、`section_source`（321）、`attempt_facts`（425）、`check_review`（462）、`load_species`（482）。
-- `ag/src/ag/thermo.py:_frequency_evidence`（65）、`_pairing_evidence`（101）、`_ensemble_consistency`（223）；`ag/tests/test_profile_decomposition.py:test_selectivity_sign_order_and_lowest_conformer`；[T82](../redesign-tasks/T82-thermo-consistency.md) 区分原始任务与后续实现。
+- `ag/src/ag/thermo.py:_frequency_evidence`（65）、`_pairing_evidence`（101）、`_ensemble_consistency`（223）；`ag/tests/test_profile_decomposition.py:test_selectivity_sign_order_and_lowest_conformer`；[T82](../historical/redesign-tasks/T82-thermo-consistency.md) 区分原始任务与后续实现。
 
 **对后续工单的影响**
 
@@ -282,4 +282,4 @@ T-E 可借用 `mode_review.displace` 已有的逐距离有符号导数（相当�
 
 **当前阻塞**：科学审阅——待监督方确认 12 项结论、兼容性方案和 C 批粒度；不是计算、SSH 或数据解析故障。此处仅建议，不分配新编号、不创建后续工单、不变更任何计算/提交策略。源码审计不替代后续工单各自要求的非研究 study 验证。
 
-验证记录见 [T125 工单](../redesign-tasks/T125-ts-guess-audit.md) 的实施记录；本报告和规格不包含私有研究对象或环境标识。
+验证记录见 [T125 工单](../historical/redesign-tasks/T125-ts-guess-audit.md) 的实施记录；本报告和规格不包含私有研究对象或环境标识。

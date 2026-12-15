@@ -9,7 +9,7 @@
 - 已完成任务单适合原位历史归档；机械移动会破坏开发手册和 PR 中的链接。不能用 `open-tasks.txt` 为空证明所有工程或 study 已完成。
 - 未发现足以立即删除的废弃测试或 fixture。平台跳过、私有数据 opt-in 和缺少可选依赖分别有用途；相似测试要看它防什么事故。
 - 两个零文本引用的模板生成脚本仍有再生资产用途；建议保留，先补用途说明。绝不因 grep 零结果就删除。
-- `archive/` **整体保留不动**，不列删除候选，不读取旧规则来决定新工作。依据：[AGENTS](../../AGENTS.md)、[DEVELOPING](../DEVELOPING.md)、[LESSONS](../LESSONS.md)。
+- `archive/` **整体保留不动**，不列删除候选，不读取旧规则来决定新工作。依据：[AGENTS](../../../AGENTS.md)、[DEVELOPING](../../DEVELOPING.md)、[LESSONS](../../LESSONS.md)。
 
 本次用 `git ls-files` 枚举受版本控制文件，排除冻结历史后，基线共有 307 个文件；`docs/` 约 190 KB（十进制），任务目录有 17 张 T 编号任务单及模板/待办索引两个文件。这些是基线快照，**不是可节省空间的估计**；不计本 PR 新文件、Git 历史、环境依赖或未跟踪文件。
 
@@ -71,7 +71,7 @@
 | `skills-next/auto-g16-recipes/cards/irc.md:15`、`sp.md:42`、`ts.md:115` | 两行方法表链接与输入占位符替换提醒完全相同 | 这是降低方法骨架漂移的短提示，抽取会增加跳转，省不了有效内容 | **保留**；方法数值继续只在 acceptance-methods 定义 |
 | `skills-next/auto-g16-recipes/cards/irc.md:35,58` | 两个不同输入骨架中的 charge/multiplicity 和 TS 坐标占位行相同 | 算法会报重复，但删掉后示例不再完整 | **保留**，代码块相同片段不是独立可删段落 |
 
-卡片去重必须保留八小节、第 6 节判据以及旧 Attempt 已保存的卡片快照语义，不能以“统一措辞”为由回写旧快照。依据：[DEVELOPING“卡片”](../DEVELOPING.md)、[`cards.py`](../../ag/src/ag/cards.py)、[`review.py`](../../ag/src/ag/review.py)。
+卡片去重必须保留八小节、第 6 节判据以及旧 Attempt 已保存的卡片快照语义，不能以“统一措辞”为由回写旧快照。依据：[DEVELOPING“卡片”](../../DEVELOPING.md)、[`cards.py`](../../../ag/src/ag/cards.py)、[`review.py`](../../../ag/src/ag/review.py)。
 
 ## 6. 建议的后续清理顺序
 
