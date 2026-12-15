@@ -170,7 +170,7 @@ Convergence、Step-size、Coordinate System Options 与 [Gaussian SCF](https://g
 
 - 决策阶梯提供诊断顺序而非自动重试程序。论文 §II.5 的 A/B 对应执行/SCF，D/F/H 提醒目标态、先例一致性与完整成功判据；这里的 Gaussian 级别及人工停止规则是项目改写，不移植论文 §II.3 的自主重试策略。
 - 排队不是启动失败；日志正常终止与优化驻点分别核对。来源：`archive/skills/auto-g16-rtwin-pbs/references/environment-and-failures.md`。
-- 输出截断不能证明频率完成；一个虚频还需方向审核，TS 需双向 IRC 与端点识别；断开片段的近自由运动不等于普通单分子极小点。来源：[archive/skills/auto-g16-ts-irc/SKILL.md](../../../archive/skills/auto-g16-ts-irc/SKILL.md)。
+- 输出截断不能证明频率完成；一个虚频还需方向审核，TS 需双向 IRC 与端点识别；断开片段的近自由运动不等于普通单分子极小点。来源：[旧版 TS–Freq–IRC 指南](../../../docs/historical/ts-freq-irc.md)。
 - 从最终几何加 `Opt=CalcFC Freq` 曾解决频率阶段位移未收敛；仅为已有实例，不是所有虚频的通用修复。新旧 Attempt 用 `reoptimized_from` 关联，不能自动重提。来源：study `butane-l1-20261013`，`lessons/05-calcfc-reoptimization.md`。
 
 报错定位入口：[Gaussian 报错速查](../../auto-g16-study/references/gaussian-errors.md)（按特征、原因、首选处理与 ag 操作查阅）。

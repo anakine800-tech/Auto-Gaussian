@@ -159,7 +159,7 @@ RCFC 只适用于父 chk 中确有 Freq 写入的适用笛卡尔力常数；没�
 
 知识衔接：[GKB-0431、GKB-0422：TS 验证与优化排障](../../auto-g16-gaussian-learning-library/references/core-job-types.md)。
 
-以下科学经验改写自 [archive/skills/auto-g16-ts-irc/SKILL.md](../../../archive/skills/auto-g16-ts-irc/SKILL.md) 的 Safety and scope、Workflow、Interpretation gates；仅追溯经验，不恢复其历史流程：
+以下科学经验改写自 [旧版 TS–Freq–IRC 指南](../../../docs/historical/ts-freq-irc.md) 的 Safety and scope、Workflow、Interpretation gates；仅追溯经验，不恢复其历史流程：
 
 - Opt 结束时抓到的截断日志不能当作完整 Freq；须查完整模式数及位移。
 - 一个负频只是候选，键变化方向审核和双向 IRC 端点识别不可省略。

@@ -47,7 +47,7 @@ TS 族、关键中间体、复合物必须双路线，可旋转键较多也建�
 
 ### 物种、条件与比较模型（R02、R03、R05、R06）
 
-以下科学规则提炼自 [旧设计 R02–R14](../../../archive/docs/end-to-end-reaction-computation-workflow.md)
+以下科学规则提炼自 [旧设计 R02–R14](../../../docs/historical/end-to-end-reaction-computation-workflow.md)
 的对应节，仅保留科学内容；用于防止漏计组分、比较不同参考态或只检验一条预设机理。
 
 - **R02：物种与守恒。** 给每个化学身份和原子稳定编号，构象另列；区分

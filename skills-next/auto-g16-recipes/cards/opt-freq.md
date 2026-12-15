@@ -85,7 +85,7 @@ ag prepare --study <study_id> --template gaussian --input <conformer.gjf> --tier
 
 ### 极小点系综（R09）
 
-来源：[旧设计 R09](../../../archive/docs/end-to-end-reaction-computation-workflow.md)。
+来源：[旧设计 R09](../../../docs/historical/end-to-end-reaction-computation-workflow.md)。
 先验证给反应路径提供参考的极小点；每个保留候选须满足正常优化、完整频率、
 零虚频，以及身份、立体化学、电荷、多重度、配位和预期缔合状态不变。
 变化为另一种化学态时另行标记，不纳入原物种系综。多个起点坍缩为相同
