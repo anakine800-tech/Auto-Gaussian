@@ -6,7 +6,19 @@ import re
 import shlex
 import tomllib
 
-TEMPLATES = Path(__file__).resolve().parents[2] / 'templates'
+def _template_directory():
+    package_dir = Path(__file__).resolve().parent
+    source_templates = package_dir.parent.parent / 'templates'
+    if package_dir.parent.name == 'src' and (source_templates / '_guard.sh').is_file():
+        return source_templates
+
+    installed_templates = package_dir / 'templates'
+    if (installed_templates / '_guard.sh').is_file():
+        return installed_templates
+    raise FileNotFoundError('Auto-Gaussian template directory is missing _guard.sh')
+
+
+TEMPLATES = _template_directory()
 
 
 def declaration(name):
