@@ -549,13 +549,13 @@ def verified_files(cfg, path, manifest):
         expected = dict(science, method_basis=m['science']['method_basis'])
         if json.dumps(m['science'], sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise ValueError('Relaxed scientific summary differs from submitted input')
-        if files[script] != render.render(cfg, m, name).encode():
+        if not render.matches_script(cfg, m, name, files[script]):
             raise ValueError('Prepared script differs from current reviewed template/configuration')
         return files
     if m['template'] == 'multiwfn':
         from ag.nci_report import verify_prepared
         name = verify_prepared(cfg, m, files)
-        if files[script] != render.render(cfg, m, name).encode():
+        if not render.matches_script(cfg, m, name, files[script]):
             raise ValueError('Prepared script differs from current reviewed template/configuration')
         if 'parent_chk' in m:
             from ag.parent_chk import resolve
@@ -568,8 +568,8 @@ def verified_files(cfg, path, manifest):
         science, data = formchk.inputs(parent, m['parent_chk'], m['template_params'])
         if dict(science, method_basis=m['science']['method_basis']) != m['science']:
             raise ValueError('FormChk preview differs from the frozen parent')
-        expected = {formchk.INPUT: data, script: render.render(cfg, m, formchk.INPUT).encode()}
-        if files != expected:
+        if (set(files) != {formchk.INPUT, script} or files[formchk.INPUT] != data
+                or not render.matches_script(cfg, m, formchk.INPUT, files[script])):
             raise ValueError('FormChk inputs differ from the reviewed template or parent checkpoint')
         return files
     name, fragment_name, constrained = _ordinary_input(m, files, script)
@@ -591,7 +591,7 @@ def verified_files(cfg, path, manifest):
             scan['coordinate'] = coordinate(**scan['coordinate'], symbols=symbols)
         if scan != m['science'].get('scan'):
             raise ValueError('Scientific scan summary differs from submitted input')
-    if files[script] != render.render(cfg, m, name).encode():
+    if not render.matches_script(cfg, m, name, files[script]):
         raise ValueError('Prepared script differs from current reviewed template/configuration')
     if m['template'] == 'gaussian-cp':
         if Path(name).suffix.lower() != '.gjf' or fragment_name != name + '.fragments.csv':
@@ -635,7 +635,7 @@ def recheck_submission(cfg, path, m, files, *, after_dialog=False):
     # The reviewed renderer and its configuration can still change.
     script = 'job.slurm' if m.get('scheduler') == 'slurm' else 'job.pbs'
     name = program_input_name(m) if 'input_validation' in m else _ordinary_input(m, files, script)[0]
-    if files[script] != render.render(cfg, m, name).encode():
+    if not render.matches_script(cfg, m, name, files[script]):
         raise ValueError('Prepared script differs from current reviewed template/configuration')
 
 

@@ -9,6 +9,7 @@ import subprocess
 import pytest
 from ag import attempt, clusters, config, confirm, doctor, monitor, remote, render, state, study, submit
 from ag.transport import Result, TransportError, SSHConnectionError, SSHTransport
+from test_thread_env import receipt_baselines
 from test_core import cfg, prepared, write_config, job_text
 from test_queue import QueueFake, prepare_batch
 from test_slurm import multi, prepare, SlurmFake
@@ -261,7 +262,8 @@ def test_legacy_crest_full_script_bytes(scheduler, params, expected):
     m = dict(study_id='water', attempt_id='water-001-crest', remote_dir='water/water-001-crest',
              pbs_job_name='water-crest', cluster='default', scheduler=scheduler, template='crest',
              template_params=params, cores=8, mem_gb=8, walltime='00:01:00')
-    assert sha256(render.render(cfg, m, 'water.xyz').encode()).hexdigest() == expected
+    _, legacy = receipt_baselines(cfg, m, 'water.xyz')
+    assert sha256(legacy.encode()).hexdigest() == expected
 
 
 def crest_preparation(cfg, tmp_path):

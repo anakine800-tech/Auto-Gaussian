@@ -49,6 +49,19 @@ def parameters(name, values):
 
 
 def render(cfg, manifest, input_name):
+    return _render(cfg, manifest, input_name, '_guard.sh')
+
+
+def matches_script(cfg, manifest, input_name, frozen):
+    if frozen == render(cfg, manifest, input_name).encode():
+        return True
+    # Only re-render the original guard to verify a frozen pre-T258 bundle.
+    if b' > ag-start.json\n' not in frozen or b' > ag-exit.json\n' not in frozen:
+        return False
+    return frozen == _render(cfg, manifest, input_name, '_guard-pre-t258.txt').encode()
+
+
+def _render(cfg, manifest, input_name, guard):
     from ag.remote import path_checks, attempt_dir
     from ag.config import for_manifest, crest_executable
     cfg = for_manifest(cfg, manifest)
@@ -126,11 +139,10 @@ def render(cfg, manifest, input_name):
         values['multiwfn_bin'] = ('"$HOME/' + executable[2:] + '"' if executable.startswith('~/')
                                   else '"' + executable + '"')
         values['multiwfn_pipeline'] = pipeline(m)
-    body = (TEMPLATES / '_guard.sh').read_text() + (TEMPLATES / program_template).read_text()
+    body = (TEMPLATES / guard).read_text() + (TEMPLATES / program_template).read_text()
     if m.get('scheduler') != 'slurm' and 'node_target' in m:
         body = (TEMPLATES / 'node-target.pbs').read_text() + body
-    # Substitute only the scheduler-specific inputs; PBS scripts retain their
-    # original bytes so prepared PBS bundles remain verifiable after upgrade.
+    # Keep scheduler substitutions identical for new and historical guards.
     values.update(workdir_variable='PBS_O_WORKDIR', jobid_variable='PBS_JOBID', receipt_job_key='PBS_JOBID')
     if m.get('scheduler') == 'slurm':
         values.update(workdir_variable='SLURM_SUBMIT_DIR', jobid_variable='SLURM_JOB_ID', receipt_job_key='job_id')

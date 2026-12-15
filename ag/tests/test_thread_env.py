@@ -24,7 +24,19 @@ def rendered_script(program, scheduler, environment=None):
             '--chrg': '1', '--alpb': 'ch2cl2'},
         'cores': 8, 'mem_gb': 12, 'walltime': '01:00:00',
     }
-    return render.render(cfg, manifest, 'water.gjf' if program == 'gaussian' else 'water.xyz')
+    name = 'water.gjf' if program == 'gaussian' else 'water.xyz'
+    return receipt_baselines(cfg, manifest, name)
+
+
+def receipt_baselines(cfg, manifest, name):
+    current = render.render(cfg, manifest, name)
+    historical = render._render(cfg, manifest, name, '_guard-pre-t258.txt')
+    old_start = historical.index('ag_run() {')
+    new_start = current.index('# Stage a complete receipt')
+    old_end = historical.index('\n}\n', old_start) + 3
+    new_end = current.index('\n}\n', new_start) + 3
+    assert current[:new_start] + current[new_end:] == historical[:old_start] + historical[old_end:]
+    return current, historical
 
 
 @pytest.mark.parametrize('program,scheduler,environment,baseline_sha256', [
@@ -37,17 +49,17 @@ def rendered_script(program, scheduler, environment=None):
     ('gaussian', 'slurm', 'scnet-a03', 'd4700b33391ee4434a2514db507c78d352652d24549c669a20c72dc3b58a5739'),
 ])
 def test_thread_environment_preserves_rendered_script(program, scheduler, environment, baseline_sha256):
-    script = rendered_script(program, scheduler, environment)
+    script, legacy = rendered_script(program, scheduler, environment)
     additions = 'export OPENBLAS_NUM_THREADS=1\nexport OMP_MAX_ACTIVE_LEVELS=1\n'
     if program in ('xtb', 'crest'):
         assert script.count(additions) == 1
         assert 'export OMP_NUM_THREADS=8\n' + additions + 'ag_run ' + program in script
         assert 'MKL_NUM_THREADS' not in script
-        baseline = script.replace(additions, '')
+        baseline = legacy.replace(additions, '')
     else:
         assert 'OPENBLAS_NUM_THREADS' not in script
         assert 'OMP_MAX_ACTIVE_LEVELS' not in script
-        baseline = script
+        baseline = legacy
     # A digest covers every byte, including the guard, receipts and headers.
     assert sha256(baseline.encode()).hexdigest() == baseline_sha256
     assert subprocess.run(['sh', '-n'], input=script, text=True, capture_output=True).returncode == 0
