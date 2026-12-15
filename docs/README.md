@@ -32,6 +32,6 @@
 ## 历史文档
 
 - [历史流程验收](handoff-v4.md#验收与验证状态) · [发布记录](../CHANGELOG.md) · [历次运维交接](OPERATIONS.md#1-标准更新步骤)。
-- [v4 改造记录](REDESIGN-PLAN.md) · [开发任务单](redesign-tasks/) · [旧版归档](../archive/README.md)。
+- [v4 改造记录](REDESIGN-PLAN.md) · [开发任务单](redesign-tasks/)。旧版归档保存在 Git 基线 `db8f611db5b771e8f40e05281b73dd72592ecb42`（`v4.9.0`），归档标签 `archive-snapshot-202612` 待负责人创建。
 - [调研目录](research/) · [ORCA 接入调研](research/orca.md) · [仓库瘦身评估](research/repo-slimming.md)。
 - [TS 初猜指南整理版](../skills-next/auto-g16-recipes/references/ts-initial-guess-guide.md) — 来源、章节去向及更正。

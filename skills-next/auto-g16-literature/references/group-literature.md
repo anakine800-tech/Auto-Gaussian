@@ -1,6 +1,6 @@
 # 本组已发表计算先例
 
-迁移来源：[旧本组先例清单](../../../archive/skills/auto-g16-asymmetric-catalysis/references/wang-group-computational-precedents.md)。原审计日期：2026-07-14。2026-10-29 重新读取了下述 JACS 2022、JACS 2024 的出版商公开 SI 方法段及指定图；其余条目和未列入本轮定位的几何摘录仍保留历史审计状态，不能将本轮日期用于整张清单。原始 PDF 不进入仓库。
+本页的[逐篇记录](#paper-by-paper-record)承接了 2026-07-14 的本组计算先例清单。2026-10-29 重新读取了下述 JACS 2022、JACS 2024 的出版商公开 SI 方法段及指定图；其余条目和未列入本轮定位的几何摘录仍保留历史审计状态，不能将本轮日期用于整张清单。原始 PDF 不进入仓库。
 
 ## Scope and evidence labels
 

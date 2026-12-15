@@ -171,7 +171,7 @@ A/B/C 的已接受点数和后续校正失败、015/016 的首点失败均与上
 
 知识衔接：[GKB-0441：IRC 完成证据与 RCFC 取向陷阱](../../auto-g16-gaussian-learning-library/references/core-job-types.md)。
 
-以下改写自 [archive/skills/auto-g16-ts-irc/SKILL.md](../../../archive/skills/auto-g16-ts-irc/SKILL.md) 的 Safety and scope、Workflow 和 Interpretation gates，仅保留科学经验：
+以下改写自 [旧版 TS–Freq–IRC 指南](../../../docs/historical/ts-freq-irc.md) 的 Safety and scope、Workflow 和 Interpretation gates，仅保留科学经验：
 
 - Forward/Reverse 是数学方向，化学反应物/产物标签由端点比对决定。
 - 第一点校正失败要排查起点几何与力常数取向；相同 chk 哈希、起点能量和对齐 RMSD 不能排除 RCFC 坐标系错配。
