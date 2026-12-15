@@ -13,8 +13,15 @@ license = "LicenseRef-Proprietary"
 ag = "ag.cli:main"
 
 [project.optional-dependencies]
-test = ["pytest~=9.1.1"]
+test = ["pytest~=9.1.1", "setuptools>=77"]
 chem = ["cclib~=1.8.1", "goodvibes==4.3.0", "numpy~=2.4.6"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["ag", "ag.templates"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"ag.templates" = "templates"
+
+[tool.setuptools.package-data]
+"ag.templates" = ["*.pbs", "*.sh", "*.toml", "formchk_validate.py", "_guard-pre-t258.txt", "multiwfn/*.inp"]
