@@ -109,7 +109,7 @@ D2 仅比较最终保留代表；指定手性中心时附说明，`stereo_change
 
 cluster 源码无需改动；普通比较、镜像比较、medoid 共用新映射与超限错误，其手性镜像拒绝、能差及简并度规则不变。新增 `test_dedup_equivalence.py`；修改既有 `test_dedup.py` 的兼容测试，扣除两个新顶层字段后仍核对原 JSON / stdout 哈希，XYZ 哈希不变。
 
-以下仅为**非研究小分子的工程验证**。对象来自 [T106 工单](T106-newhpc-limits-crest.md) 中明确声明“均为中性单重态、气相、非研究分子”的验证，另以本地拓扑确认 `CCCc1ccccc1`（C9H12）及 `CCCC`（C4H10）；没有使用可选研究系综。T109 本单要求对这些对象报告新旧组数与映射。RDKit 2026.03.3；旧版 `6419a04`，新版为本 PR；charge=0、polar、RMSD=0.125 Å、de=0.05 kcal/mol、window=3 kcal/mol。
+以下仅为**非研究小分子的工程验证**。对象来自 [T106 工单](../historical/redesign-tasks/T106-newhpc-limits-crest.md) 中明确声明“均为中性单重态、气相、非研究分子”的验证，另以本地拓扑确认 `CCCc1ccccc1`（C9H12）及 `CCCC`（C4H10）；没有使用可选研究系综。T109 本单要求对这些对象报告新旧组数与映射。RDKit 2026.03.3；旧版 `6419a04`，新版为本 PR；charge=0、polar、RMSD=0.125 Å、de=0.05 kcal/mol、window=3 kcal/mol。
 
 | 非研究验证对象 | 帧数 | 旧组数 | 新组数 | 重复映射 / 说明 |
 | --- | ---: | ---: | ---: | --- |

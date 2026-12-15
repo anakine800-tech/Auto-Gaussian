@@ -63,7 +63,7 @@
 ## 执行记录（2026-10-28，依赖前阶段）
 
 - 基线 main `e24a5bd1d9045e3b783d8ef25f02e430ad4dc3c5`，分支 `codex/t163-xtb-hessian-import-plan`。
-- 新增 [来源与导入方案](../research/xtb-hessian-import.md)，固定官方 xTB v6.7.1 commit
+- 新增 [来源与导入方案](../../research/xtb-hessian-import.md)，固定官方 xTB v6.7.1 commit
   `26b28010e805f7d1aeeef39813feb473e69cc4be` 和文档 commit，列出布局、单位、投影阶段、质量和取向证据。
   15 份源文件副本的 Git blob SHA-1 与上游一致；14 个固定源码链接的行号范围与副本核对通过。
 - 关键区别：普通非线性 `hessian` 在刚体投影后、质量加权前写出；`hessian.out` 在投影前写出；

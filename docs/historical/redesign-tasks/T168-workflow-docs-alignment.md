@@ -78,7 +78,7 @@
 | 4：部署 | 每次合并跟随 main 与固定发布 tag 冲突 | 原 OPERATIONS 发布规则、已有逐次授权边界 | OPERATIONS 适用表列对象、授权、SHA/tag、安装、构建、版本、回退；开发机合并提交长期策略明确待确认，不顺带部署 |
 | 5：核时 | 核数/预算预检、省略预算才不检查 | `budget.check/public_summary`、`config.validate_cluster`、`submit.py` | DEVELOPING / handoff：预估、预留、结算；budget_core_hours 不拦核时额度，配置值与核数/台账完整性仍校验；调度器运行限额非 ag 保证 |
 | 6：取消后取回 | cancelled 一律拒绝 | `fetch._incomplete/_end_evidence` | DEVELOPING：取消声明、成功 journal、提交绑定，以及 PBS 双次 300 秒或 Slurm 唯一终态；取回前后核验，取消成功不等于停止 |
-| 6：证据例外 | 缺失/越界一律拒绝 | `_review_manifest.py`、[ag README](../../ag/README.md#签字证据清单review-manifest) | DEVELOPING 分普通 unresolved、信息性引用与硬错误；accept-unresolved 不能绕过硬错误 |
+| 6：证据例外 | 缺失/越界一律拒绝 | `_review_manifest.py`、[ag README](../../../ag/README.md#签字证据清单review-manifest) | DEVELOPING 分普通 unresolved、信息性引用与硬错误；accept-unresolved 不能绕过硬错误 |
 | 7：当前交接 | 旧发布“现状”置顶，walltime/CREST/σ/IRC 仍列待办 | `route.py`、CREST 解析、study 模板、profile 与 T166 阶段卡 | handoff 当前状态置顶、旧发布移至历史；尚未支持的 Gaussian 缺省配置和 Hessian 导入器保留未完成 |
 | 7：入口 | Skills README 指向历史设计部署节，前端只提只读 | 根 README 的 Skills 部署；前端 README 的显式 enable-actions 与 ag 路径 | skills-next README / docs README 指向现行安装、运维与操作模式；不制作私有交接包 |
 | 8：经验与 T175 | 普通提交不读节点被泛化到所有提交；旧跟随 main 建议 | `submit.py` 具名节点两次复查；T167 报告 | LESSONS 保留事故，修正适用范围；T175 未有最终证据前仍标未修复，原现场根因保持未知 |
