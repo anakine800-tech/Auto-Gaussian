@@ -196,7 +196,8 @@ def prepare(cfg, *, study_name, autonomous=None, **kwargs):
     """
     from ag import autonomy
     if autonomous is None:
-        with autonomy.manual_write_guard(cfg, study_name, action='prepare'):
+        with autonomy.manual_write_guard(cfg, study_name, action='prepare',
+                                         prepare_cluster=kwargs.get('cluster', 'default')):
             return _prepare(cfg, study_name=study_name, **kwargs)
     from ag.submit import prepare_autonomous, WaitingForRoute, check_autonomous_retry, report_autonomous_transport
     from ag.transport import TransportError

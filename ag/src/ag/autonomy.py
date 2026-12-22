@@ -1480,7 +1480,7 @@ def object_refused(cfg, name, run_id, token, object_id, reason, *, unknown_attem
 
 
 @contextmanager
-def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
+def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_cluster=None):
     """Register a manual operation without holding a study/machine mutex over IO.
 
     A paused round admits manual writes only without a live 90-minute lease.
@@ -1505,11 +1505,16 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
             identity = study_identity(root)
             directory = study.local_path(root, root / 'autonomy')
 
-            def bound_attempts():
+            def remount_eligible():
                 from ag.attempt import read_manifest
-                from ag.config import for_manifest, scheduler_kind
+                from ag.config import for_manifest, scheduler_kind, select_cluster
 
-                if not attempt_ids or action == 'prepare':
+                # Before the Attempt exists, only its configured target can bind
+                # prepare. Each drifted claim still needs its own seal and completion.
+                if action == 'prepare':
+                    return (not attempt_ids and prepare_cluster is not None
+                            and scheduler_kind(select_cluster(cfg, prepare_cluster)) in ('pbs', 'slurm'))
+                if not attempt_ids:
                     return False
                 schedulers = {scheduler_kind(for_manifest(cfg, read_manifest(root / 'attempts' / value)))
                               for value in attempt_ids}
@@ -1531,9 +1536,16 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
                             raise ValueError('A live autonomous lease excludes manual writes until 90 minutes')
                         takeover = True
                 with disk.manual_writers(identity['study_key'], create=True) as writers:
-                    records = _manual_writer_records(writers, root, identity, bound_attempts=bound_attempts)
+                    records = _manual_writer_records(writers, root, identity, remount_eligible=remount_eligible)
                     if state and state['phase'] != 'ended' and any(not row['closed'] for row in records.values()):
                         raise ValueError('An in-flight manual writer already owns the paused study')
+                    # A fresh scan alone misses a removed pair or a claim rewritten
+                    # to look local. Pin only completed remount evidence, allowing appends.
+                    pinned = {}
+                    if action == 'prepare':
+                        for key, previous in records.items():
+                            if previous['claim']['study_device'] != identity['study_device']:
+                                pinned[key] = (previous['raw'], disk.encode(previous['complete']))
                     writer_id = uuid4().hex
                     claim = dict(schema='ag-manual-writer/1', writer_id=writer_id,
                                  study_path=str(root), started_at=at, **identity)
@@ -1560,7 +1572,11 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None):
                 with disk.manual_writers(identity['study_key']) as writers:
                     if writers is None:
                         raise ValueError('Manual writer registry disappeared; preserve evidence')
-                    records = _manual_writer_records(writers, root, identity, bound_attempts=bound_attempts)
+                    records = _manual_writer_records(writers, root, identity, remount_eligible=remount_eligible)
+                    for key, evidence in pinned.items():
+                        current = records.get(key)
+                        if current is None or (current['raw'], disk.encode(current['complete'])) != evidence:
+                            raise ValueError('Remounted manual writer evidence changed; preserve evidence')
                     row = records.get(writer_id)
                     named = os.stat(filename, dir_fd=writers.fd, follow_symlinks=False)
                     held = os.fstat(writerfd)
@@ -1597,7 +1613,7 @@ def _writer_directory_matches(claim, raw, root, identity, pbs_dirs):
 
 
 def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs=None, diagnostic_only=False,
-                           bound_attempts=None):
+                           remount_eligible=None):
     """Validate writer evidence. The lock-free diagnostic refuses every unfinished writer."""
     from ag.autonomy_submission import _read_file, sealed_writer_remount
     if store is None:
@@ -1628,14 +1644,14 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
                 or claim['schema'] not in ('ag-manual-writer/1', 'ag-manual-writer/2') or claim['study_path'] != str(root)):
             raise ValueError('Manual writer study binding changed or claim is missing')
         remounted = not _writer_directory_matches(claim, row['raw'], root, identity, pbs_dirs)
-        if remounted and (pbs_dirs is not None or bound_attempts is None or 'complete' not in row
+        if remounted and (pbs_dirs is not None or remount_eligible is None or 'complete' not in row
                           or type(claim['study_device']) is not int or claim['study_device'] == identity['study_device']
                           or type(claim['study_inode']) is not int or claim['study_inode'] != identity['study_inode']
                           or claim['study_key'] != identity['study_key']):
             raise ValueError('Manual writer study binding changed or claim is missing')
         if remounted:
             if remount_allowed is None:
-                remount_allowed = bound_attempts()
+                remount_allowed = remount_eligible()
             if not remount_allowed:
                 raise ValueError('Manual writer study binding changed or claim is missing')
         if claim['schema'] == 'ag-manual-writer/2':
