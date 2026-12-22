@@ -115,6 +115,59 @@ def test_prepare_requires_target_and_rechecks_seal_on_exit(multi, tmp_path, moun
     assert not (bucket / (writer['writer_id'] + '.complete.json')).exists()
 
 
+@pytest.mark.parametrize('cluster', ['default', 'batch'])
+@pytest.mark.parametrize('damage', ['missing-pair', 'current-device', 'changed-receipt'])
+def test_prepare_binds_remounted_pairs_until_exit(multi, tmp_path, mounts, monkeypatch, cluster, damage):
+    devices, _ = mounts
+    first, _ = prepare(multi, tmp_path, cluster)
+    root = first.parent.parent
+    bucket = registry(root)
+    claim, = bucket.glob('*.claim.json')
+    receipt, = bucket.glob('*.complete.json')
+    devices[root] = 1
+    original = attempt._prepare
+
+    def change_history(*args, **kwargs):
+        result = original(*args, **kwargs)
+        completion = autonomy.disk.decode(receipt.read_bytes())
+        if damage == 'missing-pair':
+            claim.rename(tmp_path / claim.name)
+            receipt.rename(tmp_path / receipt.name)
+        else:
+            if damage == 'current-device':
+                data = autonomy.disk.decode(claim.read_bytes())
+                data['study_device'] = records.study_identity(root)['study_device']
+                raw = autonomy.disk.encode(data)
+                claim.write_bytes(raw)
+                completion['claim_sha256'] = sha256(raw).hexdigest()
+            else:
+                completion['finished_at'] += 1
+            receipt.write_bytes(autonomy.disk.encode(completion))
+        return result
+
+    monkeypatch.setattr(attempt, '_prepare', change_history)
+    with pytest.raises(ValueError, match='Remounted manual writer evidence changed'):
+        prepare(multi, tmp_path, cluster, label='next')
+    pending, = set(bucket.glob('*.claim.json')) - {claim}
+    assert not pending.with_name(pending.name.replace('.claim.', '.complete.')).exists()
+
+
+def test_prepare_allows_other_writers_to_append_after_remount(multi, tmp_path, mounts):
+    devices, _ = mounts
+    first, _ = prepare(multi, tmp_path)
+    root = first.parent.parent
+    devices[root] = 1
+    bucket = registry(root)
+    claim, = bucket.glob('*.claim.json')
+    receipt, = bucket.glob('*.complete.json')
+    original = claim.read_bytes(), receipt.read_bytes()
+    with autonomy.manual_write_guard(multi, root.name, action='prepare', prepare_cluster='batch'):
+        with autonomy.manual_write_guard(multi, root.name, action='status', attempt_ids=[first.name]):
+            pass
+    assert (claim.read_bytes(), receipt.read_bytes()) == original
+    assert len(list(bucket.glob('*.complete.json'))) == 3
+
+
 def test_prepare_formchk_on_default_entry_after_remount(mounts, cfg, parent):
     devices, _ = mounts
     source, original = parent

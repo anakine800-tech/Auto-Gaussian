@@ -1539,6 +1539,13 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
                     records = _manual_writer_records(writers, root, identity, remount_eligible=remount_eligible)
                     if state and state['phase'] != 'ended' and any(not row['closed'] for row in records.values()):
                         raise ValueError('An in-flight manual writer already owns the paused study')
+                    # A fresh scan alone misses a removed pair or a claim rewritten
+                    # to look local. Pin only completed remount evidence, allowing appends.
+                    pinned = {}
+                    if action == 'prepare':
+                        for key, previous in records.items():
+                            if previous['claim']['study_device'] != identity['study_device']:
+                                pinned[key] = (previous['raw'], disk.encode(previous['complete']))
                     writer_id = uuid4().hex
                     claim = dict(schema='ag-manual-writer/1', writer_id=writer_id,
                                  study_path=str(root), started_at=at, **identity)
@@ -1566,6 +1573,10 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
                     if writers is None:
                         raise ValueError('Manual writer registry disappeared; preserve evidence')
                     records = _manual_writer_records(writers, root, identity, remount_eligible=remount_eligible)
+                    for key, evidence in pinned.items():
+                        current = records.get(key)
+                        if current is None or (current['raw'], disk.encode(current['complete'])) != evidence:
+                            raise ValueError('Remounted manual writer evidence changed; preserve evidence')
                     row = records.get(writer_id)
                     named = os.stat(filename, dir_fd=writers.fd, follow_symlinks=False)
                     held = os.fstat(writerfd)
