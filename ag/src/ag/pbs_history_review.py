@@ -296,8 +296,8 @@ def _slurm_receipts(receipts, job):
         _require(times['start'] <= times['exit'], 'Invalid historical Slurm receipt chronology')
 
 
-def _terminal(cfg, folder, manifest, status, record, job, owned, retired, cutoff):
-    """Require journal agreement and the scheduler's exact terminal evidence."""
+def _local_terminal(folder, manifest, status, record, job, owned, retired, cutoff):
+    """Journal and receipt checks only. These do not establish the login or site."""
     reservation = None
     if owned is not None:
         raw = records._read_file(_base() / 'autonomy-reservations' / records._filename(folder))
@@ -336,10 +336,18 @@ def _terminal(cfg, folder, manifest, status, record, job, owned, retired, cutoff
             if start is not None:
                 _require(approval.timestamp(retired['start']['started_at']) == approval.timestamp(start['started_at']),
                          'PBS retirement and local start receipt disagree')
+    else:
+        _slurm_receipts(receipts, job)
+    return scheduler, cluster, reservation
+
+
+def _terminal(cfg, folder, manifest, status, record, job, owned, retired, cutoff):
+    """Require journal agreement and the scheduler's exact terminal evidence."""
+    scheduler, cluster, reservation = _local_terminal(folder, manifest, status, record, job, owned, retired, cutoff)
+    if scheduler == 'pbs':
         site = retire._sites(cfg, dict(jobs=[dict(cluster=cluster, job_id=pbs.full_job_id(job))]))[cluster]
         account, server = site['account_sha256'], site['server']
     else:
-        _slurm_receipts(receipts, job)
         account = records.account_identity(config.for_manifest(cfg, manifest))
         server = record.get('scheduler_cluster')
         _require(isinstance(server, str) and status.get('scheduler_cluster', server) == server

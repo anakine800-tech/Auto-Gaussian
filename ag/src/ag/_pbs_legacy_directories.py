@@ -29,7 +29,7 @@ class _MissingOriginalEvent(ValueError):
 
 class LegacyDirectories:
     def __init__(self, reads, *, collect=False, index_bytes=None, retirement=None):
-        from ag.autonomy_submission import _json, _read_file
+        from ag.autonomy_submission import _read_file
         self.reads = reads
         self.by_study = {}
         self.closed_history = None
@@ -50,6 +50,13 @@ class LegacyDirectories:
                 index_bytes = _read_file(index)
             except FileNotFoundError:
                 return
+        self.lookup = self._parse_index(index_bytes)
+        self.system = _DarwinEvents()
+
+    @staticmethod
+    def _parse_index(index_bytes):
+        """Validate lookup hints without opening an event stream."""
+        from ag.autonomy_submission import _json
         data = _json(index_bytes)
         _require(isinstance(data, dict) and set(data) == {'schema', 'events'}
                  and data['schema'] == 'ag-pbs-directory-event-index/1' and isinstance(data['events'], dict))
@@ -57,8 +64,7 @@ class LegacyDirectories:
             _require(isinstance(key, str) and len(key) == 64 and isinstance(ids, list)
                      and ids and all(type(i) is int and 1 < i < 2**64 - 1 for i in ids)
                      and ids == sorted(set(ids)))
-        self.lookup = data['events']
-        self.system = _DarwinEvents()
+        return data['events']
 
     def matches(self, path, record, raw, source, live):
         if self.lookup is None or 'apfs_directory_sha256' not in live:
