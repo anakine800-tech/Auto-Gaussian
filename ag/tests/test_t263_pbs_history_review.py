@@ -651,3 +651,77 @@ def test_event_generation_across_studies(cfg, older_sibling, expired, monkeypatc
         assert 'event database changed' in str(exc.value.__cause__)
     assert len(calls) == 2
     assert receipt.exists() == (phase != 'preview')
+
+
+@pytest.mark.parametrize('phase', ['stable', 'cache', 'scan', 'files', 'missing'])
+def test_closed_history_at_account_return(cfg, expired, monkeypatch, phase):
+    from ag import node_targeting
+    from ag.transport import Result
+    from test_node_targeting import policy, queue_site
+
+    root, key, _, _, account = expired
+    seal(cfg, key)
+    receipt = review._base() / review.REGISTRY / (review._key(root.parent) + '.json')
+    original = receipt.read_bytes()
+    match = legacy.LegacyDirectories.matches
+    scan = records._scan_reservations
+    read = records._read_pbs_account
+    metadata = records._file_metadata
+    changed = False
+
+    def rotate():
+        nonlocal changed
+        if not changed:
+            changed = True
+            monkeypatch.setattr(events, 'event_store_uuid', lambda _: None if phase == 'missing' else 'b' * 32)
+
+    def cached(self, path, record, *args):
+        if self.closed_history is not None and (path, record['study_device']) in self.by_study:
+            rotate()
+        return match(self, path, record, *args)
+
+    def scanning(*args, **kwargs):
+        assert kwargs['pbs_dirs'].legacy.closed_history is not None
+        rotate()
+        return scan(*args, **kwargs)
+
+    def recheck(path):
+        rotate()
+        return metadata(path)
+
+    def after_scan(*args, **kwargs):
+        result = read(*args, **kwargs)
+        monkeypatch.setattr(records, '_file_metadata', recheck)
+        return result
+
+    if phase == 'cache':
+        monkeypatch.setattr(legacy.LegacyDirectories, 'matches', cached)
+    elif phase == 'scan':
+        monkeypatch.setattr(records, '_scan_reservations', scanning)
+    elif phase in ('files', 'missing'):
+        monkeypatch.setattr(records, '_read_pbs_account', after_scan)
+
+    current = config.select_cluster(cfg)
+    current['node_targeting'] = policy()
+    queue_site(current)
+    queued = dict(account.active[0], job_state='Q')
+    inventory = Result(stdout='AG_OWNER fixture\n' + queued['job_id'] + '\nAG_END\n')
+    result = node_targeting.observe_occupied_account(
+        current, [{'own_slots_consistent': True}], [queued], 'fixture', None,
+        shared_account=True, response=inventory)
+    assert receipt.read_bytes() == original
+    if phase == 'stable':
+        assert result['occupied_queue_account']['committed'] == 8
+        assert 'occupied_queue_error' not in result
+    else:
+        assert changed
+        assert 'occupied_queue_error' in result and 'occupied_queue_account' not in result
+        assert result['occupied_queue_diagnostic']['reason'] == 'evidence_unverified'
+
+
+def test_unexpired_account_does_not_require_review_origin(cfg, historical, monkeypatch):
+    _, key, _, _, _ = historical
+    proposal = retire.review(cfg, key, EMPTY)
+    retire.review(cfg, key, EMPTY, seal=proposal['proposal_sha256'], quote='Synthetic anchor')
+    monkeypatch.setattr(indexer, '_origin', lambda _: pytest.fail('No closed history used'))
+    assert not records.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg))['placements']
