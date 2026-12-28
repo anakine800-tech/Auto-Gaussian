@@ -8,11 +8,34 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
-from ag import _autonomy_store as disk, autonomy_submission as accounting, config, study
+from ag import _autonomy_store as disk, _pbs_legacy_events, _study_directory
+from ag import autonomy_submission as accounting, config, study
 from ag._pbs_legacy_directories import LegacyDirectories
 
 
-def _install(store, raw):
+def _origin(root):
+    """Bind a new index to the original APFS root and event database, not the mount number."""
+    live = accounting.study_identity(root, apfs=True)
+    directory = live.get('apfs_directory_sha256')
+    # Query the actual watched filesystem, never a persisted mount number.
+    fd = disk.directory(root)
+    try:
+        generation = _pbs_legacy_events.event_store_uuid(os.fstat(fd).st_dev)
+    finally:
+        os.close(fd)
+    if not directory or not generation:
+        raise ValueError('Missing original APFS directory or event database UUID')
+    return sha256(disk.encode(['pbs-index-origin/1', live['study_key'], directory, generation])).hexdigest()
+
+
+def _check_binding(fd, raw, root):
+    origin = _origin(root)
+    if _study_directory.matches_binding(fd, raw, origin) is not True:
+        raise ValueError('Unverified historical index file or event database generation')
+    return origin
+
+
+def _install(store, raw, root, origin):
     name = 'pbs-legacy-event-index.json'
     try:
         existing = store.read(name)
@@ -24,15 +47,29 @@ def _install(store, raw):
         os.fsync(store.fd)
         return
     stage = '.pbs-legacy-index-' + uuid4().hex
-    store.exclusive(stage, raw)
-    if store.read(stage) != raw:
-        raise ValueError('Staged PBS event index changed before publication')
+
+    def bind(fd):
+        if _origin(root) != origin or os.fstat(fd).st_dev != root.stat().st_dev:
+            raise ValueError('PBS event database or index volume changed during discovery')
+        _study_directory.bind_new(fd, raw, origin)
+
+    store.exclusive(stage, raw, before_sync=bind)
+    with os.fdopen(store.open(stage, os.O_RDONLY), 'rb') as item:
+        if item.read() != raw:
+            raise ValueError('Staged PBS event index changed before publication')
+        _check_binding(item.fileno(), raw, root)
+        staged = os.fstat(item.fileno())
     rename = ctypes.CDLL(None, use_errno=True).renameatx_np
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     if rename(store.fd, os.fsencode(stage), store.fd, os.fsencode(name), 0x4):  # Darwin RENAME_EXCL
         code = ctypes.get_errno()
         if code != errno.EEXIST or store.read(name) != raw:
             raise OSError(code, 'Exclusive publication of the PBS event index failed')
+    else:
+        with os.fdopen(store.open(name, os.O_RDONLY), 'rb') as installed:
+            if (not os.path.samestat(staged, os.fstat(installed.fileno())) or installed.read() != raw
+                    or _check_binding(installed.fileno(), raw, root) != origin):
+                raise ValueError('Published PBS event index changed. Preserve the original for review.')
     os.fsync(store.fd)
 
 
@@ -85,6 +122,8 @@ def _discover(reads):
 def derive(cfg, *, install=None):
     if sys.platform != 'darwin':
         raise ValueError('The legacy PBS event index requires macOS')
+    root = Path(cfg['local']['studies_root']).absolute()
+    origin = _origin(root) if install is not None else None
     with accounting._capture_reads() as discovered:
         events = _discover(discovered)
     if not events:
@@ -100,7 +139,7 @@ def derive(cfg, *, install=None):
             if digest != install:
                 raise ValueError('Verified event index differs from the reviewed digest')
             with accounting._machine_directory(create=False) as store:
-                _install(store, raw)
+                _install(store, raw, root, origin)
         return dict(sha256=digest, indexed_objects=len(events), placements=len(result['placements']),
                     installed=install is not None)
 

@@ -347,6 +347,7 @@ class _EvidenceReads:
         self.identities = {}
         self.journals = {}
         self.writer_groups = {}
+        self.pbs_origin = None
 
     def remember(self, path, before, after, data=None):
         path = Path(path).absolute()
@@ -2415,7 +2416,15 @@ def read_pbs_reservations(cfg, *, retirement=None):
     release its cores. An old manual claim may have no action or Attempt list.
     """
     with _capture_reads() as reads:
-        return _read_pbs_account(cfg, reads, retirement=retirement)
+        result = _read_pbs_account(cfg, reads, retirement=retirement)
+    # A same-study cache hit skips the original event check. Recheck after
+    # the reservation scan and the capture's final file verification.
+    if reads.pbs_origin is not None:
+        from ag import pbs_legacy_index
+        root, expected = reads.pbs_origin
+        _require(pbs_legacy_index._origin(root) == expected,
+                 'PBS event database changed during account verification')
+    return result
 
 
 def _claimed_study_path(raw):
@@ -2633,6 +2642,12 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
     result = _scan_reservations(cfg, manual_studies=studies, pbs_dirs=pbs_dirs,
                                 include_accounts=diagnostic is not None)
     pbs_dirs.verify()
+    if pbs_dirs.legacy is not None and pbs_dirs.legacy.closed_history is not None:
+        sources, origin = pbs_dirs.legacy.closed_history
+        # Manual studies may belong to a root other than the configured one.
+        roots = {path.parent for path, _ in sources}
+        _require(len(roots) == 1, 'Ambiguous closed PBS history root')
+        reads.pbs_origin = (roots.pop(), origin)
     return result
 
 
