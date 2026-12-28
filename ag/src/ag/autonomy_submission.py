@@ -349,6 +349,7 @@ class _EvidenceReads:
         self.writer_groups = {}
         self.pbs_origin = None
         self.final_retirements = None
+        self.cutover = None
 
     def remember(self, path, before, after, data=None):
         path = Path(path).absolute()
@@ -396,6 +397,8 @@ class _EvidenceReads:
         for path, expected in self.files.items():
             if path not in skip:
                 _require(_file_metadata(path) == expected, 'Evidence file changed before publication')
+        if self.cutover is not None:
+            self.cutover.verify()
 
 
 @contextmanager
@@ -589,6 +592,7 @@ class _PbsDirectories:
         self.legacy = None
         self.retirement = retirement
         self.final_members = set()
+        self.cutover = None
 
     def identity(self, path):
         path = Path(path)
@@ -617,6 +621,8 @@ class _PbsDirectories:
                 os.close(fd)
         finally:
             os.close(parent)
+        if self.cutover is not None and path in self.cutover.originals.sources:
+            return self.cutover.matches(path, record, raw, source, live, matches)
         if matches is None:
             if record['study_device'] == live['study_device']:
                 return True
@@ -2431,6 +2437,9 @@ def read_pbs_reservations(cfg, *, retirement=None):
             reads.final_retirements.verify()
         except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
             raise ValueError('Malformed final PBS retirement evidence') from exc
+    if reads.cutover is not None:
+        reads.cutover.verify()
+        reads.cutover.recheck()
     return result
 
 
@@ -2481,7 +2490,9 @@ def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False):
     key = location, type(binding)
     directory = binding.identity(path)
     identity = {name: directory[name] for name in ('study_key', 'study_device', 'study_inode')}
-    cached = _WRITER_EVIDENCE.get(key)
+    cutover = getattr(binding, 'cutover', None)
+    reviewed = cutover is not None and path in cutover.originals.sources
+    cached = None if reviewed else _WRITER_EVIDENCE.get(key)
     if cached is not None and cached[:2] == (directory, stamp):
         rows = cached[2]
         if not allow_stale:
@@ -2503,8 +2514,8 @@ def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False):
         _require(stamp == _writer_group_stamp(writers.fd), 'Manual writer evidence changed during reading')
         # A prior APFS mount generation can require live FSEvents or retirement
         # verification. Never cache that result for account attribution.
-        if isinstance(binding, _WriterLocations) or all(
-                row['claim']['study_device'] == identity['study_device'] for row in rows.values()):
+        if not reviewed and (isinstance(binding, _WriterLocations) or all(
+                row['claim']['study_device'] == identity['study_device'] for row in rows.values())):
             if len(_WRITER_EVIDENCE) >= 128:
                 _WRITER_EVIDENCE.clear()
             _WRITER_EVIDENCE[key] = directory, stamp, rows
@@ -2619,7 +2630,7 @@ def _pbs_manual_study(writers, location, key, pbs_dirs, group, *, diagnostic_onl
     return path
 
 
-def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retirement=None):
+def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retirement=None, cutover_preview=None):
     studies = set()
     from ag import pbs_final_retirement, pbs_history_review
     pbs_dirs = _PbsDirectories(retirement)
@@ -2634,6 +2645,12 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
             reads.final_retirements = final
             pbs_dirs.final_members = final.members
             closed = final.groups
+        from ag import pbs_cutover_origin
+        try:
+            reads.cutover = pbs_dirs.cutover = pbs_cutover_origin.activate(
+                cfg, retirement, diagnostic is not None, cutover_preview)
+        except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
+            raise ValueError('Malformed PBS directory origin evidence') from exc
     if event_index is not None:
         from ag._pbs_legacy_directories import LegacyDirectories
         pbs_dirs.legacy = LegacyDirectories(reads, index_bytes=event_index)
@@ -2787,6 +2804,10 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
                 if name.startswith('.'):
                     continue
                 target = attempts / name
+                if pbs_dirs is not None and pbs_dirs.cutover is not None:
+                    # Check other roots, unregistered and terminal siblings too.
+                    # These checks grant no release or writer exemption.
+                    pbs_dirs.cutover.originals.check_overlap(target, entries)
                 if target in pending:
                     _require(str(target) not in by_path and current_states[str(path)] is None,
                              'Autonomous reservation conflicts with final retirement')
@@ -2896,7 +2917,9 @@ def audit_reservations(cfg, *, configuration_error=None, pbs_cluster=None):
             reads.verify()
             if reads.final_retirements is not None:
                 reads.final_retirements.verify()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            if reads.cutover is not None:
+                reads.cutover.recheck()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
             with diagnostic.check('consistency', location, coverage=True) as row:
                 row['observed_source'] = source
                 raise ValueError(str(exc)) from exc
