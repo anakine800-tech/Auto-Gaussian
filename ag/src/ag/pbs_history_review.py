@@ -56,7 +56,7 @@ def _stamp(path, dev, cutoff):
     return fp[1:]
 
 
-def _closed_tree(path, reads, dev, cutoff, lookup, covered):
+def _closed_tree(path, reads, dev, cutoff, lookup=(), covered=None):
     # Existing Attempt stores can contain internal hard links. A link outside
     # the sealed tree would let unrelated writers mutate reviewed contents.
     entries = list(retire._tree(path, reads))
@@ -89,6 +89,11 @@ def _closed_tree(path, reads, dev, cutoff, lookup, covered):
 
 
 def _anchor(history, root, key):
+    return verify_anchor(history.retirement, root, key)
+
+
+def verify_anchor(verifier, root, key):
+    """Authenticate the whole original T245 scope without consulting any event index."""
     _require(retire._hex(key), 'Invalid retirement anchor key')
     rec, raw = retire._load(key)
     scope = rec['proposal']['scope']
@@ -102,7 +107,7 @@ def _anchor(history, root, key):
              'Retirement is not an original on this volume')
     bucket = _base() / 'manual-writers' / key
     originals = {bucket / (w['id'] + '.claim.json'): (w['claim_sha256'], None) for w in scope['writers']}
-    history.retirement(path, identity, originals, {j['attempt'] for j in scope['jobs']})
+    verifier(path, identity, originals, {j['attempt'] for j in scope['jobs']})
     # An xattr authenticates the receipt bytes, not its mutable ctime.
     when = approval.timestamp(rec['sealed_at'])
     sealed = timegm(when.utctimetuple()) * 10**9 + when.microsecond * 1000
