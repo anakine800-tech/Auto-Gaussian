@@ -106,7 +106,7 @@ def _anchor(history, root, key):
     # An xattr authenticates the receipt bytes, not its mutable ctime.
     when = approval.timestamp(rec['sealed_at'])
     sealed = timegm(when.utctimetuple()) * 10**9 + when.microsecond * 1000
-    terminal = {item['job']['attempt']: item['end'] for item in rec['proposal']['terminal']}
+    terminal = {item['job']['attempt']: item for item in rec['proposal']['terminal']}
     return path, sealed, sha256(raw).hexdigest(), terminal
 
 
@@ -142,7 +142,7 @@ def _original_index(history, root, sealed):
     _require(type(historical) is int and historical == 0 and type(current) is int
              and max(ids[-1] for ids in history.lookup.values()) < current < 2**64 - 1,
              'Historical range has not expired or the event service is inconsistent')
-    return raw, baseline, cutoff
+    return raw, baseline, cutoff, origin
 
 
 def _pairs(history, path, live, old, cutoff):
@@ -248,7 +248,55 @@ def _snapshots(history, folder, windows):
                  'Snapshot lacks an exact original writer window')
 
 
-def _terminal(cfg, folder, manifest, status, record, job, owned, retired):
+def _undispatched(status):
+    # These two states are written without scheduler data. A reservation or
+    # claim still belongs to its normal ledger even if this check succeeds.
+    allowed = {'state', 'updated_at', 'note', 'scheduler_residue', 'observation', 'receipts'}
+    receipts = status.get('receipts', {})
+    _require(status.get('scheduler_residue', False) is False
+             and status.get('observation') in (None, {})
+             and isinstance(receipts, dict) and set(receipts) <= {'start', 'exit'}
+             and all(value is None for value in receipts.values())
+             and all(value is None for key, value in status.items() if key not in allowed),
+             'Undispatched historical Attempt has scheduler evidence')
+
+
+def _observation(folder, status, job, observed, cutoff):
+    # Bound the probe by local timestamps at journal precision. Remote clocks are independent.
+    _require(0 < observed <= datetime.now(timezone.utc).timestamp(), 'Invalid terminal observation time')
+    claim = records._file_metadata(folder / '.submit-claim')[-1]
+    modified, changed = records._file_metadata(folder / 'status.json')[-2:]
+    updated = approval.timestamp(status['updated_at'])
+    updated_us = timegm(updated.utctimetuple()) * 10**6 + updated.microsecond
+    latest_us = min(updated_us, min(modified, changed, cutoff) // 1000)
+    _require(claim // 1000 <= int(observed * 10**6) <= latest_us,
+             'Terminal observation outside local dispatch and publication window')
+    observation = status.get('observation')
+    if observation is not None:
+        at = observation.get('at', observed)
+        _require(observation.get('job_id') == job and type(at) in (int, float) and at == observed,
+                 'Conflicting historical scheduler observation')
+
+
+def _slurm_receipts(receipts, job):
+    # sacct can stand alone when the remote files were unavailable. Never
+    # attach a receipt for another job to that accounting record.
+    times = {}
+    for label, field in (('start', 'started_at'), ('exit', 'finished_at')):
+        receipt = receipts.get(label)
+        if receipt is None:
+            continue
+        _require(isinstance(receipt, dict) and receipt.get('job_id') == job,
+                 'Historical Slurm receipt differs from the submitted job')
+        times[label] = approval.timestamp(receipt.get(field))
+        if label == 'exit':
+            code = receipt.get('returncode')
+            _require(type(code) is int and 0 <= code <= 255, 'Malformed Slurm exit receipt')
+    if len(times) == 2:
+        _require(times['start'] <= times['exit'], 'Invalid historical Slurm receipt chronology')
+
+
+def _terminal(cfg, folder, manifest, status, record, job, owned, retired, cutoff):
     """Require journal agreement and the scheduler's exact terminal evidence."""
     reservation = None
     if owned is not None:
@@ -261,41 +309,48 @@ def _terminal(cfg, folder, manifest, status, record, job, owned, retired):
     _require(report['state'] == status['state'] and report['job_id'] == record['job_id']
              and status.get('scheduler_residue', False) is False,
              'Historical terminal dispatch differs from its journal or binding')
-    for field in ('receipts', 'observation'):
-        _require(field not in status or isinstance(status[field], dict), 'Malformed terminal observation')
-    completion, _ = records._completion(folder, manifest, report)
-    observed = completion['observed_at']
-    _require(0 < observed <= datetime.now(timezone.utc).timestamp(), 'Invalid terminal observation time')
-    cluster = report['cluster']
     scheduler = manifest.get('scheduler', 'pbs')
+    receipts = status.get('receipts', {})
+    observation = status.get('observation')
+    _require(isinstance(receipts, dict) and set(receipts) <= {'start', 'exit'}
+             and (isinstance(observation, dict) or (scheduler == 'slurm' and observation is None)),
+             'Malformed terminal observation')
+    completion, _ = records._completion(folder, manifest, report)
+    _observation(folder, status, job, completion['observed_at'], cutoff)
+    cluster = report['cluster']
     _require(status.get('scheduler', scheduler) == scheduler and status.get('cluster', cluster) == cluster,
              'Historical scheduler or cluster changed')
     if scheduler == 'pbs':
-        _require(status.get('scheduler_state') in (None, 'C')
-                 and status['observation'].get('at', observed) == observed,
-                 'Conflicting PBS scheduler observation')
+        _require(status.get('scheduler_state') in (None, 'C'), 'Conflicting PBS scheduler state')
         end = completion['receipt']
-        start = status['receipts'].get('start')
+        start = receipts.get('start')
         if start is not None:
             retire._check_terminal(dict(job_id=job), start, end)
-        _require(approval.timestamp(end['finished_at']) <= datetime.now(timezone.utc),
-                 'PBS terminal receipt is in the future')
+        finished = approval.timestamp(end['finished_at'])
+        _require(finished <= datetime.now(timezone.utc), 'PBS terminal receipt is in the future')
         if retired is not None:
-            _require(retired['PBS_JOBID'] == job and retired['returncode'] == end['returncode'],
+            original = retired['end']
+            _require(original['PBS_JOBID'] == job and original['returncode'] == end['returncode']
+                     and approval.timestamp(original['finished_at']) == finished,
                      'PBS retirement and local exit receipt disagree')
+            if start is not None:
+                _require(approval.timestamp(retired['start']['started_at']) == approval.timestamp(start['started_at']),
+                         'PBS retirement and local start receipt disagree')
         site = retire._sites(cfg, dict(jobs=[dict(cluster=cluster, job_id=pbs.full_job_id(job))]))[cluster]
         account, server = site['account_sha256'], site['server']
     else:
+        _slurm_receipts(receipts, job)
         account = records.account_identity(config.for_manifest(cfg, manifest))
         server = record.get('scheduler_cluster')
-        _require(isinstance(server, str) and slurm.parse_submission(f'{job};{server}') == (job, server),
+        _require(isinstance(server, str) and status.get('scheduler_cluster', server) == server
+                 and slurm.parse_submission(f'{job};{server}') == (job, server),
                  'Missing exact Slurm scheduler cluster')
     if reservation is not None:
         _require(reservation['account_sha256'] == account, 'Historical autonomous account changed')
     return dict(scheduler=scheduler, account_sha256=account, server=server, job_id=job)
 
 
-def _jobs(history, path, windows, snapshots, bound, retired=None):
+def _jobs(history, path, windows, snapshots, bound, cutoff, retired=None):
     outcomes, seen = [], set()
     for folder in sorted((path / 'attempts').iterdir()):
         if folder.name.startswith('.') and not folder.is_dir():
@@ -307,6 +362,8 @@ def _jobs(history, path, windows, snapshots, bound, retired=None):
         state = status['state']
         _require(manifest['attempt_id'] == aid and manifest['study_id'] == path.name,
                  'Historical Attempt identity differs')
+        if job is None:
+            _undispatched(status)
         if job is None and state == 'prepared' and not os.path.lexists(claim):
             records.audit(folder)
             continue
@@ -336,7 +393,7 @@ def _jobs(history, path, windows, snapshots, bound, retired=None):
                 _require(record['authorization']['method'] == 'autonomy-policy',
                          'Wrong autonomous submission type')
             binding = _terminal(history.retirement.cfg, folder, manifest, status, record, job,
-                                bound.get(aid), retired[aid] if retired is not None else None)
+                                bound.get(aid), retired[aid] if retired is not None else None, cutoff)
         seen.add(aid)
         outcomes.append(dict(attempt=aid, state=state, binding=binding))
     _require(outcomes and set(bound) <= seen and all((path / 'attempts' / k).is_dir()
@@ -348,7 +405,7 @@ def _jobs(history, path, windows, snapshots, bound, retired=None):
 def _assemble(history, root, anchor_key):
     """Verify a complete, bounded historical cohort. Never assemble a partial list."""
     anchor, sealed, anchor_sha, terminal = _anchor(history, root, anchor_key)
-    raw, baseline, cutoff = _original_index(history, root, sealed)
+    raw, baseline, cutoff, origin = _original_index(history, root, sealed)
     dev = root.stat().st_dev
     owners = set()
     covered, rows, originals = {_key(root)}, [], {}
@@ -379,9 +436,9 @@ def _assemble(history, root, anchor_key):
         else:
             _require(leaf.st_ctime_ns <= (path / 'autonomy/state.json').stat().st_ctime_ns <= cutoff,
                      'Autonomous publication changed after its last state')
-        tree = _closed_tree(path, history.reads, dev, sealed if path == anchor else cutoff,
-                            history.lookup, covered)
-        jobs = _jobs(history, path, windows, snapshots, bound, terminal if path == anchor else None)
+        limit = sealed if path == anchor else cutoff
+        tree = _closed_tree(path, history.reads, dev, limit, history.lookup, covered)
+        jobs = _jobs(history, path, windows, snapshots, bound, limit, terminal if path == anchor else None)
         for item in jobs:
             if item['binding'] is not None:
                 # Alias names are not separate accounts. A recycled job number
@@ -400,7 +457,7 @@ def _assemble(history, root, anchor_key):
     _require(covered == set(history.lookup) and any(p == anchor for p, dev in originals),
              'Historical cohort does not cover the complete original index')
     return dict(anchor=anchor_key, anchor_sha256=anchor_sha, root=_key(root),
-                index_sha256=sha256(raw).hexdigest(), index_identity=list(baseline), groups=rows), originals
+                index_sha256=sha256(raw).hexdigest(), index_identity=list(baseline), groups=rows), originals, origin
 
 
 class _Preview(retire.Verifier):
@@ -410,6 +467,11 @@ class _Preview(retire.Verifier):
         super().__init__(cfg, offline=True)
         self.key = key
         self.proposal = None
+        self.origin = None
+
+    def verify_origin(self, root):
+        _require(self.origin and legacy_index._origin(root) == self.origin,
+                 'PBS event database changed during account verification')
 
 
 def _published(root, *, expected=None):
@@ -434,7 +496,7 @@ def reviewed_originals(history, path, live, old, error):
     verifier = history.retirement
     if not isinstance(verifier, retire.Verifier):
         raise error
-    if not hasattr(history, '_closed_sources'):
+    if history.closed_history is None:
         preview = isinstance(verifier, _Preview)
         if preview:
             key = verifier.key
@@ -444,16 +506,19 @@ def reviewed_originals(history, path, live, old, error):
             except FileNotFoundError:
                 raise error from None
             key = saved['anchor']
-        proposal, sources = _assemble(history, path.parent, key)
+        proposal, sources, origin = _assemble(history, path.parent, key)
         if preview:
             _require(verifier.proposal is None, 'Unexpected second review root')
-            verifier.proposal = proposal
+            verifier.proposal, verifier.origin = proposal, origin
         else:
             _require(disk.encode(saved) == disk.encode(proposal), 'Reviewed PBS history changed')
-        history._closed_sources = sources
+        history.closed_history = sources, origin
+    # One history instance serves all sibling lookups, including live reads.
+    sources, origin = history.closed_history
+    _require(legacy_index._origin(path.parent) == origin, 'PBS event database changed between studies')
     _require(records.study_identity(path, apfs=True) == live
-             and (path, old) in history._closed_sources, 'Unreviewed source in closed history')
-    return history._closed_sources[(path, old)]
+             and (path, old) in sources, 'Unreviewed source in closed history')
+    return sources[(path, old)]
 
 
 def _verify_publication(cfg, root, anchor, proposal, body):
@@ -465,6 +530,7 @@ def _verify_publication(cfg, root, anchor, proposal, body):
         records._read_pbs_account(cfg, reads, retirement=verifier)
         _require(disk.encode(saved) == disk.encode(proposal) == disk.encode(verifier.proposal),
                  'Historical evidence changed during publication')
+    verifier.verify_origin(root)
 
 
 def review(cfg, anchor, *, seal=None, quote=None):
@@ -480,6 +546,7 @@ def review(cfg, anchor, *, seal=None, quote=None):
             records._read_pbs_account(cfg, reads, retirement=verifier)
         proposal = verifier.proposal
         _require(proposal and proposal['root'] == _key(root), 'No eligible expired history at this root')
+        verifier.verify_origin(root)
         digest = approval.digest(proposal)
         if seal is not None:
             _require(seal == digest and isinstance(quote, str) and quote.strip(),
@@ -489,6 +556,7 @@ def review(cfg, anchor, *, seal=None, quote=None):
             _require(records.study_identity(root, apfs=True).get('apfs_directory_sha256'),
                      'Missing APFS root identity')
             reads.verify()
+            verifier.verify_origin(root)
             try:
                 with records._registry(REGISTRY, create=True) as store:
                     records._publish_study_record(store, _key(root) + '.json', body, root, records.study_identity(root))

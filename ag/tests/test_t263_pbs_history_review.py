@@ -14,6 +14,7 @@ from ag import _study_directory, config, pbs_legacy_index as indexer, state
 from ag import autonomy_submission as records, pbs_history_review as review, pbs_retirement as retire
 from test_core import cfg  # noqa: F401
 from test_pbs_retirement import EMPTY, historical  # noqa: F401
+from test_slurm import multi  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -33,7 +34,8 @@ def separate_synthetic_writes(monkeypatch):
 
 
 def _finish(folder, job, variant='ok'):
-    stamp = datetime.now(timezone.utc).isoformat()
+    # Match the independent Account fixture's ag-exit.json.
+    stamp = '2001-01-01T00:01:00Z'
     end = dict(PBS_JOBID=job, returncode=0, finished_at=stamp)
     details = dict(completion_source='ag-exit.json', receipts={'exit': end}, exit_status=0,
                    observation=dict(job_id=job), scheduler_observed_at=time.time())
@@ -55,6 +57,27 @@ def _finish(folder, job, variant='ok'):
         details['scheduler_state'] = 'R'
     elif variant == 'wrong-start':
         details['receipts']['start'] = dict(PBS_JOBID='999.fixture', started_at=stamp)
+    elif variant in ('start-time', 'end-time', 'disjoint', 'equivalent'):
+        start = '2001-01-01T00:00:00Z'
+        if variant == 'equivalent':
+            start, end['finished_at'] = '2001-01-01T08:00:00+08:00', '2001-01-01T08:01:00+08:00'
+        if variant == 'start-time':
+            start = '2001-01-01T00:00:01Z'
+        if variant in ('end-time', 'disjoint'):
+            end['finished_at'] = '2001-01-01T00:03:00Z'
+        if variant == 'disjoint':
+            start = '2001-01-01T00:02:00Z'
+        details['receipts']['start'] = dict(PBS_JOBID=job, started_at=start)
+    elif variant in ('before-claim', 'after-write', 'disagree'):
+        observed = details['scheduler_observed_at']
+        if variant == 'before-claim':
+            observed -= 86400
+        if variant == 'after-write':
+            observed += 1
+        details['scheduler_observed_at'] = observed
+        details['observation']['at'] = observed - 1 if variant == 'disagree' else observed
+    if sys.platform != 'darwin':
+        time.sleep(.025)  # Keep the simulated observation before the next filesystem tick.
     state.write(folder, 'finished', **details)
     if variant == 'journal':
         journal = folder.parent.parent / 'journal.jsonl'
@@ -249,16 +272,16 @@ def test_second_study_rechecks_writer_windows_and_duplicate_ownership(cfg, older
             review._pairs(history, leaf, live, old, cutoff)
         history.lookup.update({review._key(p): [i + 200] for i, p in enumerate(originals)})
         _, windows, snaps, _, _ = review._pairs(history, leaf, live, old, cutoff)
-        jobs = review._jobs(history, leaf, windows, snaps, {})
+        jobs = review._jobs(history, leaf, windows, snaps, {}, cutoff)
         assert len(jobs) == 1 and jobs[0]['attempt'] == folder.name and jobs[0]['state'] == 'finished'
         assert jobs[0]['binding']['job_id'] == '456.fixture'
         with pytest.raises(ValueError, match='duplicate ownership'):
-            review._jobs(history, leaf, windows, snaps, {folder.name: 'abc'})
+            review._jobs(history, leaf, windows, snaps, {folder.name: 'abc'}, cutoff)
         with pytest.raises(ValueError, match='writer window'):
-            review._jobs(history, leaf, {folder.name: [(0, 1)]}, snaps, {})
+            review._jobs(history, leaf, {folder.name: [(0, 1)]}, snaps, {}, cutoff)
         history.lookup.pop(review._key(folder / 'submission.json'))
         with pytest.raises(ValueError, match='Unindexed'):
-            review._jobs(history, leaf, windows, snaps, {})
+            review._jobs(history, leaf, windows, snaps, {}, cutoff)
 
 
 def test_service_outage_fails_closed(cfg, expired, monkeypatch):
@@ -489,3 +512,142 @@ def test_shared_account_job_scope(cfg, older_sibling, expired):
         bindings = [job['binding'] for group in groups for job in group['jobs']]
         assert {b['server'] for b in bindings} == {'fixture', 'other'}
         assert len({b['account_sha256'] for b in bindings}) == 1
+
+
+@pytest.mark.parametrize('expired,reason', [
+    ('start-time', 'local start receipt'), ('end-time', 'local exit receipt'),
+    ('disjoint', 'local exit receipt'), ('equivalent', None),
+    ('before-claim', 'local dispatch'), ('after-write', 'local dispatch'),
+    ('disagree', 'scheduler observation'),
+], indirect=['expired'])
+def test_local_clocks_and_same_source_receipts(cfg, expired, reason):
+    _, key, _, _, _ = expired
+    if reason is None:
+        assert seal(cfg, key)['sealed']
+        return
+    with pytest.raises(ValueError, match=reason):
+        review.review(cfg, key)
+    assert not (review._base() / review.REGISTRY).exists()
+
+
+@pytest.mark.parametrize('activity', [
+    None, {'scheduler_residue': True}, {'scheduler_state': 'R'},
+    {'observation': {'job_id': '789.fixture'}}, {'scheduler_observed_at': 1},
+    {'receipts': {'start': {'job_id': '777'}}}, {'receipts': {'exit': {'returncode': 0}}},
+])
+def test_no_job_still_rejects_scheduler_evidence(multi, tmp_path, monkeypatch, activity):
+    from ag import submit, transport
+    from test_core import allow
+    from test_slurm import prepare, SlurmFake
+    allow(monkeypatch)
+    monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+    failed, _ = prepare(multi, tmp_path)
+    fake = SlurmFake(config.select_cluster(multi, 'batch'))
+    fake.fail = 'create_attempt'
+    with pytest.raises(transport.TransportError):
+        submit.submit(multi, [failed.name], fake)
+    prepared, _ = prepare(multi, tmp_path, cluster='default', label='second')
+    assert state.read(failed)['state'] == 'failed_presubmit'
+    assert state.read(prepared)['state'] == 'prepared'
+    limit = time.time_ns()
+    windows = {failed.name: [(0, limit)]}
+
+    def jobs():
+        with records._capture_reads() as reads:
+            return review._jobs(legacy.LegacyDirectories(reads), failed.parent.parent, windows, {}, {}, limit)
+
+    if activity is None:
+        assert jobs() == [dict(attempt=failed.name, state='failed_presubmit', binding=None)]
+    else:
+        for folder in (prepared, failed):
+            target = folder / 'status.json'
+            original = target.read_bytes()
+            target.write_bytes(disk.encode(dict(disk.decode(original), **activity)))
+            with pytest.raises(ValueError, match='Undispatched'):
+                jobs()
+            target.write_bytes(original)
+    assert (failed / '.submit-claim').is_file() and not (prepared / '.submit-claim').exists()
+
+
+@pytest.mark.parametrize('case', ['ok', 'absent', 'wrong-job', 'qualified', 'wrong-time',
+                                  'wrong-start', 'wrong-exit', 'malformed'])
+def test_slurm_file_evidence_must_agree_with_sacct(multi, tmp_path, monkeypatch, case):
+    from test_slurm import submitted
+    monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+    folder, manifest, _ = submitted(multi, tmp_path, monkeypatch)
+    record = disk.decode((folder / 'submission.json').read_bytes())
+    assert record['job_id'] == 'batch:123'
+    when = time.time()
+    probe = dict(job_id='123', at=when)
+    receipts = dict(start=dict(job_id='123', started_at='2001-01-01T00:00:00Z'),
+                    exit=dict(job_id='123', returncode=0, finished_at='2001-01-01T00:01:00Z'))
+    if case == 'absent':
+        probe, receipts = None, dict(start=None, exit=None)
+    elif case == 'wrong-job':
+        probe['job_id'] = '999'
+    elif case == 'qualified':
+        probe['job_id'] = record['job_id']
+    elif case == 'wrong-time':
+        probe['at'] -= 1
+    elif case == 'wrong-start':
+        receipts['start']['job_id'] = '999'
+    elif case == 'wrong-exit':
+        receipts['exit']['job_id'] = '999'
+    elif case == 'malformed':
+        receipts['exit']['returncode'] = False
+    if sys.platform != 'darwin':
+        time.sleep(.025)
+    status = state.write(folder, 'finished', scheduler='slurm', cluster='batch', scheduler_state='COMPLETED',
+                         completion_source='sacct', exit_status=0, exit_code=0, exit_signal=0, elapsed='00:01:00',
+                         allocated_cpus=8, scheduler_observed_at=when, observation=probe, receipts=receipts)
+    args = (multi, folder, manifest, status, record, '123', None, None, time.time_ns())
+    with records._capture_reads():
+        if case in ('ok', 'absent'):
+            assert review._terminal(*args)['job_id'] == '123'
+        else:
+            with pytest.raises(ValueError, match='observation|Slurm'):
+                review._terminal(*args)
+
+
+@pytest.mark.parametrize('expired', ['cohort'], indirect=True)
+@pytest.mark.parametrize('phase', ['preview', 'publication', 'after-read', 'live'])
+def test_event_generation_across_studies(cfg, older_sibling, expired, monkeypatch, phase):
+    root, key, _, _, _ = expired
+    receipt = review._base() / review.REGISTRY / (review._key(root.parent) + '.json')
+    if phase == 'live':
+        seal(cfg, key)
+    digest = review.review(cfg, key)['proposal_sha256']
+    query = legacy._DarwinEvents.read_ids
+    original = records._read_pbs_account
+    calls = []
+
+    def rotate():
+        monkeypatch.setattr(events, 'event_store_uuid', lambda _: 'b' * 32)
+
+    def lookup(self, *args, **kwargs):
+        if receipt.exists() or phase == 'preview':
+            calls.append(kwargs['targets'])
+            if len(calls) == 2 and phase != 'after-read':
+                rotate()
+        return query(self, *args, **kwargs)
+
+    def read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if phase == 'after-read' and receipt.exists():
+            rotate()
+        return result
+
+    monkeypatch.setattr(legacy._DarwinEvents, 'read_ids', lookup)
+    monkeypatch.setattr(records, '_read_pbs_account', read)
+    if phase == 'live':
+        with pytest.raises(ValueError, match='changed between studies'):
+            records.read_pbs_reservations(cfg, retirement=retire.Verifier(cfg, offline=True))
+    elif phase == 'preview':
+        with pytest.raises(ValueError, match='changed between studies'):
+            review.review(cfg, key)
+    else:
+        with pytest.raises(ValueError, match='publication unverified') as exc:
+            review.review(cfg, key, seal=digest, quote='Synthetic review')
+        assert 'event database changed' in str(exc.value.__cause__)
+    assert len(calls) == 2
+    assert receipt.exists() == (phase != 'preview')

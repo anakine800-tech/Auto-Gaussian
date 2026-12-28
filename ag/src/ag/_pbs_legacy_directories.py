@@ -32,6 +32,7 @@ class LegacyDirectories:
         from ag.autonomy_submission import _json, _read_file
         self.reads = reads
         self.by_study = {}
+        self.closed_history = None
         self.kernel_bounds = {}
         self.stream_volume = None
         self.lookup = None
@@ -225,6 +226,8 @@ class LegacyDirectories:
                 raise
             from ag.pbs_history_review import reviewed_originals
             return reviewed_originals(self, path, live, old_device, error)
+        # A second lookup cannot both confirm and lack the same root birth.
+        _require(self.closed_history is None)
         machine = Path.home() / '.config/ag'
         bucket = machine / 'manual-writers' / live['study_key']
         bucket_fd = disk.directory(bucket)
