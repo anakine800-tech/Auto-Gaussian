@@ -23,6 +23,10 @@ def _hash(raw):
     return sha256(raw).hexdigest()
 
 
+class _MissingOriginalEvent(ValueError):
+    """A successful native lookup returned none of a single object's events."""
+
+
 class LegacyDirectories:
     def __init__(self, reads, *, collect=False, index_bytes=None, retirement=None):
         from ag.autonomy_submission import _json, _read_file
@@ -32,6 +36,7 @@ class LegacyDirectories:
         self.stream_volume = None
         self.lookup = None
         self.system = None
+        self.installed = not collect and index_bytes is None
         self.collect = collect
         self.retirement = retirement
         if collect:
@@ -161,7 +166,8 @@ class LegacyDirectories:
                     self.lookup[_hash(os.fsencode(path))] = sorted(observed)
             else:
                 if set(ids) != observed:
-                    raise ValueError(f'Original PBS history did not return {len(set(ids) - observed)} indexed events')
+                    error = _MissingOriginalEvent if not observed and len(ids) == 1 else ValueError
+                    raise error(f'Original PBS history did not return {len(set(ids) - observed)} indexed events')
         return result
 
     @staticmethod
@@ -206,7 +212,16 @@ class LegacyDirectories:
         root = path.parent
         self._directory_entry(root, root=True)
         leaf = self._directory_entry(path)
-        parent_birth = self._one(self._events(root, [root]), root, 0x100)
+        try:
+            parent_birth = self._one(self._events(root, [root]), root, 0x100)
+        except _MissingOriginalEvent as error:
+            # Only a missing parent birth may enter the independent closed-tree
+            # review. Partial histories, contradictory events and native errors
+            # keep their original meaning. No fallback for index creation.
+            if not self.installed or self.retirement is None:
+                raise
+            from ag.pbs_history_review import reviewed_originals
+            return reviewed_originals(self, path, live, old_device, error)
         machine = Path.home() / '.config/ag'
         bucket = machine / 'manual-writers' / live['study_key']
         bucket_fd = disk.directory(bucket)
@@ -408,6 +423,20 @@ class LegacyDirectories:
         return result, global_events
 
     def _published(self, path, evidence, globals_here):
+        finish_ns = self._publication_records(path, globals_here)
+        document = path / 'study.md'
+        state = path / 'autonomy/state.json'
+        journal = path / 'autonomy/journal.jsonl'
+        publication = self._one(evidence, document, 0x800)
+        self._historical_time(document, publication, document.stat().st_ctime)
+        self._historical_time(state, self._one(evidence, state, 0x800), state.stat().st_ctime)
+        _require(any(publication < i < self._one(evidence, state, 0x800)
+                     for i, f in evidence[journal] if f & 0x1000))
+        return finish_ns
+
+    def _publication_records(self, path, globals_here):
+        # Independently replay the journal and verify the original published
+        # summary and kernel times, including when checking a closed history.
         from ag import autonomy
         from ag.autonomy_submission import _json, _load_state
         current = _load_state(path, {}, readonly=True)
@@ -427,11 +456,6 @@ class LegacyDirectories:
         raw = self._read_original(document)
         _require(study._summary_render(raw, previous) == raw)
         state = path / 'autonomy/state.json'
-        publication = self._one(evidence, document, 0x800)
-        self._historical_time(document, publication, document.stat().st_ctime)
-        self._historical_time(state, self._one(evidence, state, 0x800), state.stat().st_ctime)
-        _require(any(publication < i < self._one(evidence, state, 0x800)
-                     for i, f in evidence[journal] if f & 0x1000))
         leaf_ns, published_ns = path.stat().st_ctime_ns, document.stat().st_ctime_ns
         finish_ns = int(events[-2]['at'] * 10**9)
         end_ns = int(events[-1]['at'] * 10**9)
