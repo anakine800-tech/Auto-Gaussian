@@ -201,9 +201,13 @@ def test_self_consistent_replacement_and_omission_are_not_proof(
     retire.review(cfg, key, EMPTY, seal=proposal['proposal_sha256'], quote='Synthetic retirement')
     monkeypatch.setattr(events, 'event_store_uuid', lambda dev: 'b' * 32)
     monkeypatch.setattr(history, '_birth_ns', lambda fd: os.fstat(fd).st_ctime_ns)
+    # Keep the same synthetic event store across scans, even if the second
+    # scan starts more than a second after sealing the retirement.
+    monkeypatch.setattr(legacy._DarwinEvents, 'get_id', lambda self, dev, seconds: 5)
     original = inspect.inspect(cfg, key, first)
     replacement = inspect.inspect(cfg, key, second)
     assert original == replacement
+    assert 'expiry_not_established' in _codes(original)
     assert original['counts']['deployment_documents'] == 4
     assert original['counts']['matching_registration_bytes'] > len(list(bucket.iterdir()))
     assert {'archive_provenance_unverified', 'historical_membership_unverified'} <= _codes(original)
