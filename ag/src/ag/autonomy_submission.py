@@ -348,6 +348,7 @@ class _EvidenceReads:
         self.journals = {}
         self.writer_groups = {}
         self.pbs_origin = None
+        self.final_retirements = None
 
     def remember(self, path, before, after, data=None):
         path = Path(path).absolute()
@@ -587,6 +588,7 @@ class _PbsDirectories:
         self.observed = {}
         self.legacy = None
         self.retirement = retirement
+        self.final_members = set()
 
     def identity(self, path):
         path = Path(path)
@@ -2424,6 +2426,11 @@ def read_pbs_reservations(cfg, *, retirement=None):
         root, expected = reads.pbs_origin
         _require(pbs_legacy_index._origin(root) == expected,
                  'PBS event database changed during account verification')
+    if reads.final_retirements is not None:
+        try:
+            reads.final_retirements.verify()
+        except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
+            raise ValueError('Malformed final PBS retirement evidence') from exc
     return result
 
 
@@ -2614,7 +2621,19 @@ def _pbs_manual_study(writers, location, key, pbs_dirs, group, *, diagnostic_onl
 
 def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retirement=None):
     studies = set()
+    from ag import pbs_final_retirement, pbs_history_review
     pbs_dirs = _PbsDirectories(retirement)
+    closed = {}
+    # Discovery and T263 issuance must establish their own original evidence.
+    if event_index is None and not isinstance(retirement, pbs_history_review._Preview):
+        try:
+            final = pbs_final_retirement.VerifiedGroups(cfg, retirement, diagnostic=diagnostic is not None)
+        except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
+            raise ValueError('Malformed final PBS retirement evidence') from exc
+        if final.groups:
+            reads.final_retirements = final
+            pbs_dirs.final_members = final.members
+            closed = final.groups
     if event_index is not None:
         from ag._pbs_legacy_directories import LegacyDirectories
         pbs_dirs.legacy = LegacyDirectories(reads, index_bytes=event_index)
@@ -2631,9 +2650,22 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
             location = writer_root / key
             with _reservation_check(diagnostic, 'manual_writer_group', location, coverage=True,
                                     registration_group=key, stage='registration') as group:
-                with disk.manual_writers(key) as writers:
-                    studies.add(_pbs_manual_study(writers, location, key, pbs_dirs, group,
-                                                  diagnostic_only=diagnostic is not None))
+                if key in closed:
+                    proof, _ = closed[key]
+                    path = Path(proof['study_path'])
+                    # These exact writer pairs have already been read without
+                    # the ordinary cache. Keep the root and all siblings visible.
+                    studies.add(path)
+                    group.update(stage='final_retirement_verified', study_id=path.name,
+                                 required_studies_root=str(path.parent), classification='retired',
+                                 retired_attempts=[j['attempt'] for j in proof['jobs']],
+                                 unsubmitted_attempts=proof['prepared'], requires_live_census=True)
+                else:
+                    with disk.manual_writers(key) as writers:
+                        studies.add(_pbs_manual_study(writers, location, key, pbs_dirs, group,
+                                                      diagnostic_only=diagnostic is not None))
+    _require(all(Path(proof['study_path']) in studies for proof, _ in closed.values()),
+             'Final PBS retirement lost its writer group')
     if diagnostic is not None:
         if any(row['source'] == 'manual_writer_group' for row in diagnostic.coverage_errors):
             raise ValueError('Incomplete manual writer coverage: verify the original studies root, '
@@ -2740,6 +2772,7 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
     # Manual jobs count towards cores, never autonomous job caps. The exact
     # same single-record classifier is used by diagnostics and submission.
     manual_options = {'pbs_account': True} if manual_studies is not None else {}
+    pending = set(pbs_dirs.final_members) if pbs_dirs is not None else set()
     for path in sorted(studies):
         attempts = path / 'attempts'
         with _reservation_check(diagnostic, 'attempts_directory', attempts, coverage=True):
@@ -2754,6 +2787,11 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
                 if name.startswith('.'):
                     continue
                 target = attempts / name
+                if target in pending:
+                    _require(str(target) not in by_path and current_states[str(path)] is None,
+                             'Autonomous reservation conflicts with final retirement')
+                    pending.remove(target)
+                    continue
                 if str(target) in by_path:
                     continue
                 with _reservation_check(diagnostic, 'attempt', target) as row:
@@ -2770,6 +2808,7 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
                         placements.append(placement)
                     row['classification'] = warning['kind'] if warning else ('retained' if placement else 'unconsumed')
                     row['accounting_state'] = placement['state'] if placement else None
+    _require(not pending, 'Missing final PBS retirement member during account scan')
     if unbound_releases:
         # Different studies (or roots) can generate the same scheduler name on one account.
         names = Counter((identities[p['cluster']], p['scheduler_job_name']) for p in placements
@@ -2800,7 +2839,18 @@ def _audit_pbs_account(cfg, report, diagnostic):
         report['account_sha256'] = account_identity(selected)
     from ag.pbs_retirement import Verifier
     retirement = Verifier(cfg, offline=True)
-    result = _read_pbs_account(cfg, _CAPTURE_READS.get(), diagnostic=diagnostic, retirement=retirement)
+    try:
+        result = _read_pbs_account(cfg, _CAPTURE_READS.get(), diagnostic=diagnostic, retirement=retirement)
+    finally:
+        # Keep proven local groups visible when a different writer still blocks
+        # coverage. A partial read can never publish placements or capacity.
+        final = _CAPTURE_READS.get().final_retirements
+        if final is not None:
+            report['retirement_requires_live_census'] = True
+            report['final_retirements'] = [
+                dict(group=key, retired_attempts=[item['attempt'] for item in proof['jobs']],
+                     unsubmitted_attempts=proof['prepared'], historical_dispatch='unknown')
+                for key, (proof, _) in final.groups.items()]
     if retirement.checked:
         report['retired_studies'] = sorted(retirement.checked)
         report['retirement_requires_live_census'] = True
@@ -2844,7 +2894,9 @@ def audit_reservations(cfg, *, configuration_error=None, pbs_cluster=None):
     for source, location, reads in list(diagnostic.reads):
         try:
             reads.verify()
-        except (OSError, ValueError) as exc:
+            if reads.final_retirements is not None:
+                reads.final_retirements.verify()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
             with diagnostic.check('consistency', location, coverage=True) as row:
                 row['observed_source'] = source
                 raise ValueError(str(exc)) from exc

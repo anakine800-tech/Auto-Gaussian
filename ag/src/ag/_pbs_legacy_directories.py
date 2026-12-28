@@ -373,13 +373,17 @@ class LegacyDirectories:
                          for row in permitted['attempts']))
 
     def _snapshot(self, folder, metadata, aid):
+        return self.check_snapshot(folder, metadata, aid, self._read_original)
+
+    @staticmethod
+    def check_snapshot(folder, metadata, aid, read):
         from ag import remote, submission
         from ag.autonomy_submission import _json
-        meta = _json(self._read_original(metadata))
+        meta = _json(read(metadata))
         target = folder.parent.parent
-        raw_manifest = self._read_original(target / 'manifest.json')
+        raw_manifest = read(target / 'manifest.json')
         manifest = _json(raw_manifest)
-        binding = _json(self._read_original(target / 'submission.json'))
+        binding = _json(read(target / 'submission.json'))
         _require(meta['schema'] == 'ag-log-snapshot/1'
                  and meta['attempt_id'] == binding['attempt_id'] == manifest['attempt_id'] == aid
                  and binding['manifest_sha256'] == _hash(raw_manifest)
@@ -388,7 +392,7 @@ class LegacyDirectories:
                  and meta['file'] == remote.output_names(manifest)[0])
         at = datetime.fromisoformat(meta['created_at'])
         _require(at.utcoffset() is not None and at.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') == folder.name)
-        payload = self._read_original(folder / meta['file'])
+        payload = read(folder / meta['file'])
         size, limit = meta['remote_size'], meta['max_bytes']
         _require(type(size) is int and size >= 0 and type(limit) is int and limit > 0
                  and type(meta['read_bytes']) is int and len(payload) == meta['read_bytes'] == min(size, limit)

@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import time
 
 from ag import _autonomy_store as disk, approval, attempt, config
 from ag import autonomy_submission as records, node_targeting, pbs, remote, status, study
@@ -45,6 +46,17 @@ def _tree(path, reads, root=None):
         os.close(handle)
 
 
+def _directory_hash(path, reads, live, recorded_device):
+    tree = list(_tree(path, reads))
+    if recorded_device is not None:
+        # The original seal authenticates the volume and root. Keep the
+        # receipt's device number only for entries on that verified mount.
+        for entry in tree:
+            _require(entry[1] == live['study_device'], 'Retired study contains a different mounted volume')
+            entry[1] = recorded_device
+    return approval.digest(tree)
+
+
 def _scope(path, live, originals, submitted, *, expected_directory=None, recorded_device=None):
     reads = records._CAPTURE_READS.get()
     bucket = Path.home() / '.config/ag/manual-writers' / live['study_key']
@@ -69,15 +81,9 @@ def _scope(path, live, originals, submitted, *, expected_directory=None, recorde
                                 complete_sha256=sha256(completed_bytes).hexdigest()))
         _require(writers and names == expected, 'Historical writer cohort is incomplete or has new records')
 
-    tree = list(_tree(path, reads))
+    fingerprint = _directory_hash(path, reads, live, recorded_device)
     if recorded_device is not None:
-        # The original seal authenticates the volume and root. Keep the
-        # receipt's device number only for entries on that verified mount.
-        for entry in tree:
-            _require(entry[1] == live['study_device'], 'Retired study contains a different mounted volume')
-            entry[1] = recorded_device
         live = dict(live, study_device=recorded_device)
-    fingerprint = approval.digest(tree)
     _require(expected_directory is None or fingerprint == expected_directory, 'Retired study directory changed')
     jobs = []
     for folder in sorted((path / 'attempts').iterdir()):
@@ -208,7 +214,8 @@ def _observe(cfg, name, site, transport):
     return own
 
 
-def _census(cfg, scope, sites, assertions, transports, *, publishing, observed_account=None):
+def _census(cfg, scope, sites, assertions, transports, *, publishing, observed_account=None,
+            check_resources=False):
     manual, departed = _assertions(assertions, sites)
     first, second, matched = {}, {}, set()
     for pool in (first, second) if publishing else (first,):
@@ -220,6 +227,12 @@ def _census(cfg, scope, sites, assertions, transports, *, publishing, observed_a
                 continue
             own = _observe(cfg, name, site, transports[name])
             pool[name], used = _classify(own, site, scope, name, manual)
+            if check_resources:
+                for job in pool[name]:
+                    row = own[job['job_id']]
+                    job['allocation'] = {key: value for key, value in row.items()
+                                         if key in ('job_state', 'Job_Owner', 'exec_host', 'queue')
+                                         or key.startswith('Resource_List.')}
             _require(not any(cluster == name and job in own for cluster, job in departed),
                      'A departed job is present in the current account census')
             matched.update(used)
@@ -309,6 +322,8 @@ class Verifier:
         self.offline = offline
         self.live = live or {}
         self.checked = set()
+        self.census_started = None
+        self.consumed = False
 
     def __call__(self, path, identity, originals, submitted):
         key = identity['study_key']
@@ -347,7 +362,15 @@ def _check_shared_account_absence(scope, cluster, departed, own):
 
 
 def live_verifier(cfg, *, observed_account=None):
+    try:
+        return _live_verifier(cfg, observed_account=observed_account)
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
+        raise ValueError('Malformed PBS retirement evidence') from exc
+
+
+def _live_verifier(cfg, *, observed_account):
     # Gather remote data before the caller acquires the machine mutex.
+    started = time.monotonic()
     try:
         with records._registry(REGISTRY) as registry:
             names = sorted(os.listdir(registry.fd))
@@ -364,7 +387,11 @@ def live_verifier(cfg, *, observed_account=None):
         _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False,
                 observed_account=observed_account)
         verified[key] = sha256(raw).hexdigest()
-    return Verifier(cfg, live=verified) if verified else None
+    if verified:
+        verifier = Verifier(cfg, live=verified)
+        verifier.census_started = started
+        return verifier
+    return None
 
 
 def review(cfg, key, assertions, *, seal=None, quote=None):

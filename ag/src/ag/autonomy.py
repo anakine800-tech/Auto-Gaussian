@@ -1503,6 +1503,8 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
         with machine_lock():
             root = study.locate(cfg, name)
             identity = study_identity(root)
+            from ag.pbs_final_retirement import guard_writer
+            guard_writer(identity['study_key'])
             directory = study.local_path(root, root / 'autonomy')
 
             def remount_eligible():
@@ -1702,8 +1704,10 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
 def _require_no_manual_writer(cfg, name):
     """Called under machine_lock before init/begin/start/resume obtains a lease."""
     from ag.autonomy_submission import study_identity
+    from ag.pbs_final_retirement import guard_writer
     root = study.locate(cfg, name)
     identity = study_identity(root)
+    guard_writer(identity['study_key'])
     with disk.manual_writers(identity['study_key']) as store:
         if any(not row['closed'] for row in _manual_writer_records(store, root, identity).values()):
             raise ValueError('An in-flight manual writer excludes autonomous progression')
