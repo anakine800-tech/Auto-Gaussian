@@ -43,6 +43,29 @@ def _function(library, name, result, *arguments):
     return fn
 
 
+class _UUIDBytes(ct.Structure):
+    _fields_ = [('data', ct.c_uint8 * 16)]
+
+
+def event_store_uuid(dev):
+    """Per-device event IDs survive only within one FSEvents database."""
+    if sys.platform != 'darwin':
+        return None
+    cf = ct.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    fs = ct.CDLL('/System/Library/Frameworks/CoreServices.framework/CoreServices')
+    copy = _function(fs, 'FSEventsCopyUUIDForDevice', ct.c_void_p, ct.c_int)
+    value = _function(cf, 'CFUUIDGetUUIDBytes', _UUIDBytes, ct.c_void_p)
+    release = _function(cf, 'CFRelease', None, ct.c_void_p)
+    handle = copy(dev)
+    if not handle:
+        return None
+    try:
+        raw = bytes(value(handle).data)
+        return raw.hex() if any(raw) else None
+    finally:
+        release(handle)
+
+
 class _DarwinEvents:
     def __init__(self):
         P, L, U, Q, D = ct.c_void_p, ct.c_long, ct.c_uint32, ct.c_uint64, ct.c_double
@@ -79,6 +102,7 @@ class _DarwinEvents:
         file_key = self.string(None, b'fileID', flags_utf8)
         found = []
         outstanding = set(targets)
+        requested = {event for _, event in targets}
         done, failed = False, False
 
         @_CALLBACK
@@ -96,15 +120,23 @@ class _DarwinEvents:
                     if event < lo or event > hi:
                         continue
                     row = self.at(arrays, i)
+                    if not row:
+                        raise ValueError('Missing historical event row')
                     name, identifier = self.value(row, path_key), self.value(row, file_key)
                     if not (name and identifier):
+                        if event in requested:
+                            raise ValueError('Missing indexed event identity')
                         continue
                     data = ct.create_string_buffer(4096)
                     file_id = ct.c_int64()
                     if not (self.convert(name, data, len(data), flags_utf8) and
                             self.number(identifier, 4, ct.byref(file_id))):  # kCFNumberSInt64Type
+                        if event in requested:
+                            raise ValueError('Cannot decode indexed event')
                         continue
                     path = os.fsdecode(data.value).lstrip('/')
+                    if event in requested and ((path, event) not in targets or files.get(path) != file_id.value):
+                        raise ValueError('Conflicting indexed event identity')
                     if files.get(path) == file_id.value:
                         found.append((path, event, f))
                         outstanding.discard((path, event))

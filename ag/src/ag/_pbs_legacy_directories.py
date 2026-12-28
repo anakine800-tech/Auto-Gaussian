@@ -166,7 +166,10 @@ class LegacyDirectories:
                     self.lookup[_hash(os.fsencode(path))] = sorted(observed)
             else:
                 if set(ids) != observed:
-                    error = _MissingOriginalEvent if not observed and len(ids) == 1 else ValueError
+                    # Only a complete, empty single-directory lookup can signal
+                    # expiry. A conflicting or partial result stays an error.
+                    missing = not events and len(ids_by_path) == len(ids) == 1 and path == scope
+                    error = _MissingOriginalEvent if missing else ValueError
                     raise error(f'Original PBS history did not return {len(set(ids) - observed)} indexed events')
         return result
 
