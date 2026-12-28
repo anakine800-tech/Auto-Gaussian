@@ -355,6 +355,47 @@ def _terminal(cfg, folder, manifest, status, record, job, owned, retired, cutoff
     return dict(scheduler=scheduler, account_sha256=account, server=server, job_id=job)
 
 
+def _job(history, path, folder, manifest, status, job, windows, bound, cutoff, retired):
+    aid = folder.name
+    claim = folder / '.submit-claim'
+    state = status['state']
+    _require(manifest['attempt_id'] == aid and manifest['study_id'] == path.name,
+             'Historical Attempt identity differs')
+    if job is None:
+        _undispatched(status)
+    if job is None and state == 'prepared' and not os.path.lexists(claim):
+        records.audit(folder)
+        return None
+    _require(claim.is_file() and (aid in windows) != (aid in bound),
+             'Unmatched dispatch or duplicate ownership')
+    if job is None:
+        # A remote-free, presubmit failure on another scheduler is retained
+        # for full normal accounting. Never infer that an UNKNOWN departed.
+        _require(state == 'failed_presubmit' and manifest.get('scheduler') == 'slurm'
+                 and aid in windows and not os.path.lexists(folder / 'submission.json')
+                 and sum(lo <= claim.stat().st_ctime_ns <= hi for lo, hi in windows[aid]) == 1,
+                 'Unproven historical dispatch')
+        records.audit(folder)
+        binding = None
+    else:
+        _require(state in ('finished', 'fetched') and type(status.get('exit_status')) is int
+                 and status.get('job_id') and not status.get('scheduler_residue'),
+                 'Active or uncertain job in historical group')
+        f = folder / 'submission.json'
+        raw = records._read_file(f)
+        record = disk.decode(raw)
+        _require(record['manifest_sha256'] == sha256(records._read_file(
+            folder / 'manifest.json')).hexdigest(), 'Submitted manifest changed')
+        if aid in windows:
+            _manual(history, path, folder, record, windows)
+        else:
+            _require(record['authorization']['method'] == 'autonomy-policy',
+                     'Wrong autonomous submission type')
+        binding = _terminal(history.retirement.cfg, folder, manifest, status, record, job,
+                            bound.get(aid), retired[aid] if retired is not None else None, cutoff)
+    return dict(attempt=aid, state=state, binding=binding)
+
+
 def _jobs(history, path, windows, snapshots, bound, cutoff, retired=None):
     outcomes, seen = [], set()
     for folder in sorted((path / 'attempts').iterdir()):
@@ -363,44 +404,10 @@ def _jobs(history, path, windows, snapshots, bound, cutoff, retired=None):
         aid = study.identifier(folder.name)
         manifest, status, job = attempt.local_record(folder)
         _snapshots(history, folder, snapshots)
-        claim = folder / '.submit-claim'
-        state = status['state']
-        _require(manifest['attempt_id'] == aid and manifest['study_id'] == path.name,
-                 'Historical Attempt identity differs')
-        if job is None:
-            _undispatched(status)
-        if job is None and state == 'prepared' and not os.path.lexists(claim):
-            records.audit(folder)
-            continue
-        _require(claim.is_file() and (aid in windows) != (aid in bound),
-                 'Unmatched dispatch or duplicate ownership')
-        if job is None:
-            # A remote-free, presubmit failure on another scheduler is retained
-            # for full normal accounting. Never infer that an UNKNOWN departed.
-            _require(state == 'failed_presubmit' and manifest.get('scheduler') == 'slurm'
-                     and aid in windows and not os.path.lexists(folder / 'submission.json')
-                     and sum(lo <= claim.stat().st_ctime_ns <= hi for lo, hi in windows[aid]) == 1,
-                     'Unproven historical dispatch')
-            records.audit(folder)
-            binding = None
-        else:
-            _require(state in ('finished', 'fetched') and type(status.get('exit_status')) is int
-                     and status.get('job_id') and not status.get('scheduler_residue'),
-                     'Active or uncertain job in historical group')
-            f = folder / 'submission.json'
-            raw = records._read_file(f)
-            record = disk.decode(raw)
-            _require(record['manifest_sha256'] == sha256(records._read_file(
-                folder / 'manifest.json')).hexdigest(), 'Submitted manifest changed')
-            if aid in windows:
-                _manual(history, path, folder, record, windows)
-            else:
-                _require(record['authorization']['method'] == 'autonomy-policy',
-                         'Wrong autonomous submission type')
-            binding = _terminal(history.retirement.cfg, folder, manifest, status, record, job,
-                                bound.get(aid), retired[aid] if retired is not None else None, cutoff)
-        seen.add(aid)
-        outcomes.append(dict(attempt=aid, state=state, binding=binding))
+        result = _job(history, path, folder, manifest, status, job, windows, bound, cutoff, retired)
+        if result is not None:
+            seen.add(aid)
+            outcomes.append(result)
     _require(outcomes and set(bound) <= seen and all((path / 'attempts' / k).is_dir()
                                                     for k in set(windows) | set(snapshots)),
              'Missing historical Attempt')
