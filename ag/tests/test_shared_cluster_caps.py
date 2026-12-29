@@ -46,6 +46,34 @@ def reserve(raw, tmp_path, name='batch', *, cores=24, job=None):
     return path, m
 
 
+def test_settlement_requires_bound_job_and_current_publication(shared, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    pending, m = reserve(shared, tmp_path)
+    bound, other = reserve(shared, tmp_path, job='42')
+    cfg = config.select_cluster(shared, 'batch')
+    ledger = budget.ledger_path(cfg)
+    before = ledger.read_bytes()
+    with pytest.raises(ValueError, match='job binding'):
+        budget.settle(cfg, m, '00:00:01', job_id='batch:42')
+    assert ledger.read_bytes() == before
+
+    revoked = Mock(side_effect=ValueError('publication revoked'))
+
+    load = Mock(wraps=budget._load)
+    monkeypatch.setattr(budget, '_load', load)
+    with pytest.raises(ValueError, match='publication revoked'):
+        budget.settle(cfg, other, '00:00:01', job_id='42', publication=revoked)
+    load.assert_not_called()
+    assert ledger.read_bytes() == before
+
+    # Existing direct callers can supply the exact raw Slurm number.
+    budget.settle(cfg, other, '00:00:01', job_id='42')
+    rows = json.loads(ledger.read_bytes())['attempts']
+    assert rows[pending.name] == json.loads(before)['attempts'][pending.name]
+    assert rows[bound.name]['used'] == other['cores']
+
+
 def row(m, job='123', cores=None):
     return f"{job}|{m['attempt_id']}|fixture|RUNNING|{cores or m['cores']}|00:01|fixture\n"
 
