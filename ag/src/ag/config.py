@@ -685,7 +685,9 @@ def unmerged_clusters(cfg):
 
 
 _SSH_IDENTITIES = {}
-_DYNAMIC_SSH_CONFIG = re.compile(rb'^\s*(?:include|match|canonicalizehostname)(?=[\s=]|$)', re.I | re.M)
+_DYNAMIC_SSH_CONFIG = re.compile(rb'\s*["\']?(?:include|match|canonicaldomains|canonicalize)', re.I)
+_CANONICALIZATION_OFF = re.compile(
+    rb'[ \t]*canonicalizehostname(?:[ \t]*=[ \t]*|[ \t]+)(?:no|"no")[ \t]*\r?', re.I)
 
 
 def _ssh_config_stamp(info):
@@ -702,7 +704,10 @@ def _ssh_config_snapshot(path):
         data = handle.read()
         if _ssh_config_stamp(os.fstat(fd)) != stamp:
             raise OSError('SSH config changed during read')
-    cacheable = not _DYNAMIC_SSH_CONFIG.search(data)
+    # Both monitor projection and admission reuse require every stanza to be
+    # static. Split only on LF so an embedded CR cannot hide a trailing token.
+    cacheable = all(not _DYNAMIC_SSH_CONFIG.match(line) or _CANONICALIZATION_OFF.fullmatch(line)
+                    for line in data.split(b'\n'))
     return resolved, (*stamp, sha256(data).digest()), cacheable
 
 

@@ -188,6 +188,16 @@ def _project(cfg, path, record, entry, duplicate):
     return result
 
 
+def _verification(reason, sampled_at):
+    if reason is None:
+        state = 'verified'
+    elif reason in ('account_unverified', 'account_mismatch', 'stale'):
+        state = reason
+    else:
+        state = 'unavailable'
+    return dict(verification_state=state, reason=reason, sampled_at=sampled_at)
+
+
 def progress(cfg, name):
     """Read each relevant entry once. A missing cache alone never queues the whole study."""
     root = study.locate(cfg, name)
@@ -210,8 +220,11 @@ def progress(cfg, name):
             counts[record[2]] += 1
 
     now, entries, rows = time.time(), {}, []
+    unverified_ids, unverified_clusters = [], {}
     for path, record in local.items():
         if record is None:
+            # Neither a terminal state nor a cluster can be inferred safely.
+            unverified_ids.append(path.name)
             rows.append(dict(attempt_id=path.name, local_state=None, job_id=None,
                              monitor=dict(source=None, sampled_at=None, scheduler_state=None,
                                           reason='invalid_local_record', needs_status=False)))
@@ -223,6 +236,21 @@ def progress(cfg, name):
         entry = entries[cluster]
         if config.scheduler_kind(link_health._entries(cfg).get(cluster, {})) != manifest.get('scheduler', 'pbs'):
             entry = _Entry(reason='configuration')
-        rows.append(_project(cfg, path, record, entry, counts[job] > 1))
+        row = _project(cfg, path, record, entry, counts[job] > 1)
+        rows.append(row)
+        view = row['monitor']
+        if row['local_state'] in ('finished', 'fetched') or view['reason'] == 'not_submitted':
+            continue
+        if entry.reason:
+            # A local exception can require status even when the cluster
+            # cannot be verified. Keep those IDs out of the second list.
+            unverified_clusters[cluster] = entries[cluster].reason or entry.reason
+            if not view['needs_status']:
+                unverified_ids.append(path.name)
+
+    clusters = {name: _verification(unverified_clusters.get(name, entry.reason), entry.sampled_at)
+                for name, entry in entries.items()}
     return dict(study_id=root.name, attempts=rows,
-                status_ids=[row['attempt_id'] for row in rows if row['monitor']['needs_status']])
+                status_ids=[row['attempt_id'] for row in rows if row['monitor']['needs_status']],
+                unverified_ids=unverified_ids, monitor_clusters=clusters,
+                all_verified=not unverified_ids and not unverified_clusters)
