@@ -1,9 +1,7 @@
 """Inject only at local evidence boundaries. All scheduler responses are synthetic."""
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import json
 import os
-from pathlib import Path
 
 import pytest
 
@@ -19,47 +17,41 @@ from test_t267_writer_scan import append_writer, finish_writer, writers_for
 
 
 @pytest.fixture
-def sample(multi, tmp_path, monkeypatch, identity):
+def ledger_case(multi, tmp_path):
     path, manifest = prepare(multi, tmp_path)
     entry = config.select_cluster(multi, 'batch')
     budget.write(entry, dict(cluster='batch', attempts={}))
     group = writers_for(path.parent.parent)
     append_writer(group, path.parent.parent, 1, action='submit', ids=[path.name])
+    return entry, group, path, manifest
+
+
+def test_sampling_skips_ledger_and_writer_history(shared, tmp_path, identity, monkeypatch):
+    path, placed = reserve(shared, tmp_path, job='123', cores=8)
+    missing, _ = reserve(shared, tmp_path, job='456', cores=8)
+    state.write(path, 'finished')
+    entry = config.select_cluster(shared, 'batch')
+    entry.update(expires='2000-01-01')
+    entry['resources']['max_committed_cores'] = 16
     fake = SlurmFake(entry)
-    clock = Clock(monkeypatch)
-    schedule = monitor.Sampling(30)
-    rounds, waits, publications = [], [], []
-    read, publish = budget.shared_ledgers, monitor.publish
+    fake.queue = Result(stdout=row(placed) + '789|external|fixture|PENDING|10|00:01|trial\n')
 
-    def counted(*args, **kwargs):
-        rounds.append(clock.tick)
-        return read(*args, **kwargs)
+    def forbidden(*args, **kwargs):
+        pytest.fail('monitor touched historical accounting')
 
-    def sleep(delay):
-        assert records._CAPTURE_READS.get() is None
-        with (Path(entry['_config_dir']) / 'submit.lock').open('a') as mutex:
-            fcntl.flock(mutex.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with records.machine_lock(create=False):
-            with disk.manual_writers(group.name) as store:
-                with os.fdopen(store.open(f'{1:032x}.claim.json', os.O_RDONLY), 'rb') as handle:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        waits.append(delay)
-        clock.advance(delay)
-
-    def publishing(root, value):
-        publications.append(value)
-        publish(root, value)
-
-    monkeypatch.setattr(monitor.time, 'sleep', sleep)
-    monkeypatch.setattr(budget, 'shared_ledgers', counted)
-    monkeypatch.setattr(monitor, 'publish', publishing)
-
-    def run():
-        result = monitor.sample(entry, fake, 30, schedule=schedule)
-        assert publications.pop() is result and not publications
-        return result
-
-    return run, rounds, waits, fake, group, path, manifest, clock
+    for name in ('shared_ledgers', 'shared_unobserved_cores', 'ledger_path', 'read'):
+        monkeypatch.setattr(budget, name, forbidden)
+    monkeypatch.setattr(records, 'registered_submission_paths', forbidden)
+    monkeypatch.setattr(disk, 'manual_writers', forbidden)
+    snapshot = monitor.sample(entry, fake, 30)
+    assert snapshot['ok'] and snapshot['account_sha256']
+    assert snapshot['cluster']['budget'] is None and snapshot['cluster']['expiry_warning']
+    own = snapshot['own']
+    assert (own['cores_running'], own['cores_queued'], own['cores_in_use'], own['committed_cap']) == (8, 10, 18, 16)
+    assert (own['jobs'][0]['study'], own['jobs'][0]['attempt']) == ('water', path.name)
+    assert {(w['kind'], w['attempt']) for w in snapshot['warnings']} == {
+        ('absent-from-scheduler', missing.name), ('scheduler-residue', path.name), ('over-cap', None)}
+    assert fake.operations() == ['monitor_probes']
 
 
 def inject(monkeypatch, at, action):
@@ -83,96 +75,71 @@ def inject(monkeypatch, at, action):
 
 
 @pytest.mark.parametrize('at', ['decode', 'verify'])
-def test_valid_append_recovers_before_one_probe(sample, monkeypatch, at):
-    run, rounds, waits, fake, group, path, _, _ = sample
+def test_ledger_detects_valid_appends(ledger_case, monkeypatch, at):
+    entry, group, path, _ = ledger_case
     root = path.parent.parent
     open_id = append_writer(group, root, 2, end=None)
 
     def change():
-        if len(rounds) == 1 and not (group / (open_id + '.complete.json')).exists():
+        if number == 1 and not (group / (open_id + '.complete.json')).exists():
             finish_writer(group, open_id, (group / (open_id + '.claim.json')).read_bytes())
-        elif len(rounds) == 2 and not (group / f'{3:032x}.claim.json').exists():
+        elif number == 2 and not (group / f'{3:032x}.claim.json').exists():
             append_writer(group, root, 3)
 
     inject(monkeypatch, at, change)
-    snapshot = run()
-    assert snapshot['ok'], snapshot['error']
-    assert len(rounds) == 3 and waits == [0.1, 0.3]
-    assert fake.operations() == ['monitor_probes']
+    for number in (1, 2):
+        with pytest.raises(budget.ReadConflict):
+            budget.shared_ledgers(entry, monitor=True)
+    assert budget.shared_ledgers(entry, monitor=True) == budget.shared_ledgers(entry)
 
 
-def test_reservation_published_after_old_ledger_is_counted(sample, monkeypatch):
-    run, rounds, waits, fake, _, path, manifest, _ = sample
+def test_reservation_published_after_old_ledger_is_counted(ledger_case, monkeypatch):
+    entry, _, path, manifest = ledger_case
     original = records.registered_submission_paths
-    held = []
-    unobserved = budget.shared_unobserved_cores
 
     def writing(*args, **kwargs):
         if not (path / '.submit-claim').exists():
             locks.claim(path / '.submit-claim')
-            budget.reserve(fake.cfg, manifest, dict(cluster='batch', attempts={}))
+            budget.reserve(entry, manifest, dict(cluster='batch', attempts={}))
             state.write(path, 'submitting')
             state.write(path, 'unknown')
         return original(*args, **kwargs)
 
-    def count(*args, **kwargs):
-        held.append(unobserved(*args, **kwargs))
-        return held[-1]
     monkeypatch.setattr(records, 'registered_submission_paths', writing)
-    monkeypatch.setattr(budget, 'shared_unobserved_cores', count)
-    snapshot = run()
-    assert snapshot['ok'], snapshot['error']
-    assert len(rounds) == 2 and waits == [0.1] and held == [manifest['cores']]
-    assert fake.operations() == ['monitor_probes']
+    with pytest.raises(budget.ReadConflict):
+        budget.shared_ledgers(entry, monitor=True)
+    live = budget.shared_ledgers(entry)
+    assert budget.shared_unobserved_cores(entry, [], live) == manifest['cores']
 
 
-@pytest.mark.parametrize('kind', ['continuous', 'second_corrupt', 'probe_error', 'deadline', 'late_wakeup'])
-def test_limit_retains_old_generation_and_one_failure(sample, monkeypatch, kind, caplog):
-    run, rounds, waits, fake, group, path, _, clock = sample
+def test_probe_error_retains_old_generation_and_one_failure(ledger_case, monkeypatch, identity):
+    entry, group, _, _ = ledger_case
+    fake = SlurmFake(entry)
+    Clock(monkeypatch)
+    schedule = monitor.Sampling(30)
     fake.queue = Result(stdout='798|other|fixture|PENDING|4|00:01|fixture\n')
-    first = run()
+    first = monitor.sample(entry, fake, 30, schedule=schedule)
     assert first['ok']
     fake.calls.clear()
-    fake.queue = Result(255) if kind == 'probe_error' else Result()
-    history = monitor.cache_dir(fake.cfg) / 'history.jsonl'
-    rounds.clear()
-    if kind == 'late_wakeup':
-        nap = monitor.time.sleep
-
-        def wake_late(delay):
-            nap(delay)
-            clock.advance(6)
-        monkeypatch.setattr(monitor.time, 'sleep', wake_late)
-
-    def append():
-        if kind == 'deadline':
-            clock.advance(6)
-        if kind == 'second_corrupt' and len(rounds) == 2:
-            (group / f'{9:032x}.claim.json').write_bytes(b'{{')
-        elif kind != 'probe_error' or len(rounds) == 1:
-            append_writer(group, path.parent.parent, len(rounds) + 2)
-
-    with monkeypatch.context() as patch:
-        inject(patch, 'verify', append)
-        with caplog.at_level('DEBUG', logger='ag.monitor'):
-            value = run()
+    fake.queue = Result(255)
+    history = monitor.cache_dir(entry) / 'history.jsonl'
+    value = monitor.sample(entry, fake, 30, schedule=schedule)
     assert not value['ok'] and value['last_ok_at'] == first['last_ok_at']
     assert value['own']['jobs'] == first['own']['jobs']
     assert value['sampling']['consecutive_failures'] == 1 and len(history.read_text().splitlines()) == 2
-    assert fake.operations() == (['monitor_probes'] if kind == 'probe_error' else [])
-    assert waits == {'continuous': [0.1, 0.3], 'deadline': []}.get(kind, [0.1])
-    assert len(rounds) == {'continuous': 3, 'deadline': 1, 'late_wakeup': 1}.get(kind, 2)
-    if kind == 'continuous':
-        assert 'rounds=3 read_ms=0.0 wait_ms=400.0' in caplog.text
-        assert run()['sampling']['consecutive_failures'] == 0
-        assert fake.operations() == ['monitor_probes']
+    assert fake.operations() == ['monitor_probes']
+    fake.queue = Result()
+    (group / f'{9:032x}.claim.json').write_bytes(b'{{')
+    assert monitor.sample(entry, fake, 30, schedule=schedule)['sampling']['consecutive_failures'] == 0
+    with pytest.raises(ValueError):
+        budget.shared_ledgers(entry)
 
 
 @pytest.mark.parametrize('damage', [
     'timestamp', 'orphan', 'wrong_root', 'bad_pair', 'rewrite', 'rename',
     'delete', 'linked', 'release', 'permissions', 'replace_group', 'broken_json'])
-def test_append_must_be_the_only_change(sample, monkeypatch, damage, tmp_path):
-    run, rounds, waits, fake, group, path, _, _ = sample
+def test_append_must_be_the_only_change(ledger_case, monkeypatch, damage, tmp_path):
+    entry, group, path, _ = ledger_case
 
     def damage_group():
         claim = group / f'{1:032x}.claim.json'
@@ -207,17 +174,18 @@ def test_append_must_be_the_only_change(sample, monkeypatch, damage, tmp_path):
             (group / (added + '.complete.json')).write_bytes(b'{}')
 
     inject(monkeypatch, 'verify', damage_group)
-    assert not run()['ok']
-    assert len(rounds) == 1 and waits == fake.operations() == []
+    with pytest.raises(ValueError) as error:
+        budget.shared_ledgers(entry, monitor=True)
+    assert not isinstance(error.value, budget.ReadConflict)
 
 
 @pytest.mark.parametrize('change', [
     'stable', 'same', 'unrelated', 'bad_hash', 'bad_ledger', 'wrong_entry', 'in_place',
     'tampered_input', 'replaced_parent', 'not_monitor', 'rewritten_old', 'invalid_mode'])
-def test_missing_reservation_never_waits_for_repair(sample, monkeypatch, change, tmp_path):
-    run, rounds, waits, fake, _, path, manifest, _ = sample
+def test_missing_reservation_never_waits_for_repair(ledger_case, monkeypatch, change, tmp_path):
+    entry, _, path, manifest = ledger_case
     original = records.registered_submission_paths
-    ledger = budget.ledger_path(fake.cfg)
+    ledger = budget.ledger_path(entry)
     original_bytes = ledger.read_bytes()
     written = []
 
@@ -257,39 +225,39 @@ def test_missing_reservation_never_waits_for_repair(sample, monkeypatch, change,
         return original(entry, **kwargs)
 
     monkeypatch.setattr(records, 'registered_submission_paths', publish)
-    with autonomy.manual_write_guard(fake.cfg, 'water', action='submit', attempt_ids=[path.name]):
+    with autonomy.manual_write_guard(entry, 'water', action='submit', attempt_ids=[path.name]):
         if change == 'not_monitor':
             with pytest.raises(ValueError, match='claimed Attempt missing'):
-                budget.shared_ledgers(fake.cfg)
+                budget.shared_ledgers(entry)
         else:
-            assert not run()['ok']
-    assert len(rounds) == 1 and waits == fake.operations() == [] and written == [ledger.read_bytes()]
+            with pytest.raises(ValueError) as error:
+                budget.shared_ledgers(entry, monitor=True)
+            assert not isinstance(error.value, budget.ReadConflict)
+    assert written == [ledger.read_bytes()]
 
 
 def test_overtaken_inventory_is_not_a_deletion(shared, tmp_path, identity, monkeypatch):
     path, _ = prepare(shared, tmp_path)
     group = writers_for(path.parent.parent)
-    samplers = [SlurmFake(config.select_cluster(shared, name)) for name in ('batch', 'trial')]
-    for fake in samplers:
-        budget.write(fake.cfg, dict(cluster=fake.cfg['_cluster'], attempts={}))
+    entries = [config.select_cluster(shared, name) for name in ('batch', 'trial')]
+    for entry in entries:
+        budget.write(entry, dict(cluster=entry['_cluster'], attempts={}))
     records.registered_submission_paths(shared)
-    stamp, waits, results = records._writer_group_stamp, [], []
+    stamp, results = records._writer_group_stamp, []
 
     def pause_after_inventory(fd):
         old = stamp(fd)
         if not results:
             results.append(None)
             append_writer(group, path.parent.parent, 1)
-            peer = samplers[1]
             with ThreadPoolExecutor(1) as pool:
-                results[0] = pool.submit(monitor.sample, peer.cfg, peer, 30).result(timeout=10)
+                results[0] = pool.submit(budget.shared_ledgers, entries[1], monitor=True).result(timeout=10)
         return old
 
     monkeypatch.setattr(records, '_writer_group_stamp', pause_after_inventory)
-    monkeypatch.setattr(monitor.time, 'sleep', waits.append)
-    result = monitor.sample(samplers[0].cfg, samplers[0], 30)
-    assert results[0]['ok'] and result['ok'] and waits == [0.1]
-    assert all(fake.operations() == ['monitor_probes'] for fake in samplers)
+    with pytest.raises(budget.ReadConflict):
+        budget.shared_ledgers(entries[0], monitor=True)
+    assert results == [budget.shared_ledgers(entries[0], monitor=True)]
     for file in group.glob(f'{1:032x}.*'):
         file.unlink()
     with pytest.raises(ValueError, match='disappeared'):
@@ -308,7 +276,7 @@ def test_group_budget_shared_across_peers_studies_and_conflicts(shared, tmp_path
     root = study.locate(shared, 'peer')
     group = writers_for(root)
     append_writer(group, root, 1)
-    calls, waits = [], []
+    calls = []
     registered = records.registered_submission_paths
 
     def change(cfg, **kwargs):
@@ -326,15 +294,18 @@ def test_group_budget_shared_across_peers_studies_and_conflicts(shared, tmp_path
     fake.queue = Result(stdout=row(placed) + '456|external|fixture|PENDING|10|00:01|trial\n')
     with monkeypatch.context() as patch:
         patch.setattr(records, 'registered_submission_paths', change)
-        patch.setattr(monitor.time, 'sleep', waits.append)
         inject(patch, 'verify', append)
         result = monitor.sample(entry, fake, 30)
-    assert result['ok'] and waits == [0.1, 0.3]
+        assert result['ok'] and calls == []
+        for _ in range(2):
+            with pytest.raises(budget.ReadConflict):
+                budget.shared_ledgers(entry, monitor=True)
+        budget.shared_ledgers(entry, monitor=True)
     assert calls == ['batch', 'batch', 'trial', 'batch', 'trial']
     assert result['own']['committed_cap'] == 32 and result['own']['max_queued_cores'] == 12
     assert result['own']['cores_running'] == 8 and result['own']['cores_queued'] == 10
     assert fake.operations() == ['monitor_probes']
-    assert any(w['kind'] == 'over-cap' and '16' in w['detail'] for w in result['warnings'])
+    assert not any(w['kind'] == 'over-cap' for w in result['warnings'])
     live = budget.shared_ledgers(entry)
     assert live == budget.shared_ledgers(entry, full=True)
     assert budget.shared_unobserved_cores(entry, [{'job_id': '123', 'name': placed['attempt_id']}], live) == 16
@@ -343,12 +314,13 @@ def test_group_budget_shared_across_peers_studies_and_conflicts(shared, tmp_path
 
 
 @pytest.mark.parametrize('encoding', ['utf-8-sig', 'utf-16', 'utf-32'])
-def test_monitor_and_normal_budget_reject_other_encodings(sample, encoding):
-    run, rounds, waits, fake, *_ = sample
-    path = budget.ledger_path(fake.cfg)
+def test_budget_rejects_other_encodings_without_blocking_monitor(ledger_case, identity, encoding):
+    entry, *_ = ledger_case
+    path = budget.ledger_path(entry)
     raw = path.read_text().encode(encoding)
     path.write_bytes(raw)
-    with pytest.raises(ValueError):
-        budget.read(fake.cfg)
-    assert not run()['ok']
-    assert len(rounds) == 1 and waits == fake.operations() == [] and path.read_bytes() == raw
+    for guarded in (False, True):
+        with pytest.raises(ValueError):
+            budget.read(entry, monitor=guarded)
+    assert monitor.sample(entry, SlurmFake(entry), 30)['ok']
+    assert path.read_bytes() == raw

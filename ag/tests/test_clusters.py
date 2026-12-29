@@ -292,10 +292,18 @@ def test_failed_slurm_sample_keeps_last_storage_with_null_budget(monitored, fail
     else:
         budget.ledger_path(selected).write_text('null')
     result = monitor.sample(selected, fake)
-    assert not result['ok'] and result['error']
-    assert result['last_ok_at'] == previous['last_ok_at']
-    assert result['cluster'] == previous['cluster']
-    assert fake.operations() == (['monitor_probes'] if failure == 'scheduler' else [])
+    assert fake.operations() == ['monitor_probes']
+    assert result['cluster']['budget'] is None
+    if failure == 'scheduler':
+        assert not result['ok'] and result['error']
+        assert result['last_ok_at'] == previous['last_ok_at']
+        assert result['cluster'] == previous['cluster']
+    else:
+        assert result['ok'] and result['error'] is None
+        assert result['cluster']['storage_kib'] == previous['cluster']['storage_kib']
+        with pytest.raises(ValueError):
+            budget.read(selected)
+        assert budget.ledger_path(selected).read_text() == 'null'
 
 
 @pytest.mark.parametrize('old_cache', [False, True])

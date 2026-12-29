@@ -304,27 +304,42 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
     return held
 
 
+def _account_result(rows, result, source):
+    failed = 'occupied_queue_error' in result
+    if failed and source == 'scheduler':
+        result['occupied_queue_diagnostic'] = dict(stage='scheduler_account', reason='evidence_unverified')
+    for row in rows:
+        if failed:
+            row.pop('occupied_queue_account', None)
+            if source == 'scheduler':
+                row['selectable'] = False
+        row.update(result)
+    return result
+
+
 def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None, *, shared_account=False,
-                             response=None):
+                             response=None, source=None):
+    """Monitor uses only its probe batch. Live and legacy callers also verify local holds."""
+    if source not in (None, 'scheduler', 'full'):
+        raise ValueError('Unknown PBS account source')
     servers = account_servers(cfg)
     if not servers:
-        result = {}
-        if username is not None:
-            try:
-                _check_own_allocations(jobs, username, rows)
-            except ValueError as exc:
-                result['occupied_queue_error'] = str(exc)
-                for row in rows:
-                    row.update(result)
-        return result
-    if response is None:
-        response = transport.run(remote.pbs_own_jobs())
-    if response.returncode == 255:
-        require_ok(response, 'PBS login-account query')
+        if username is None:
+            return {}
+        try:
+            _check_own_allocations(jobs, username, rows)
+            return {}
+        except ValueError as exc:
+            return _account_result(rows, dict(occupied_queue_error=str(exc)), source)
+    if source != 'scheduler':
+        if response is None:
+            response = transport.run(remote.pbs_own_jobs())
+        if response.returncode == 255:
+            require_ok(response, 'PBS login-account query')
     notice = False
     diagnostic = None
     try:
-        if not pbs.query_stderr_ok(response):
+        if response is None or not pbs.query_stderr_ok(response):
             raise ValueError('PBS login-account query unavailable')
         if len(servers) != 1:
             raise ValueError('Conflicting PBS server identities for shared login account')
@@ -332,25 +347,28 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
         own, running, queued, live_names = _own_cores(response.stdout, jobs, username, server)
         notice = bool(response.stderr)
         _check_own_allocations(jobs, username, rows)
-        try:
-            held = _unobserved_cores(cfg, own, username, claimed, live_names,
-                                     shared_account_server=server if shared_account else None)
-        except TransportError:
-            raise
-        except (ValueError, OSError) as exc:
-            diagnostic = _reservation_diagnostic(cfg, exc)
-            raise ValueError('Shared-account local reservations could not be verified') from exc
-        result = dict(occupied_queue_account=dict(server=server, committed=running + queued + held,
-                                                  queued=queued + held))
+        proof = dict(server=server, committed=running + queued, queued=queued)
+        if source != 'scheduler':
+            try:
+                held = _unobserved_cores(cfg, own, username, claimed, live_names,
+                                         shared_account_server=server if shared_account else None)
+            except TransportError:
+                raise
+            except (ValueError, OSError) as exc:
+                diagnostic = _reservation_diagnostic(cfg, exc)
+                raise ValueError('Shared-account local reservations could not be verified') from exc
+            proof['committed'] += held
+            proof['queued'] += held
+        if source is not None:
+            proof['source'] = source
+        result = dict(occupied_queue_account=proof)
     except ValueError as exc:
         result = dict(occupied_queue_error=str(exc))
-    if diagnostic is not None:
-        result['occupied_queue_diagnostic'] = diagnostic
+        if diagnostic is not None:
+            result['occupied_queue_diagnostic'] = diagnostic
     if notice:
         result['occupied_queue_notice'] = pbs.KEX_NOTICE_DETAIL
-    for row in rows:
-        row.update(result)
-    return result
+    return _account_result(rows, result, source)
 
 
 def account_refusal(cfg, row, cores):
@@ -360,7 +378,8 @@ def account_refusal(cfg, row, cores):
     if not servers:
         return None
     proof = row.get('occupied_queue_account')
-    if (not isinstance(proof, dict) or servers != {proof.get('server')}
+    if (not isinstance(proof, dict) or proof.get('source', 'full') not in ('scheduler', 'full')
+            or servers != {proof.get('server')}
             or any(type(proof.get(k)) is not int or proof[k] < 0 for k in ('committed', 'queued'))
             or proof['queued'] > proof['committed']):
         return 'Complete PBS login-account usage is unverified'
@@ -712,7 +731,10 @@ def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account
         raise ValueError('Unexpected diagnostics from PBS target query')
     rows = strict_nodes(text, jobs, next(iter(servers), None), username)
     account = observe_occupied_account(cfg, rows, jobs, username, transport, claimed,
-                                       shared_account=shared_account, response=sections.get('own_jobs'))
+                                       shared_account=shared_account, source='full', response=sections.get('own_jobs'))
+    proof = account.get('occupied_queue_account')
+    if proof is not None and proof.get('source') != 'full':
+        raise ValueError('PBS live check requires verified local reservations')
     if account.get('occupied_queue_notice'):
         print(account['occupied_queue_notice'], file=sys.stderr)
     return rows, account, jobs, username

@@ -251,7 +251,13 @@ def test_owner_proof_with_real_transport_diagnostics(remaining, monkeypatch, std
         submit.submit(cfg, [m['attempt_id']], fake)
         assert pbs_step_count(fake, 'own_jobs') == 3 and fake.operations().count('submit') == 1
     else:
-        assert 'occupied_queue_account' not in proof and 'occupied_queue_error' in proof
+        if stdout == 'local-error':
+            # Scheduler evidence remains valid. Only live admission verifies local reservations.
+            assert proof['occupied_queue_account'] == dict(server='fixture', committed=112, queued=0,
+                                                            source='scheduler')
+            assert 'occupied_queue_error' not in proof
+        else:
+            assert 'occupied_queue_account' not in proof and 'occupied_queue_error' in proof
         assert bool(proof.get('occupied_queue_notice')) is (stdout == 'local-error')
         m = attempt.prepare(cfg, **(args | dict(node_fraction='1/4')))
         with pytest.raises(ValueError, match='reservations' if stdout == 'local-error' else 'login-account'):
