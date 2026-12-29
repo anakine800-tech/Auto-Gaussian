@@ -12,7 +12,8 @@ from test_core import Fake, allow, cfg  # noqa: F401
 from test_node_targeting import nodes, queue_site, snapshot, targeted  # noqa: F401
 from test_pbs_retirement import EMPTY, historical  # noqa: F401
 from test_slurm import multi, prepare  # noqa: F401
-from test_t229_directory_identity import mounts  # noqa: F401
+from test_t229_directory_identity import legacy_prepare, mounts  # noqa: F401
+from test_t263_pbs_history_review import separate_synthetic_writes  # noqa: F401
 
 
 @pytest.fixture
@@ -106,13 +107,18 @@ def test_pbs_guard_reuses_only_original_sealed_claim(multi, tmp_path, mounts, ac
     root = Path(multi['local']['studies_root']) / 'water'
     devices[root] = 1
     path, _ = prepare(multi, tmp_path, cluster='default')
+    legacy_prepare(multi, root)
     original = Path.home() / '.config/ag/manual-writers' / records.study_identity(root)['study_key']
     before = {member: member.read_bytes() for member in original.iterdir()}
     devices[root] = 0
     with autonomy.manual_write_guard(multi, root.name, action=action, attempt_ids=[path.name]) as registered:
         assert state.read(path)['state'] == 'prepared'
         assert not (original / (registered['writer_id'] + '.complete.json')).exists()
-    assert (original / (registered['writer_id'] + '.complete.json')).is_file()
+    if action == 'submit':
+        assert (original / (registered['writer_id'] + '.complete.json')).is_file()
+        assert (original / (registered['writer_id'] + '.claim.json')).is_file()
+    else:
+        assert set(original.iterdir()) == set(before)
     assert all(member.read_bytes() == raw for member, raw in before.items())
 
 
@@ -124,6 +130,7 @@ def test_pbs_guard_still_rejects_invalid_original_claim(multi, tmp_path, mounts,
     if damage == 'unsealed':
         digests[root] = None
     path, _ = prepare(multi, tmp_path, cluster='default')
+    legacy_prepare(multi, root)
     bucket = Path.home() / '.config/ag/manual-writers' / records.study_identity(root)['study_key']
     completion, = bucket.glob('*.complete.json')
     if damage == 'unclosed':

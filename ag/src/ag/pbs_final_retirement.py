@@ -224,7 +224,8 @@ def review(cfg, key, *, seal=None, quote=None):
     _fresh(started)
     if seal is not None:
         _require(seal == digest, 'Reviewed final retirement digest differs from fresh evidence')
-        with records.machine_lock(create=False):
+        from ag.locks import study_operations
+        with study_operations([group['study_path']], independent=True), records.machine_lock(create=False):
             reads.verify()
             _fresh(started)
             body = disk.encode(dict(schema=SCHEMA, proposal=proposal, proposal_sha256=digest,

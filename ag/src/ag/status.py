@@ -910,7 +910,11 @@ def check_slurm(cfg, path, transport, m, *, publication, reconcile_unknown, pref
             # The exact binding must precede settlement. No remote reads follow.
             with publish():
                 pass
-        budget.settle(cfg, m, row['elapsed'], job_id=submission.qualified(m, job), publication=publication)
+        # Direct owner/reconciliation callers also need the operation lock
+        # before settlement takes submission_lock and calls the publication guard.
+        from ag.locks import study_operation
+        with study_operation(cfg, path.parent.parent.name):
+            budget.settle(cfg, m, row['elapsed'], job_id=submission.qualified(m, job), publication=publication)
         target = 'fetched' if current['state'] == 'fetched' else 'finished'
         with publish(check_deadline=False):
             return state.write(path, target, exit_status=row['exit_code'], completion_source='sacct',

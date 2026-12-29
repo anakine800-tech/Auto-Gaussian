@@ -12,6 +12,7 @@ from test_core import Fake, allow, cfg, prepared
 from test_local_review_writes import evidence
 from test_mode_review import study, synthetic_log
 from test_t216_reservation_audit import snapshot
+from test_t229_directory_identity import legacy_prepare
 
 
 def export(root, aid, *options):
@@ -22,7 +23,7 @@ def reviews():
     return Path.home() / '.local/state/ag-offline/mode-reviews'
 
 
-@pytest.mark.parametrize('destination', ['study', 'offline'])
+@pytest.mark.parametrize('destination', ['study', 'legacy-study', 'offline'])
 def test_seven_exports_and_unobserved_pbs_job(cfg, prepared, tmp_path, monkeypatch, capsys, destination):
     path, manifest = prepared
     source = tmp_path / 'acceptance-studies' / path.parent.parent.name
@@ -39,13 +40,16 @@ def test_seven_exports_and_unobserved_pbs_job(cfg, prepared, tmp_path, monkeypat
     assert unobserved() == manifest['cores']
     machine = Path.home() / '.config/ag'
     writer_registry = machine / 'manual-writers'
+    if destination == 'legacy-study':
+        legacy_prepare(dict(local=dict(studies_root=str(source.parent))), source)
+        assert unobserved() == manifest['cores']
     baseline = snapshot(machine)
     production = snapshot(path.parent.parent)
     source_before = snapshot(source)
-    old_groups = set(writer_registry.iterdir())
+    old_writers = snapshot(writer_registry)
     receipts = set()
     for i in range(7):
-        options = ['--out', f'analyses/review-{i}.json'] if destination == 'study' else ['--offline']
+        options = ['--offline'] if destination == 'offline' else ['--out', f'analyses/review-{i}.json']
         assert export(source, path.name, *options) == 0
         result = json.loads(capsys.readouterr().out)
         if destination == 'offline':
@@ -53,13 +57,13 @@ def test_seven_exports_and_unobserved_pbs_job(cfg, prepared, tmp_path, monkeypat
             assert directory.parent == reviews() and directory not in receipts
             receipts.add(directory)
     assert snapshot(path.parent.parent) == production
+    assert snapshot(writer_registry) == old_writers
     if destination == 'offline':
         assert len(receipts) == 7 and snapshot(source) == source_before and snapshot(machine) == baseline
     else:
-        new_group, = set(writer_registry.iterdir()) - old_groups
-        assert len(list(new_group.glob('*.claim.json'))) == len(list(new_group.glob('*.complete.json'))) == 7
+        assert len(list((source / 'analyses').glob('review-*.json'))) == 7
     source.parent.rename(source.parent.with_name('moved-studies'))
-    if destination == 'offline':
+    if destination != 'legacy-study':
         assert unobserved() == manifest['cores']
         for directory in receipts:
             assert json.loads((directory / 'registration.json').read_bytes())['source_study'] == str(source)

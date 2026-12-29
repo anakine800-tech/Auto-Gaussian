@@ -20,7 +20,7 @@ import subprocess
 import sys
 from uuid import UUID, uuid4
 
-from ag import __version__, study
+from ag import __version__, locks, study
 from ag import _autonomy_store as disk
 
 RUN_SECONDS = 60 * 60
@@ -893,7 +893,7 @@ def public(snapshot):
 
 def initialize(cfg, name):
     from ag.autonomy_submission import machine_lock
-    with machine_lock():
+    with locks.study_operation(cfg, name, independent=True), machine_lock():
         _require_no_manual_writer(cfg, name)
         with disk.locked(cfg, name, write=True, initialize=True) as store:
             return public(store.commit(None, 'init', now(), {}, apply))
@@ -920,10 +920,8 @@ def confirm(cfg, name, plan_id, plan_sha256, quote):
 
 
 def begin(cfg, name, plan_id, quote):
-    # The same machine lock surrounds manual prepare/submit. It closes the
-    # gap where a new round could begin just after a manual-write guard checked.
     from ag.autonomy_submission import machine_lock
-    with machine_lock():
+    with locks.study_operation(cfg, name, independent=True), machine_lock():
         _require_no_manual_writer(cfg, name)
         with disk.locked(cfg, name, write=True) as store:
             snapshot, _ = load(store)
@@ -936,7 +934,7 @@ def start(cfg, name, plan_id, owner_name, *, takeover_reason=None, recover=False
     if type(observe_only) is not bool:
         raise ValueError('observe_only must be a boolean')
     from ag.autonomy_submission import machine_lock
-    with machine_lock():
+    with locks.study_operation(cfg, name, independent=True), machine_lock():
         _require_no_manual_writer(cfg, name)
         return _start(cfg, name, plan_id, owner_name, takeover_reason=takeover_reason,
                       recover=recover, observe_only=observe_only, holder_pid=holder_pid)
@@ -1015,10 +1013,11 @@ def change(cfg, name, op, run_id, token, **fields):
     if op not in ('update', 'resume', 'finish', 'end', 'count', 'recover'):
         raise ValueError('Invalid run operation')
     from ag.autonomy_submission import machine_lock
-    with machine_lock() if op == 'resume' else nullcontext():
-        if op == 'resume':
+    if op == 'resume':
+        with locks.study_operation(cfg, name, independent=True), machine_lock():
             _require_no_manual_writer(cfg, name)
-        return _change(cfg, name, op, run_id, token, **fields)
+            return _change(cfg, name, op, run_id, token, **fields)
+    return _change(cfg, name, op, run_id, token, **fields)
 
 
 def _process_start(pid):
@@ -1154,7 +1153,8 @@ def resolve_attempt(cfg, name, attempt_id, quote):
     with disk.locked(cfg, name) as store:
         snapshot, _ = load(store)
     prepared = autonomy_submission.prepare_resolution_evidence(cfg, snapshot['state'], attempt_id)
-    with autonomy_submission.machine_lock(), disk.locked(cfg, name, write=True) as store:
+    with (locks.study_operation(cfg, name), autonomy_submission.machine_lock(),
+          disk.locked(cfg, name, write=True) as store):
         snapshot, _ = load(store)
         data = autonomy_submission.verify_resolution_evidence(cfg, snapshot['state'], prepared)
         store.verify_lock()
@@ -1203,7 +1203,8 @@ def reconcile_unknown(cfg, name, attempt_id, run_id, token, plan_sha256, *, tran
         check_owner()
         object_refused(cfg, name, run_id, token, saved['object_id'], str(exc), unknown_attempt=attempt_id)
         return dict(attempt_id=attempt_id, status='unknown_pending_reconcile', reason=str(exc))
-    with autonomy_submission.machine_lock(), disk.locked(cfg, name, write=True) as store:
+    with (locks.study_operation(cfg, name), autonomy_submission.machine_lock(),
+          disk.locked(cfg, name, write=True) as store):
         snapshot, _ = load(store)
         current = snapshot['state']
         at, actual_versions = now(), versions()
@@ -1482,15 +1483,12 @@ def object_refused(cfg, name, run_id, token, object_id, reason, *, unknown_attem
 @contextmanager
 def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_cluster=None,
                        review_attempt_ids=None):
-    """Register a manual operation without holding a study/machine mutex over IO.
+    """Serialize an operation, retaining durable evidence for submission.
 
-    A paused round admits manual writes only without a live 90-minute lease.
-    The durable claim excludes begin/start/resume until completion or an
-    explicit human release of an abandoned writer registration.
-    An individual claim lock distinguishes concurrent legacy manual work from a
-    crashed writer; an abandoned or damaged claim is never silently cleared.
+    Untargeted v1 and pre-target prepare registrations remain available for
+    legacy callers. Production prepare supplies the configured cluster, and
+    local reviews supply their targets (possibly empty).
     """
-    from ag.autonomy_submission import machine_lock, study_identity, _publish_study_record, _guard_writer_records
     if action is not None:
         if review_attempt_ids is not None:
             raise ValueError('Local review targets cannot replace manual action targets')
@@ -1502,73 +1500,83 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
     elif attempt_ids is not None:
         raise ValueError('Manual writer Attempt IDs require an action')
     elif review_attempt_ids is not None:
-        # Keep legacy review claims in their original schema. These targets
-        # are used only to check the local operation at entry and exit.
         review_attempt_ids = tuple(review_attempt_ids)
+    persistent = action == 'submit' or (action in (None, 'prepare') and prepare_cluster is None
+                                        and review_attempt_ids is None)
+    with locks.study_operation(cfg, name) as root:
+        if action == 'prepare' and not persistent:
+            from ag.autonomy_submission import ensure_machine_mutex
+            ensure_machine_mutex()
+        with _manual_writer(cfg, name, root, action, attempt_ids, prepare_cluster,
+                            review_attempt_ids, persistent=persistent) as owner:
+            yield owner
+
+
+@contextmanager
+def _manual_writer(cfg, name, root, action, attempt_ids, prepare_cluster, review_attempt_ids, *, persistent):
+    from ag.autonomy_submission import machine_lock, study_identity, _publish_study_record, _guard_writer_records
+
+    def remount_eligible():
+        from ag.attempt import read_manifest
+        from ag.config import for_manifest, scheduler_kind, select_cluster
+
+        # Before the Attempt exists, only its configured target can bind
+        # prepare. Each drifted claim still needs its own seal and completion.
+        if action == 'prepare':
+            return (not attempt_ids and prepare_cluster is not None
+                    and scheduler_kind(select_cluster(cfg, prepare_cluster)) in ('pbs', 'slurm'))
+        targets = attempt_ids if action is not None else review_attempt_ids
+        if not targets:
+            return False
+        manifests = (read_manifest(root / 'attempts' / study.identifier(value)) for value in targets)
+        schedulers = {scheduler_kind(for_manifest(cfg, manifest)) for manifest in manifests}
+        return schedulers in ({'pbs'}, {'slurm'})
+
+    identity = study_identity(root)
+    key = identity['study_key']
+    directory = study.local_path(root, root / 'autonomy')
+    writer_id = uuid4().hex
     writerfd = None
     try:
-        with machine_lock():
-            root = study.locate(cfg, name)
-            identity = study_identity(root)
-            from ag.pbs_final_retirement import guard_writer
-            guard_writer(identity['study_key'])
-            directory = study.local_path(root, root / 'autonomy')
-
-            def remount_eligible():
-                from ag.attempt import read_manifest
-                from ag.config import for_manifest, scheduler_kind, select_cluster
-
-                # Before the Attempt exists, only its configured target can bind
-                # prepare. Each drifted claim still needs its own seal and completion.
-                if action == 'prepare':
-                    return (not attempt_ids and prepare_cluster is not None
-                            and scheduler_kind(select_cluster(cfg, prepare_cluster)) in ('pbs', 'slurm'))
-                targets = attempt_ids if action is not None else review_attempt_ids
-                if not targets:
-                    return False
-                manifests = (read_manifest(root / 'attempts' / study.identifier(value)) for value in targets)
-                schedulers = {scheduler_kind(for_manifest(cfg, manifest)) for manifest in manifests}
-                return schedulers in ({'pbs'}, {'slurm'})
-            present = os.path.lexists(directory)
-            with disk.locked(cfg, name, write=True) if present else nullcontext() as store:
-                snapshot = load(store)[0] if store else None
-                state = snapshot['state'] if snapshot else None
-                at = number(now())
-                takeover = False
-                if state:
-                    if at < state['updated_at']:
-                        raise ValueError('Autonomy clock moved backwards')
-                    if state['phase'] not in ('ended', 'paused'):
-                        raise ValueError('Pause the active autonomous round before manual writes')
-                    lease = state['lease']
-                    if lease:
-                        if state['phase'] != 'paused' or at < lease['expires_at']:
-                            raise ValueError('A live autonomous lease excludes manual writes until 90 minutes')
-                        takeover = True
-                with disk.manual_writers(identity['study_key'], create=True) as writers:
-                    records = _guard_writer_records(writers, root, identity, remount_eligible)
+        with machine_lock() if persistent else nullcontext():
+            with disk.manual_writers(key, create=persistent) as writers:
+                records = _guard_writer_records(writers, root, identity, remount_eligible)
+                # Keep T274 originals pinned across IO. A fresh scan alone
+                # cannot detect a vanished group or a rewritten local pair.
+                pinned = {wid: (row['raw'], disk.encode(row['complete']))
+                          for wid, row in records.items() if row['claim']['study_device'] != identity['study_device']}
+                if action is not None or review_attempt_ids is not None:
+                    if any(not row['closed'] for row in records.values()):
+                        raise ValueError('An in-flight manual writer already owns the study')
+                present = os.path.lexists(directory)
+                with disk.locked(cfg, name, write=True) if present else nullcontext() as store:
+                    snapshot = load(store)[0] if store else None
+                    state = snapshot['state'] if snapshot else None
+                    at = number(now())
+                    takeover = False
+                    if state:
+                        if at < state['updated_at']:
+                            raise ValueError('Autonomy clock moved backwards')
+                        if state['phase'] not in ('ended', 'paused'):
+                            raise ValueError('Pause the active autonomous round before manual writes')
+                        lease = state['lease']
+                        if lease:
+                            if state['phase'] != 'paused' or at < lease['expires_at']:
+                                raise ValueError('A live autonomous lease excludes manual writes until 90 minutes')
+                            takeover = True
                     if state and state['phase'] != 'ended' and any(not row['closed'] for row in records.values()):
                         raise ValueError('An in-flight manual writer already owns the paused study')
-                    # A fresh scan alone misses a removed pair or a claim rewritten
-                    # to look local. Pin only completed remount evidence, allowing appends.
-                    pinned = {}
-                    if action in ('prepare', 'facts') or review_attempt_ids is not None:
-                        for key, previous in records.items():
-                            if previous['claim']['study_device'] != identity['study_device']:
-                                pinned[key] = (previous['raw'], disk.encode(previous['complete']))
-                    writer_id = uuid4().hex
-                    claim = dict(schema='ag-manual-writer/1', writer_id=writer_id,
-                                 study_path=str(root), started_at=at, **identity)
-                    if action is not None:
-                        claim.update(schema='ag-manual-writer/2', action=action,
-                                     attempt_ids=list(attempt_ids or []))
-                    raw = disk.encode(claim)
-                    filename = writer_id + '.claim.json'
-                    _publish_study_record(writers, filename, raw, root, identity)
-                    writerfd = writers.open(filename, os.O_RDONLY)
-                    fcntl.flock(writerfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    # A failed journal/state publish leaves the claim unfinished.
-                    # Its released claim lock will require explicit inspection.
+                    if persistent:
+                        claim = dict(schema='ag-manual-writer/1', writer_id=writer_id,
+                                     study_path=str(root), started_at=at, **identity)
+                        if action is not None:
+                            claim.update(schema='ag-manual-writer/2', action=action,
+                                         attempt_ids=list(attempt_ids or []))
+                        raw = disk.encode(claim)
+                        filename = writer_id + '.claim.json'
+                        _publish_study_record(writers, filename, raw, root, identity)
+                        writerfd = writers.open(filename, os.O_RDONLY)
+                        fcntl.flock(writerfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if takeover:
                         store.commit(snapshot, 'manual_takeover', at, dict(previous_lease=lease,
                             writer_id=writer_id, study_key=identity['study_key'],
@@ -1576,29 +1584,32 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
         try:
             yield dict(writer_id=writer_id, study_key=identity['study_key'], manual_takeover=takeover)
         finally:
-            with machine_lock():
+            with machine_lock() if persistent else nullcontext():
                 if study_identity(root) != identity:
                     raise ValueError('Manual writer study directory identity changed')
-                with disk.manual_writers(identity['study_key']) as writers:
-                    if writers is None:
+                with disk.manual_writers(key) as writers:
+                    if writers is None and (persistent or records):
                         raise ValueError('Manual writer registry disappeared; preserve evidence')
-                    records = _guard_writer_records(writers, root, identity, remount_eligible)
-                    for key, evidence in pinned.items():
-                        current = records.get(key)
-                        if current is None or (current['raw'], disk.encode(current['complete'])) != evidence:
+                    current = _guard_writer_records(writers, root, identity, remount_eligible)
+                    for wid, evidence in pinned.items():
+                        row = current.get(wid)
+                        if row is None or (row['raw'], disk.encode(row['complete'])) != evidence:
                             raise ValueError('Remounted manual writer evidence changed; preserve evidence')
-                    row = records.get(writer_id)
-                    named = os.stat(filename, dir_fd=writers.fd, follow_symlinks=False)
-                    held = os.fstat(writerfd)
-                    if (row is None or row['closed'] or row['raw'] != raw
-                            or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)):
-                        raise ValueError('Manual writer claim changed; preserve evidence')
-                    finished_at = number(now())
-                    if finished_at < claim['started_at']:
-                        raise ValueError('Manual writer clock moved backwards')
-                    writers.exclusive(writer_id + '.complete.json', disk.encode(dict(
-                        schema='ag-manual-writer-complete/1', writer_id=writer_id,
-                        claim_sha256=sha256(raw).hexdigest(), finished_at=finished_at)))
+                    if not persistent and any(not row['closed'] for row in current.values()):
+                        raise ValueError('An in-flight manual writer already owns the study')
+                    if persistent:
+                        row = current.get(writer_id)
+                        named = os.stat(filename, dir_fd=writers.fd, follow_symlinks=False)
+                        held = os.fstat(writerfd)
+                        if (row is None or row['closed'] or row['raw'] != raw
+                                or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)):
+                            raise ValueError('Manual writer claim changed; preserve evidence')
+                        finished_at = number(now())
+                        if finished_at < claim['started_at']:
+                            raise ValueError('Manual writer clock moved backwards')
+                        writers.exclusive(writer_id + '.complete.json', disk.encode(dict(
+                            schema='ag-manual-writer-complete/1', writer_id=writer_id,
+                            claim_sha256=sha256(raw).hexdigest(), finished_at=finished_at)))
     finally:
         if writerfd is not None:
             os.close(writerfd)
@@ -1714,7 +1725,7 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
 
 
 def _writer_history(root, identity, *, inspect_only=False):
-    """Check occupancy under machine_lock, without authorizing a new manual operation."""
+    """Check prior registrations without authorizing a new manual operation."""
     from ag.autonomy_submission import _writer_group_stamp, study_identity
     with disk.manual_writers(identity['study_key']) as store:
         if store is None:
@@ -1733,12 +1744,10 @@ def _writer_history(root, identity, *, inspect_only=False):
 
 
 def _require_no_manual_writer(cfg, name):
-    """Called under machine_lock before init/begin/start/resume obtains a lease."""
+    """Check legacy occupancy while holding the operation lock."""
     from ag.autonomy_submission import study_identity
-    from ag.pbs_final_retirement import guard_writer
     root = study.locate(cfg, name)
     identity = study_identity(root)
-    guard_writer(identity['study_key'])
     if any(not row['closed'] for row in _writer_history(root, identity).values()):
         raise ValueError('An in-flight manual writer excludes autonomous progression')
 
@@ -1776,7 +1785,7 @@ def release_writer(cfg, name, writer_id, quote):
     if not isinstance(writer_id, str) or not re.fullmatch('[0-9a-f]{32}', writer_id):
         raise ValueError('Exact manual writer ID is required')
     text(quote, 'Verbatim human writer release confirmation')
-    with machine_lock(create=False):
+    with locks.study_operations([study.locate(cfg, name)]), machine_lock(create=False):
         root = study.locate(cfg, name)
         identity = study_identity(root)
         with disk.manual_writers(identity['study_key']) as store:
@@ -1834,16 +1843,14 @@ def action_guard(cfg, name, run_id, token, *, action, plan_sha256):
 
 
 @contextmanager
-def manual_publication_guard(cfg, name):
+def manual_publication_guard(cfg, name, *, cancel=False):
     """Serialize local manual publication with autonomous observers.
 
-    Authorization remains at each caller: ordinary manual writers retain their
-    existing registration and cancel retains the Mac confirmation. Neither the
-    confirmation dialog nor remote IO belongs inside this short transaction.
+    Cancel retains the machine transaction and Mac confirmation. Neither
+    the confirmation dialog nor remote IO belongs inside this transaction.
     """
     from ag.autonomy_submission import machine_lock
-    with machine_lock():
-        root = study.locate(cfg, name)
+    with locks.study_operation(cfg, name) as root, (machine_lock() if cancel else nullcontext()):
         directory = study.local_path(root, root / 'autonomy')
         with disk.locked(cfg, name, write=True) if os.path.lexists(directory) else nullcontext() as store:
             snapshot = load(store)[0] if store else None
@@ -1870,6 +1877,11 @@ def observation_publication_guard(cfg, name, run_id, token, *, action, plan_sha2
                 raise ValueError('Observation publication accepts read actions only')
             text(token, 'Observation owner token')
             _sha256(plan_sha256, 'Expected immutable plan')
+            # A missing registration is not a first-use operation.
+            from ag.autonomy_submission import _machine_directory
+            with _machine_directory() as directory:
+                os.close(directory.open('autonomy-submit.lock', os.O_RDONLY))
+            stack.enter_context(locks.study_operation(cfg, name))
             stack.enter_context(machine_lock(create=False))
             store = stack.enter_context(disk.locked(cfg, name, write=True))
             snapshot, _ = load(store)

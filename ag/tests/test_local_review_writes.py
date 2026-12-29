@@ -91,7 +91,8 @@ def test_analysis_loses_owner_before_publication(evidence, env, monkeypatch, kin
         if loss in ('timeout', 'takeover'):
             clock[0] += 3600 if loss == 'timeout' else 5400
         if loss == 'takeover':
-            autonomy.start(cfg, root.name, plan['plan_id'], 'successor', takeover_reason='Synthetic expired lease')
+            with pytest.raises(ValueError, match='in-flight'):
+                autonomy.start(cfg, root.name, plan['plan_id'], 'successor', takeover_reason='Synthetic expired lease')
         if loss == 'finish':
             change(env, run, 'finish', reason='Synthetic finished wake')
         if loss == 'version':
@@ -102,6 +103,9 @@ def test_analysis_loses_owner_before_publication(evidence, env, monkeypatch, kin
         invoke(kind, root, path, owner)
     assert called
     no_publication(root, path)
+    if loss == 'takeover':
+        successor = autonomy.start(cfg, root.name, plan['plan_id'], 'successor', takeover_reason='Synthetic expired lease')
+        assert successor['run_id'] != run['run_id']
 
 
 @pytest.mark.parametrize('kind', ['facts', 'init', 'manifest', 'mode'])
@@ -186,6 +190,7 @@ def test_manual_analysis_registration_excludes_lease_acquisition(evidence, env, 
             autonomy.start(cfg, root.name, plan['plan_id'], 'competing-owner')
     assert hook(monkeypatch, kind, acquire) == []
     invoke(kind, root, path)
+    assert not (Path.home() / '.config/ag/manual-writers').exists()
     run = autonomy.start(cfg, root.name, plan['plan_id'], 'after-writer')
     assert run['run_id']
 
@@ -468,4 +473,55 @@ def test_cli_manual_fetch_automatic_facts_keeps_manual_publication_fence(
     assert code == 0, result
     assert checked_under_guard and result['facts']['status'] == 'written'
     assert (path / 'facts.json').is_file() and (path / 'final.xyz').is_file()
-    assert all(row['state'] == 'completed' for row in autonomy.manual_writers(cfg, root.name)['writers'])
+    assert not (Path.home() / '.config/ag/manual-writers').exists()
+
+
+def _ordinary_commands(cfg, name, source, gate, home):
+    from ag import attempt, cards, state, study, transport
+    from test_core import Fake, seed_submission
+    from test_fetch import ReadOnlyFake
+
+    assert Path.home() == home and gate.wait(10)
+    study.init(cfg, name)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, 'load_config', lambda **kw: cfg)
+        patch.setattr(cards, 'snapshot', lambda recipe: dict(name=recipe, git_commit='a' * 40,
+                                                             dirty=False, content=CARD))
+        m = attempt.prepare(cfg, study_name=name, template='gaussian', input_path=source, tier='simple',
+                            walltime='00:30:00', label='ts', method_basis='Synthetic', card='test')
+        path = attempt.find(cfg, m['attempt_id'])
+        state.write(path, 'submitting')
+        seed_submission(path)
+        patch.setattr(transport, 'SSHTransport', lambda *a, **kw: Fake(cfg))
+        assert cli.main(['status', path.name, '--json']) == 0
+        state.write(path, 'finished', exit_status=0)
+        fake = ReadOnlyFake({'water.log': synthetic_log().encode(), 'job.pbs.out': b''})
+        patch.setattr(transport, 'SSHTransport', lambda *a, **kw: fake)
+        assert cli.main(['fetch', path.name, '--json']) == 0
+        assert (path / 'facts.json').is_file()
+        facts.write_facts(path, cfg=cfg)
+        review.init(path, cfg=cfg)
+        assert (path / 'review.md').is_file()
+
+
+def test_t271d_ordinary_commands_do_not_register_writers(cfg, tmp_path):
+    import multiprocessing
+    from ag.autonomy_submission import machine_lock
+    from test_autonomy import _join
+    from test_core import INPUT
+
+    source = tmp_path / 'water.gjf'
+    source.write_text(INPUT)
+    # The real parser loads native libraries which require a fresh interpreter.
+    ctx = multiprocessing.get_context('spawn')
+    gate = ctx.Event()
+    workers = [ctx.Process(target=_ordinary_commands, args=(cfg, name, source, gate, Path.home()))
+               for name in ('first', 'second')]
+    for worker in workers:
+        worker.start()
+    with machine_lock():
+        gate.set()
+        for worker in workers:
+            _join(worker)
+    assert all(worker.exitcode == 0 for worker in workers)
+    assert not (Path.home() / '.config/ag/manual-writers').exists()

@@ -10,7 +10,7 @@ from test_formchk import prepare_conversion
 from test_parent_chk import parent
 from test_slurm import multi, prepare
 from test_t216_reservation_audit import snapshot
-from test_t229_directory_identity import mounts
+from test_t229_directory_identity import legacy_prepare, legacy_writer, mounts
 
 
 def registry(root):
@@ -22,9 +22,10 @@ def test_prepare_after_remount_keeps_original_evidence(multi, tmp_path, mounts, 
     devices, _ = mounts
     first, _ = prepare(multi, tmp_path, cluster)
     root = first.parent.parent
+    legacy_prepare(multi, root)
     # A bound observation on another mount leaves a mix of device numbers.
     devices[root] = 1
-    with autonomy.manual_write_guard(multi, root.name, action='status', attempt_ids=[first.name]):
+    with legacy_writer(multi, root, 'status', first.name):
         pass
     devices[root] = 0
     bucket = registry(root)
@@ -36,15 +37,12 @@ def test_prepare_after_remount_keeps_original_evidence(multi, tmp_path, mounts, 
     assert manifest['cluster'] == cluster
     attempt.verified_files(multi, second, manifest)
     assert snapshot(first) == original
-    after = snapshot(bucket)
-    assert all(after[name] == data for name, data in before.items() if name != '.')
-    added = set(after) - set(before)
-    claim, = [name for name in added if name.endswith('.claim.json')]
-    completion = claim.replace('.claim.', '.complete.')
-    assert added == {claim, completion}
-    raw = (bucket / claim).read_bytes()
-    assert autonomy.disk.decode(raw)['action'] == 'prepare'
-    assert autonomy.disk.decode((bucket / completion).read_bytes())['claim_sha256'] == sha256(raw).hexdigest()
+    assert snapshot(bucket) == before
+    claims = list(bucket.glob('*.claim.json'))
+    assert sorted(autonomy.disk.decode(p.read_bytes())['action'] for p in claims) == ['prepare', 'status']
+    for claim in claims:
+        completion = claim.with_name(claim.name.replace('.claim.', '.complete.'))
+        assert autonomy.disk.decode(completion.read_bytes())['claim_sha256'] == sha256(claim.read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize('damage', [
@@ -58,12 +56,15 @@ def test_prepare_rejects_one_invalid_record_before_writing(multi, tmp_path, moun
     if damage == 'missing-seal':
         digests[root] = None
     prepare(multi, tmp_path)
+    legacy_prepare(multi, root)
     bucket = registry(root)
     claim, = bucket.glob('*.claim.json')
     completion, = bucket.glob('*.complete.json')
     digests[root] = 'a' * 64
     # One valid registration cannot vouch for another on the same mount.
     prepare(multi, tmp_path, label='other')
+    legacy_prepare(multi, root)
+    assert len(list(bucket.glob('*.claim.json'))) == 2
     devices[root] = 0
     if damage == 'different-directory':
         digests[root] = 'b' * 64
@@ -98,6 +99,7 @@ def test_prepare_requires_target_and_rechecks_seal_on_exit(multi, tmp_path, moun
     devices, digests = mounts
     first, _ = prepare(multi, tmp_path)
     root = first.parent.parent
+    legacy_prepare(multi, root)
     devices[root] = 1
     bucket = registry(root)
     before = snapshot(bucket)
@@ -109,10 +111,9 @@ def test_prepare_requires_target_and_rechecks_seal_on_exit(multi, tmp_path, moun
     assert snapshot(bucket) == before
 
     with pytest.raises(ValueError, match='directory seal'):
-        with autonomy.manual_write_guard(multi, root.name, action='prepare', prepare_cluster='batch') as writer:
+        with autonomy.manual_write_guard(multi, root.name, action='prepare', prepare_cluster='batch'):
             digests[root] = 'b' * 64
-    assert (bucket / (writer['writer_id'] + '.claim.json')).exists()
-    assert not (bucket / (writer['writer_id'] + '.complete.json')).exists()
+    assert snapshot(bucket) == before
 
 
 @pytest.mark.parametrize('cluster', ['default', 'batch'])
@@ -121,6 +122,7 @@ def test_prepare_binds_remounted_pairs_until_exit(multi, tmp_path, mounts, monke
     devices, _ = mounts
     first, _ = prepare(multi, tmp_path, cluster)
     root = first.parent.parent
+    legacy_prepare(multi, root)
     bucket = registry(root)
     claim, = bucket.glob('*.claim.json')
     receipt, = bucket.glob('*.complete.json')
@@ -148,14 +150,14 @@ def test_prepare_binds_remounted_pairs_until_exit(multi, tmp_path, mounts, monke
     monkeypatch.setattr(attempt, '_prepare', change_history)
     with pytest.raises(ValueError, match='Remounted manual writer evidence changed'):
         prepare(multi, tmp_path, cluster, label='next')
-    pending, = set(bucket.glob('*.claim.json')) - {claim}
-    assert not pending.with_name(pending.name.replace('.claim.', '.complete.')).exists()
+    assert set(bucket.iterdir()) == (set() if damage == 'missing-pair' else {claim, receipt})
 
 
 def test_prepare_allows_other_writers_to_append_after_remount(multi, tmp_path, mounts):
     devices, _ = mounts
     first, _ = prepare(multi, tmp_path)
     root = first.parent.parent
+    legacy_prepare(multi, root)
     devices[root] = 1
     bucket = registry(root)
     claim, = bucket.glob('*.claim.json')
@@ -164,8 +166,12 @@ def test_prepare_allows_other_writers_to_append_after_remount(multi, tmp_path, m
     with autonomy.manual_write_guard(multi, root.name, action='prepare', prepare_cluster='batch'):
         with autonomy.manual_write_guard(multi, root.name, action='status', attempt_ids=[first.name]):
             pass
+        assert set(bucket.iterdir()) == {claim, receipt}
+        with autonomy.manual_write_guard(multi, root.name, action='submit', attempt_ids=[first.name]) as writer:
+            pass
     assert (claim.read_bytes(), receipt.read_bytes()) == original
-    assert len(list(bucket.glob('*.complete.json'))) == 3
+    assert (bucket / (writer['writer_id'] + '.complete.json')).is_file()
+    assert len(list(bucket.glob('*.complete.json'))) == 2
 
 
 def test_prepare_formchk_on_default_entry_after_remount(mounts, cfg, parent):
@@ -186,6 +192,7 @@ def test_prepare_rejects_replaced_studies_root_with_same_leaf(multi, tmp_path, m
     monkeypatch.setattr(records._study_directory, 'apfs_object_digest', lambda fd, ino: f'{ino:064x}')
     first, _ = prepare(multi, tmp_path)
     root = first.parent.parent
+    legacy_prepare(multi, root)
     old = identify(root)
     moved = root.parent.rename(tmp_path / 'previous')
     root.parent.mkdir()
@@ -209,6 +216,7 @@ def test_prepare_with_native_apfs_seal(multi, tmp_path, monkeypatch):
     identify = records.study_identity
     if 'apfs_directory_sha256' not in identify(root, apfs=True):
         pytest.skip('Temporary study does not expose a writable APFS identity')
+    legacy_prepare(multi, root)
     bucket = registry(root)
     claim, = bucket.glob('*.claim.json')
     original = claim.read_bytes()

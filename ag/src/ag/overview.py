@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 import ag
-from ag import autonomy, link_health, study
+from ag import autonomy, link_health, locks, study
 
 
 _SKILLS = ('auto-g16-study', 'auto-g16-recipes', 'auto-g16-structures', 'auto-g16-literature',
@@ -45,6 +45,10 @@ def _study_summary(cfg, root, now):
                 row['lease'].update(active=now < lease['expires_at'], wake_active=now < lease['run_until'])
         except (OSError, ValueError, KeyError, TypeError):
             row.update(phase='unreadable', lease=None)
+    try:
+        row['operation_active'] = locks.operation_active(root)
+    except (OSError, ValueError):
+        row['operation_active'] = None
     try:
         writers = autonomy.manual_writers(cfg, root.name)['writers']
         row['manual_writers'] = [{key: writer[key] for key in ('writer_id', 'state', 'action', 'started_at')}

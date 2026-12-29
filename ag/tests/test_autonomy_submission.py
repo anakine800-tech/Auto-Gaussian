@@ -8,6 +8,8 @@ import pytest
 from ag import approval, autonomy_submission, state, submission, submit
 from ag.transport import Result
 from test_core import cfg, prepared, Fake
+from test_pbs_retirement import historical  # noqa: F401
+from test_t263_pbs_history_review import expired  # noqa: F401
 
 
 def authorized(cfg, path):
@@ -3229,3 +3231,60 @@ def test_existing_budget_detects_owned_claim_missing_from_ledger(actual_unknown_
     with pytest.raises(ValueError, match='claimed Attempt missing from budget ledger'):
         budget.read(selected)
     assert budget.ledger_path(selected).read_bytes() == before
+
+
+def test_t271d_final_retirement_waits_for_ordinary_writer(cfg, expired, monkeypatch):
+    import multiprocessing
+    from ag import autonomy, locks, pbs_final_retirement as final
+    from test_autonomy import _join
+
+    root, key, bucket, _, _ = expired
+    proof = final.review(cfg, key)['proposal_sha256']
+    ctx = multiprocessing.get_context('fork')
+    entered, release, waiting, sealed = (ctx.Event() for _ in range(4))
+    before = {p: p.read_bytes() for p in bucket.iterdir()}
+
+    def ordinary():
+        # The retirement fixture simulates a remount. Model a writer on
+        # the original device so no unsealed remount evidence is accepted.
+        identity = autonomy_submission.study_identity
+
+        def original(path, **kw):
+            return dict(identity(path, **kw), study_device=Path(path).stat().st_dev)
+
+        monkeypatch.setattr(autonomy_submission, 'study_identity', original)
+        with autonomy.manual_write_guard(cfg, root.name, action='status', attempt_ids=['water-001']):
+            entered.set()
+            assert release.wait(15)
+
+    def issue():
+        acquire = locks._operation_file
+
+        def acquire_group(path, identity, **kw):
+            assert path == root and identity['study_key'] == key
+            waiting.set()
+            return acquire(path, identity, **kw)
+
+        monkeypatch.setattr(locks, '_operation_file', acquire_group)
+        assert final.review(cfg, key, seal=proof, quote='Synthetic retirement')['sealed']
+        sealed.set()
+
+    writer, issuer = ctx.Process(target=ordinary), ctx.Process(target=issue)
+    writer.start()
+    try:
+        assert entered.wait(5)
+        issuer.start()
+        assert waiting.wait(10) and not sealed.wait(.15)
+        assert not (bucket.parents[1] / final.CLAIMS / (key + '.json')).exists()
+        with autonomy_submission.machine_lock(create=False):
+            assert not sealed.is_set()
+    finally:
+        release.set()
+        _join(writer)
+        if issuer.pid:
+            _join(issuer)
+    assert writer.exitcode == issuer.exitcode == 0 and sealed.is_set()
+    assert {p: p.read_bytes() for p in bucket.iterdir()} == before
+    with pytest.raises(ValueError, match='excludes further study writes'):
+        with autonomy.manual_write_guard(cfg, root.name, action='status', attempt_ids=['water-001']):
+            pytest.fail('Retired study admitted an ordinary writer')
