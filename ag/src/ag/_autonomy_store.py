@@ -179,7 +179,9 @@ def locked(cfg, name, *, write=False, initialize=False):
         fcntl.flock(lockfd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
         store.lockfd = lockfd
         store.verify_lock()
-        yield store
+        from ag.locks import STORE, inner_lock
+        with inner_lock(STORE):
+            yield store
     finally:
         if lockfd is not None:
             os.close(lockfd)
@@ -190,11 +192,10 @@ def locked(cfg, name, *, write=False, initialize=False):
 
 @contextmanager
 def manual_writers(study_key, *, create=False):
-    """Open one study's durable manual-writer records under the machine lock.
+    """Open one study's durable submit and legacy writer evidence.
 
-    A claim/completion pair keeps a long manual operation out of the short OS
-    mutex. Missing directories are empty only before their first registration;
-    malformed records are validated by the caller and are never repaired here.
+    Only registration and completion require the machine lock. Ordinary
+    operations validate existing records under the outer operation lock.
     """
     import re
     if not isinstance(study_key, str) or not re.fullmatch('[0-9a-f]{64}', study_key):

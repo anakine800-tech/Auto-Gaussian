@@ -14,7 +14,7 @@ import time
 from ag import approval, attempt, autonomy, confirm, journal, remote, state, study, submission
 from ag.config import for_manifest, scheduler_kind
 from ag.transport import bound_transport
-from ag.locks import claim, submission_lock
+from ag.locks import claim, study_operation, submission_lock
 from ag.submit import UserCancelled
 from ag.transport import require_ok
 
@@ -124,7 +124,7 @@ def observe_status(cfg, path, transport, **options):
     if not os.path.lexists(path / '.cancel-claim'):
         return status.check(cfg, path, transport, **options)
     publication = options.get('publication') or nullcontext
-    with _cancel_lock(path):
+    with study_operation(cfg, path.parent.parent.name), _cancel_lock(path):
         last = _last_claim(path)
         if last is None:
             raise ValueError('Cancellation claim changed before status query')
@@ -201,7 +201,7 @@ def cancel(cfg, path, transport, *, approval_id=None, policy_name=None):
         transport.record_to([])
 
     def publication():
-        return autonomy.manual_publication_guard(cfg, root.name)
+        return autonomy.manual_publication_guard(cfg, root.name, cancel=True)
 
     def bound_status():
         current = state.read(path)
@@ -209,7 +209,8 @@ def cancel(cfg, path, transport, *, approval_id=None, policy_name=None):
             raise ValueError('Submission binding changed during cancellation')
         return current
 
-    with _cancel_lock(path), submission_lock(cfg):
+    with study_operation(cfg, root.name), _cancel_lock(path), submission_lock(cfg):
+        autonomy._require_no_manual_writer(cfg, root.name)
         with publication():
             current = state.read(path)
             if attempt.read_manifest(path) != m:

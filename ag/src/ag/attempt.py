@@ -190,8 +190,7 @@ def program_input_name(manifest):
 def prepare(cfg, *, study_name, autonomous=None, **kwargs):
     """Serialize publication with a new round and enforce the backend writer.
 
-    A durable manual writer is kept through the operation; neither the machine
-    mutex nor the study mutex spans a CREST installation query.
+    Only the per-study operation lock spans a CREST installation query.
     All existing callers pass through this boundary, including the frontend.
     """
     from ag import autonomy
@@ -199,6 +198,13 @@ def prepare(cfg, *, study_name, autonomous=None, **kwargs):
         with autonomy.manual_write_guard(cfg, study_name, action='prepare',
                                          prepare_cluster=kwargs.get('cluster', 'default')):
             return _prepare(cfg, study_name=study_name, **kwargs)
+    from ag.locks import study_operation
+    with study_operation(cfg, study_name):
+        return _owned_prepare(cfg, study_name, autonomous, kwargs)
+
+
+def _owned_prepare(cfg, study_name, autonomous, kwargs):
+    from ag import autonomy
     from ag.submit import prepare_autonomous, WaitingForRoute, check_autonomous_retry, report_autonomous_transport
     from ag.transport import TransportError
     autonomous = dict(autonomous) if isinstance(autonomous, dict) else autonomous

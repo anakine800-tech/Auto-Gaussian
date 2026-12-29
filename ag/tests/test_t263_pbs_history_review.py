@@ -654,12 +654,24 @@ def test_event_generation_across_studies(cfg, older_sibling, expired, monkeypatc
 
 
 @pytest.mark.parametrize('phase', ['stable', 'cache', 'scan', 'files', 'missing'])
-def test_closed_history_at_account_return(cfg, expired, monkeypatch, phase):
-    from ag import node_targeting
+def test_closed_history_at_account_return(cfg, request, monkeypatch, phase):
+    from ag import attempt, autonomy, node_targeting
     from ag.transport import Result
     from test_node_targeting import policy, queue_site
 
-    root, key, _, _, account = expired
+    # Only the cache case needs a second claim on the original mount.
+    # Close a legacy registration before historical indexes the submit pair.
+    with monkeypatch.context() as setup:
+        if phase == 'cache':
+            prepare = attempt.prepare
+
+            def prepare_with_history(cfg, *, study_name, **kwargs):
+                with autonomy.manual_write_guard(cfg, study_name, action='prepare'):
+                    pass
+                return prepare(cfg, study_name=study_name, **kwargs)
+
+            setup.setattr(attempt, 'prepare', prepare_with_history)
+        root, key, _, _, account = request.getfixturevalue('expired')
     seal(cfg, key)
     receipt = review._base() / review.REGISTRY / (review._key(root.parent) + '.json')
     original = receipt.read_bytes()

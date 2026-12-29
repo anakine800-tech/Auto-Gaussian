@@ -11,7 +11,7 @@ import pytest
 
 from ag import autonomy as a
 from ag import _autonomy_store as disk
-from ag import cli, transport
+from ag import cli, locks, transport
 from test_core import cfg, prepared  # noqa: F401; synthetic recording-fake fixtures
 from test_slurm import multi  # noqa: F401; synthetic multi-cluster fixture
 from test_autonomy_submission import t186_driver_factory  # noqa: F401; actual driver with local fakes
@@ -1632,7 +1632,7 @@ def _begin_racer(env, plan, gate, output):
         output.put(str(exc))
 
 
-def test_begin_rejects_inflight_manual_writer_without_waiting_for_body(env):
+def test_begin_serializes_with_inflight_manual_writer(env):
     cfg, study, _ = env
     a.initialize(cfg, study.name)
     plan = a.create_plan(cfg, study.name, spec())
@@ -1643,10 +1643,11 @@ def test_begin_rejects_inflight_manual_writer_without_waiting_for_body(env):
     process.start()
     with a.manual_write_guard(cfg, study.name):
         gate.set()
-        assert 'in-flight manual writer' in output.get(timeout=3)
+        from queue import Empty
+        with pytest.raises(Empty):
+            output.get(timeout=.2)
     _join(process)
-    assert process.exitcode == 0
-    a.begin(cfg, study.name, plan['plan_id'], 'Explicit round after manual write')
+    assert process.exitcode == 0 and output.get(timeout=3) == 'began'
     with pytest.raises(ValueError, match='active autonomous round'):
         with a.manual_write_guard(cfg, study.name):
             pytest.fail('Round began but manual write was admitted')
@@ -1717,7 +1718,7 @@ def test_manual_writer_does_not_hold_machine_or_study_mutex_over_body(env):
     _, run = running(env)
     a.pause(cfg, study.name, 'Synthetic pause')
     change(env, run, 'finish', reason='Release wake')
-    other = study.parent / 'other-study'
+    other = study.parent / 'z-other-study'
     other.mkdir()
     (other / 'attempts').mkdir()
     with a.manual_write_guard(cfg, study.name):
@@ -1799,7 +1800,7 @@ def _manual_racer(cfg, name, gate, release, output):
 
 
 @pytest.mark.parametrize('paused', [False, True])
-def test_manual_writer_concurrency_is_unique_only_for_paused_active_round(env, paused):
+def test_manual_writer_serializes_with_or_without_paused_round(env, paused):
     cfg, study, _ = env
     if paused:
         _, run = running(env)
@@ -1812,15 +1813,17 @@ def test_manual_writer_concurrency_is_unique_only_for_paused_active_round(env, p
         process.start()
     gate.set()
     try:
-        results = sorted(output.get(timeout=3) for _ in processes)
-        assert results == (['entered', 'refused'] if paused else ['entered', 'entered'])
-        with pytest.raises(ValueError, match='in-flight manual writer'):
-            a.initialize(cfg, study.name)
+        from queue import Empty
+        assert output.get(timeout=3) == 'entered'
+        assert locks.operation_active(study)
+        with pytest.raises(Empty):
+            output.get(timeout=.2)
     finally:
         release.set()
         for process in processes:
             _join(process)
     assert all(process.exitcode == 0 for process in processes)
+    assert output.get(timeout=3) == 'entered' and not locks.operation_active(study)
 
 
 @pytest.mark.parametrize('corruption', ['claim-truncated', 'completion-hash', 'registry-symlink'])
@@ -1978,6 +1981,12 @@ def test_corrupt_stale_claim_cannot_be_released_or_repaired(env):
     assert image_tree(Path.home()) == before
 
 
+def _crash_legacy_fetch(cfg, study):
+    with locks.study_operation(cfg, study.name):
+        with a._manual_writer(cfg, study.name, study, 'fetch', ['water-001'], None, None, persistent=True):
+            os._exit(23)
+
+
 def test_writer_diagnostic_and_release_cli_are_local_only(env, monkeypatch, capsys):
     cfg, study, _ = env
     monkeypatch.setattr(cli, 'load_config', lambda *, local_only=False: cfg if local_only else pytest.fail('Remote config'))
@@ -1985,7 +1994,8 @@ def test_writer_diagnostic_and_release_cli_are_local_only(env, monkeypatch, caps
     assert cli.main(['autonomy', 'manual-writers', '--study', study.name]) == 0
     assert json.loads(capsys.readouterr().out)['writers'] == []
     ctx = multiprocessing.get_context('fork')
-    process = ctx.Process(target=_crash_manual_writer, args=(cfg, study.name, 'fetch', ['water-001']))
+    # Reproduce a pre-upgrade registration. A current fetch has no claim.
+    process = ctx.Process(target=_crash_legacy_fetch, args=(cfg, study))
     process.start()
     _join(process)
     assert cli.main(['autonomy', 'manual-writers', '--study', study.name]) == 0
@@ -2313,15 +2323,16 @@ def test_slurm_settlement_waiting_for_config_lock_rechecks_lease_before_any_writ
             if change_owner:
                 successor = Thread(target=take_over, daemon=True)
                 successor.start()
-                successor.join(3)
-                assert not successor.is_alive(), 'Waiting settlement held machine/study locks and blocked takeover'
-                assert isinstance(takeover_results.get(timeout=1), dict)
+                successor.join(.1)
+                assert successor.is_alive() and locks.operation_active(path.parent.parent)
+                assert a.pause(multi, path.parent.parent.name, 'Stop during settlement')['state']['paused']
             assert ledger_path.read_bytes() == before_ledger
             assert image_tree(path) == before_attempt
     finally:
         worker.join(5)
         if successor is not None:
             successor.join(5)
+            assert isinstance(takeover_results.get(timeout=1), dict)
     assert not worker.is_alive(), 'Settlement failed to release its short locks'
     assert isinstance(results.get(timeout=1), a.PublicationRefused)
     assert ledger_path.read_bytes() == before_ledger
@@ -2437,14 +2448,12 @@ def test_ordinary_observation_cli_keeps_manual_behavior_and_excludes_new_start_d
     original_run = fake.run
     seen = []
     def observe(command_):
-        # Both local status reads and registration reads complete during IO:
-        # the long operation retains only its private writer claim lock.
+        # Only the operation mutex spans IO. No new history is manufactured.
         if lifecycle != 'absent':
             assert a.status(cfg, path.parent.parent.name)['state']['phase'] == lifecycle
-        rows = [row for row in a.manual_writers(cfg, path.parent.parent.name)['writers']
-                if row['state'] == 'active']
-        assert len(rows) == 1 and rows[0]['action'] == command and rows[0]['attempt_ids'] == [path.name]
-        seen.append(rows[0]['writer_id'])
+        assert locks.operation_active(path.parent.parent)
+        assert a.manual_writers(cfg, path.parent.parent.name)['writers'] == []
+        seen.append(command_)
         with pytest.raises(ValueError, match='in-flight manual writer'):
             if lifecycle == 'absent':
                 a.initialize(cfg, path.parent.parent.name)
@@ -2457,8 +2466,8 @@ def test_ordinary_observation_cli_keeps_manual_behavior_and_excludes_new_start_d
     assert cli.main(argv) == 0
     result = json.loads(capsys.readouterr().out)
     assert seen and fake.calls
-    records = {row['writer_id']: row for row in a.manual_writers(cfg, path.parent.parent.name)['writers']}
-    assert records[seen[0]]['state'] == 'completed'
+    assert not locks.operation_active(path.parent.parent)
+    assert not (Path.home() / '.config/ag/manual-writers').exists()
     if command == 'status':
         assert result[0]['attempt_id'] == path.name
     else:
@@ -2555,19 +2564,19 @@ def test_facts_cli_paused_without_lease_owns_writer_during_actual_parse(
     original = facts.parse_facts
     seen = []
     def parse(directory):
-        rows = [row for row in a.manual_writers(cfg, path.parent.parent.name)['writers'] if row['state'] == 'active']
-        assert len(rows) == 1 and rows[0]['action'] == 'facts' and rows[0]['attempt_ids'] == [path.name]
+        assert locks.operation_active(path.parent.parent)
+        assert a.manual_writers(cfg, path.parent.parent.name)['writers'] == []
         assert a.status(cfg, path.parent.parent.name)['state']['paused']
         with pytest.raises(ValueError, match='in-flight manual writer'):
             a.start(cfg, path.parent.parent.name, plan['plan_id'], 'Cannot race facts parsing')
-        seen.append(rows[0]['writer_id'])
+        seen.append(directory)
         return original(directory)
     monkeypatch.setattr(facts, 'parse_facts', parse)
     assert cli.main(['facts', str(path), '--json', *mode]) == 0
     result = json.loads(capsys.readouterr().out)
     assert ('archive' in result) if mode == ['--reparse'] else result['schema'] == 'ag-facts/1'
-    records = {row['writer_id']: row for row in a.manual_writers(cfg, path.parent.parent.name)['writers']}
-    assert seen and records[seen[0]]['state'] == 'completed'
+    assert seen and not locks.operation_active(path.parent.parent)
+    assert not (Path.home() / '.config/ag/manual-writers').exists()
 
 
 def test_facts_cli_running_study_keeps_external_dry_run_available(env, cfg, prepared, tmp_path, monkeypatch, capsys):
@@ -2952,3 +2961,145 @@ def test_object_qualification_aborts_keep_attempt_budget_without_spending_ssh_fa
     a.check_presubmit_retry(current, 'water')
     consume(env, plan, run, consumed_record(plan, run, 'water-003'))
     assert len(a.status(cfg, directory.name)['state']['submissions']) == 3
+
+
+def _hold_operation(cfg, name, attempting, entered, release):
+    attempting.set()
+    with a.manual_write_guard(cfg, name, action='status', attempt_ids=['water-001']):
+        with locks.study_operation(cfg, name):
+            entered.set()
+            assert release.wait(10)
+
+
+def test_t271d_fork_reentry_is_thread_local_and_crash_releases_mutex(env):
+    from ag import overview, study
+    from ag.autonomy_submission import machine_lock, study_identity
+    import signal
+
+    cfg, root, _ = env
+    study.init(cfg, 'second')
+    other = study.locate(cfg, 'second')
+    before = (image_tree(root), root.stat().st_mtime_ns)
+    ctx = multiprocessing.get_context('fork')
+    release = ctx.Event()
+    workers = []
+
+    def start(name, stop):
+        attempting, entered = ctx.Event(), ctx.Event()
+        worker = ctx.Process(target=_hold_operation, args=(cfg, name, attempting, entered, stop))
+        worker.start()
+        workers.append(worker)
+        assert attempting.wait(5)
+        return worker, entered
+
+    try:
+        with locks.study_operation(cfg, root.name):
+            # Fork under the outer lock. The child cannot reuse its parent's fd.
+            # SIGKILL leaves multiprocessing.Condition waiters behind. Never
+            # signal or share the killed child's private stop event.
+            same, entered = start(str(root), ctx.Event())
+            assert not entered.wait(.15)
+            row = overview._study_summary(cfg, root, 0)
+            assert row['operation_active'] and row['manual_writers'] == []
+            with machine_lock():
+                parallel, active = start(other.name, release)
+                assert active.wait(5), 'Another study waited for the machine lock'
+                assert not entered.is_set()
+        assert entered.wait(5)
+        file = Path.home() / '.config/ag/study-locks' / (study_identity(root)['study_key'] + '.lock')
+        inode = file.stat().st_ino
+        same.kill()
+        _join(same)
+        assert same.exitcode == -signal.SIGKILL
+        assert not locks.operation_active(root) and locks.operation_active(other)
+        with a.manual_write_guard(cfg, root.name, action='fetch', attempt_ids=['water-001']):
+            assert locks.operation_active(root) and file.stat().st_ino == inode
+    finally:
+        release.set()
+        for worker in workers:
+            _join(worker)
+    assert parallel.exitcode == 0
+    assert (image_tree(root), root.stat().st_mtime_ns) == before
+    assert not (Path.home() / '.config/ag/manual-writers').exists()
+    a.initialize(cfg, root.name)
+
+
+def test_t271d_order_and_lock_identity(env):
+    from ag import study
+    from ag.autonomy_submission import machine_lock, study_identity
+
+    cfg, root, _ = env
+    study.init(cfg, 'earlier')
+    other = study.locate(cfg, 'earlier')
+    with machine_lock(), pytest.raises(ValueError, match='lock order'):
+        with locks.study_operation(cfg, root.name):
+            pytest.fail('Waited on operation inside machine mutex')
+    with locks.study_operations([root, other, root]):
+        with locks.study_operations([other, root]):
+            assert locks.operation_active(other) and locks.operation_active(root)
+    with locks.study_operation(cfg, root.name), pytest.raises(ValueError, match='lock order'):
+        with locks.study_operation(cfg, other.name):
+            pytest.fail('Unsorted nested acquisition')
+    file = Path.home() / '.config/ag/study-locks' / (study_identity(root)['study_key'] + '.lock')
+    saved = file.with_suffix('.saved')
+    with pytest.raises(ValueError, match='replaced'):
+        with locks.study_operation(cfg, root.name):
+            file.rename(saved)
+            file.touch()
+    file.unlink()
+    file.symlink_to(saved)
+    with pytest.raises(OSError):
+        with locks.study_operation(cfg, root.name):
+            pytest.fail('Followed mutex symlink')
+    file.unlink()
+    os.link(saved, file)
+    with pytest.raises(ValueError, match='one link'):
+        with locks.study_operation(cfg, root.name):
+            pytest.fail('Accepted hard-linked mutex')
+
+
+def test_t271d_pause_fences_inflight_observation(env, cfg, prepared):
+    from types import SimpleNamespace
+    path, _ = prepared
+    root = path.parent.parent
+    plan, run = running((cfg, root, env[2]))
+    args = SimpleNamespace(config=cfg, run=run['run_id'], token=run['token'], plan_sha256=plan['sha256'])
+    ctx = multiprocessing.get_context('fork')
+    waiting, reply = ctx.Event(), ctx.Event()
+
+    def observe():
+        with cli.observation_context(args, path, action='observe') as context:
+            waiting.set()
+            assert reply.wait(10)
+            with pytest.raises(a.PublicationRefused, match='source changed'):
+                with context['publication']():
+                    pytest.fail('Published result from before pause')
+
+    worker = ctx.Process(target=observe)
+    worker.start()
+    try:
+        assert waiting.wait(5) and locks.operation_active(root)
+        assert a.pause(cfg, root.name, 'Stop during synthetic IO')['state']['paused']
+        assert worker.is_alive()
+    finally:
+        reply.set()
+        _join(worker)
+    assert worker.exitcode == 0
+
+
+def test_t271d_unclosed_legacy_fetch_blocks_current_operations_and_init(env):
+    cfg, root, _ = env
+    worker = multiprocessing.get_context('fork').Process(target=_crash_legacy_fetch, args=(cfg, root))
+    worker.start()
+    _join(worker)
+    assert worker.exitcode == 23
+    before = image_tree(Path.home())
+    with pytest.raises(ValueError, match='no live owner'):
+        a.initialize(cfg, root.name)
+    with pytest.raises(ValueError, match='no live owner'):
+        with a.manual_write_guard(cfg, root.name, action='status', attempt_ids=['water-001']):
+            pytest.fail('Ignored old claim')
+    assert image_tree(Path.home()) == before
+    row, = a.manual_writers(cfg, root.name)['writers']
+    a.release_writer(cfg, root.name, row['writer_id'], 'Synthetic legacy operation stopped')
+    assert a.initialize(cfg, root.name)['state']['phase'] == 'ended'

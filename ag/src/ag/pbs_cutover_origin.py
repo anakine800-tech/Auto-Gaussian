@@ -200,7 +200,9 @@ def review(cfg, anchor, installation, cutover, *, seal=None, quote=None):
     digest = approval.digest(proposal)
     if seal is not None:
         _require(seal == digest, 'Reviewed PBS directory origin proposal differs')
-        with records.machine_lock(create=False):
+        from ag.locks import study_operations
+        roots = reads[0].cutover.originals.sources
+        with study_operations(roots, independent=True), records.machine_lock(create=False):
             for captured in reads:
                 captured.verify()
             _require(_entries() is None, 'Concurrent PBS origin publication')

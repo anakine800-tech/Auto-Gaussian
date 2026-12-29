@@ -269,14 +269,26 @@ def _machine_directory(*, create=False):
         os.close(fd)
 
 
+def ensure_machine_mutex():
+    """Bootstrap the T233 audit file on first prepare, without taking its flock."""
+    with _machine_directory() as store:
+        flags = os.O_RDWR
+        try:
+            os.stat('manual-writers', dir_fd=store.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            flags |= os.O_CREAT
+        os.close(store.open('autonomy-submit.lock', flags))
+
+
 @contextmanager
 def machine_lock(*, create=True):
     """The autonomous submission mutex at one fixed per-user location.
 
-    Wait for any legacy configuration mutex first, then acquire this before
-    the study lock. Keep only short local decisions inside, never remote IO.
+    Operation and configuration locks precede this short transaction.
+    Only the autonomy store may follow it. Never hold across remote IO.
     """
-    with _machine_directory(create=create) as store:
+    from ag.locks import MACHINE, inner_lock
+    with inner_lock(MACHINE), _machine_directory(create=create) as store:
         # Keep the descriptor used for no-follow validation through flock and
         # unlock. Reopening by pathname would permit locking a substituted file.
         fd = store.open('autonomy-submit.lock', os.O_RDWR | (os.O_CREAT if create else 0))
@@ -2553,6 +2565,8 @@ def _verify_append(fd, path, before, after):
 
 
 def _guard_writer_records(writers, path, identity, remount_eligible):
+    if writers is None:
+        return {}
     location = Path.home() / '.config/ag/manual-writers' / identity['study_key']
     return _manual_writer_rows(writers, location, path, binding=None, directory=identity,
                                remount_eligible=remount_eligible)
@@ -2596,7 +2610,7 @@ def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False,
         rows.update(fresh)
     if binding is None:
         # Guard scans have no outer evidence receipt. Reopen by name before
-        # caching, while still under the original machine mutex.
+        # caching, while still under the operation or registration lock.
         fd = disk.directory(location)
         try:
             _require(stamp == _writer_group_stamp(fd), 'Manual writer evidence changed during reading')

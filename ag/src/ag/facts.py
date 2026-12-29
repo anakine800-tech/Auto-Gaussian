@@ -433,15 +433,17 @@ def _local_review_write(root, *, run_id=None, token=None, plan_sha256=None,
         if action is None:
             attempt_ids = None  # No configured targets for a legacy review.
     if owned:
-        def publication():
-            return autonomy.observation_publication_guard(cfg, root.name, run_id, token,
-                action='organize', plan_sha256=plan_sha256)
-        with publication():
-            pass
-        yield publication
+        from ag.locks import study_operation
+        with study_operation(cfg, root.name):
+            def publication():
+                return autonomy.observation_publication_guard(cfg, root.name, run_id, token,
+                    action='organize', plan_sha256=plan_sha256)
+            with publication():
+                pass
+            yield publication
     else:
         targets = (dict(action=action, attempt_ids=attempt_ids) if action is not None
-                   else dict(review_attempt_ids=attempt_ids))
+                   else dict(review_attempt_ids=attempt_ids or ()))
         with autonomy.manual_write_guard(cfg, root.name, **targets):
             yield nullcontext
 
@@ -511,11 +513,17 @@ def build_facts(attempt_dir, *, refresh=False, publication=None):
     directory = Path(attempt_dir).absolute()
     with ExitStack() as sources:
         verify = _attempt_publication_sources(directory, sources)
-        return _build_facts(directory, refresh=refresh, publication=publication, verify=verify)
+        facts, geometries = parse_facts(directory)
+        if publication is not None and directory.parent.name == 'attempts':
+            # CLI writers already own the operation. Direct observers may
+            # lose ownership during parsing, so lock before the facts mutex
+            # and recheck the owner and pinned sources at publication.
+            from ag.locks import study_operations
+            sources.enter_context(study_operations([directory.parent.parent]))
+        return _publish_facts(directory, facts, geometries, refresh=refresh, publication=publication, verify=verify)
 
 
-def _build_facts(directory, *, refresh, publication, verify):
-    facts, geometries = parse_facts(directory)
+def _publish_facts(directory, facts, geometries, *, refresh, publication, verify):
     facts['ag_provenance'] = ag_provenance()
     content = (json.dumps(facts, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
     target = directory / 'facts.json'

@@ -62,20 +62,24 @@ def observation_context(args, path, *, action):
     if any(value is not None for value in values):
         if not all(values):
             raise ValueError('Observation requires run, token and plan SHA together')
-        def check():
-            with autonomy.action_guard(args.config, path.parent.parent.name, values[0], values[1],
-                                       action=action, plan_sha256=values[2]):
-                pass
-        check()
-        def publication():
-            return autonomy.observation_publication_guard(args.config, path.parent.parent.name,
-                values[0], values[1], action=action, plan_sha256=values[2])
-        yield {'check': check, 'publication': publication}
+        from ag.locks import study_operation
+        with study_operation(args.config, path.parent.parent.name):
+            def check():
+                with autonomy.action_guard(args.config, path.parent.parent.name, values[0], values[1],
+                                           action=action, plan_sha256=values[2]) as snapshot:
+                    return snapshot['seq'], snapshot['journal_sha256']
+
+            source = check()
+
+            def publication():
+                return autonomy.observation_publication_guard(args.config, path.parent.parent.name,
+                    values[0], values[1], action=action, plan_sha256=values[2], expected_source=source)
+            yield {'check': check, 'publication': publication}
     else:
         manual_action = 'fetch' if action == 'fetch' else args.command
         with autonomy.manual_write_guard(args.config, path.parent.parent.name,
                                           action=manual_action, attempt_ids=[path.name]):
-            # The writer registration excludes initialize/begin while IO is in
+            # The operation lock excludes initialize/begin while IO is in
             # flight. A study with no autonomy therefore retains its ordinary
             # observation API; an existing autonomy store shares cancel's fence.
             if (path.parent.parent / 'autonomy').exists():
@@ -83,7 +87,7 @@ def observation_context(args, path, *, action):
                 def publication():
                     with autonomy.manual_publication_guard(args.config, path.parent.parent.name) as current:
                         # Automatic facts distinguishes explicit ownership from
-                        # this registered manual writer; retain the same fence.
+                        # this manual writer. Retain the same fence.
                         # Status still needs the state for bound observations.
                         yield None if action == 'fetch' else current
                 yield {'publication': publication}
@@ -199,13 +203,33 @@ def _status_command(cfg, args, make_transport):
 
     for group in groups.values():
         with ExitStack() as stack:
+            # Match batch submit's canonical path order. Only one flock and
+            # history check per study, regardless of the order of Attempt IDs.
+            from ag import autonomy
+            batches = {}
+            for item in group:
+                batches.setdefault(item[1].parent.parent, []).append(item)
             ready = []
-            for index, path, selected, manifest, current, job in group:
+            for root, items in sorted(batches.items(), key=lambda pair: str(pair[0])):
                 try:
-                    observation = stack.enter_context(observation_context(args, path, action='observe'))
-                    ready.append((index, path, selected, manifest, current, job, observation))
+                    targets = sorted({item[1].name for item in items})
+                    stack.enter_context(autonomy.manual_write_guard(cfg, root.name, action='status',
+                                                                     attempt_ids=targets))
                 except (ValueError, OSError, KeyError) as exc:
-                    collect_error(index, exc)
+                    for index, *_ in items:
+                        collect_error(index, exc)
+                    continue
+                for index, path, selected, manifest, current, job in items:
+                    # Cancellation or initialization may have won the lock
+                    # after the optimistic grouping read. Never share that query.
+                    if os.path.lexists(path / '.cancel-claim') or os.path.lexists(root / 'autonomy'):
+                        try:
+                            with observation_context(args, path, action='observe') as observation:
+                                observe(index, path, selected, observation)
+                        except (ValueError, OSError, KeyError) as exc:
+                            collect_error(index, exc)
+                    else:
+                        ready.append((index, path, selected, manifest, current, job, None))
             queues = {}
             batch_seconds = 0
             if len(ready) > 1 and len({item[5] for item in ready}) == len(ready):

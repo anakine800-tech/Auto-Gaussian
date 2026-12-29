@@ -160,15 +160,10 @@ def test_range_final_slot_has_one_winner_across_config_locks(cfg, prepared, tmp_
     alternate_config = tmp_path / 'alternate-config'
     alternate_config.mkdir()
     barrier = Barrier(2, timeout=10)
-    original = approval.consume_range
-
-    def simultaneous(*args):
-        barrier.wait()
-        return original(*args)
-
-    monkeypatch.setattr(approval, 'consume_range', simultaneous)
 
     def submit_one(params):
+        # The common study lock now precedes range consumption across configs.
+        barrier.wait()
         options, target = params
         fake = Fake(options)
         try:
@@ -325,7 +320,7 @@ def test_overview_reads_all_local_entries_and_never_constructs_transport(multi, 
     assert result['schema'] == 'ag-overview/1'
     assert {row['name']: row['status'] for row in result['monitor']['entries']} == {'batch': 'unknown', 'default': 'success'}
     assert result['monitor']['entries'][0]['reason'] == 'missing'
-    assert result['studies'] == [dict(study_id='water', phase='manual', lease=None, manual_writers=[])]
+    assert result['studies'] == [dict(study_id='water', phase='manual', lease=None, manual_writers=[], operation_active=False)]
     runtime = result['runtime']
     assert runtime['ag_executable'] == console and runtime['python_executable'] == sys.executable
     assert runtime['ag_file'].endswith('/ag/__init__.py') and runtime['git_commit'] == 'a' * 40
@@ -344,3 +339,76 @@ def test_nodes_offline_returns_structured_disabled_and_cache_unavailable(cfg, mo
     output = json.loads(capsys.readouterr().out)
     assert output['status'] == 'cache_unavailable' and not output['fresh'] and output['reason']
     assert all(not item['selectable'] for item in output['nodes'])
+
+
+def test_t271d_reverse_batch_status_and_duplicate_study(cfg, prepared, tmp_path, monkeypatch):
+    import multiprocessing
+    from ag import locks
+    from test_autonomy import _join
+
+    first, _ = prepared
+    other = second(cfg, tmp_path)
+    study.init(cfg, 'another')
+    last = attempt.prepare(cfg, study_name='another', template='gaussian', method_basis='Synthetic',
+                           input_path=tmp_path / 'water.gjf', tier='simple', walltime='00:30:00', label='sp')
+    third = attempt.find(cfg, last['attempt_id'])
+    for path in [first, other, third]:
+        bind(path, attempt.read_manifest(path))
+    ids = [first.name, other.name, third.name]
+    ctx = multiprocessing.get_context('fork')
+    gate = ctx.Barrier(2, timeout=10)
+    original = locks._operation_file
+    calls = []
+
+    def record(root, identity, *, probe=False):
+        if not probe:
+            calls.append(root.name)
+        return original(root, identity, probe=probe)
+
+    monkeypatch.setattr(locks, '_operation_file', record)
+    monkeypatch.setattr(cli, 'load_config', lambda: cfg)
+    monkeypatch.setattr('ag.transport.SSHTransport', lambda *args, **kwargs: Fake(cfg))
+
+    def inspect(order):
+        gate.wait()
+        assert cli.main(['status', *order, '--json']) == 0
+        assert calls == ['another', 'smoke']
+
+    workers = [ctx.Process(target=inspect, args=(order,)) for order in (ids, ids[::-1])]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        _join(worker)
+        assert worker.exitcode == 0
+    assert not (Path.home() / '.config/ag/manual-writers').exists()
+
+
+@pytest.mark.parametrize('binding,diagnostic', [(None, 'origin_unverified'), (False, 'invalid_evidence')])
+def test_t271d_occupancy_does_not_mask_remount_history(cfg, prepared, monkeypatch, binding, diagnostic):
+    from ag import autonomy_submission as records, overview
+    path, _ = prepared
+    root = path.parent.parent
+    with autonomy.manual_write_guard(cfg, root.name, action='submit', attempt_ids=[path.name]):
+        pass
+    group = Path.home() / '.config/ag/manual-writers' / records.study_identity(root)['study_key']
+    before = {p: p.read_bytes() for p in group.iterdir()}
+    assert len(before) == 2
+    original = records.study_identity
+
+    def remount(directory, *, apfs=False):
+        identity = original(directory)
+        identity['study_device'] += 1
+        if apfs:
+            identity['apfs_directory_sha256'] = 'a' * 64
+        return identity
+
+    monkeypatch.setattr(records, 'study_identity', remount)
+    monkeypatch.setattr(records._study_directory, 'matches_binding', lambda *_: True)
+    with autonomy.manual_write_guard(cfg, root.name, action='status', attempt_ids=[path.name]):
+        with monkeypatch.context() as damaged:
+            damaged.setattr(records._study_directory, 'matches_binding', lambda *_: binding)
+            row = overview._study_summary(cfg, root, 0)
+            assert row['operation_active'] is True and row['manual_writers'] is None
+            assert row['manual_writers_status'] == diagnostic
+    assert overview._study_summary(cfg, root, 0)['operation_active'] is False
+    assert {p: p.read_bytes() for p in group.iterdir()} == before
