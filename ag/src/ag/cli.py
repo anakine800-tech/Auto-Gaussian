@@ -344,7 +344,11 @@ def core_command(args):
             print(attempt.summary(cfg, result))
             return 0
     elif command == 'list':
-        result = attempt.all_attempts(cfg, args.study)
+        if getattr(args, 'with_monitor', False):
+            from ag.monitor_view import progress
+            result = progress(cfg, args.study)
+        else:
+            result = attempt.all_attempts(cfg, args.study)
     else:
         # Select from immutable Attempt identity before constructing SSH options.
         if command == 'doctor':
@@ -531,6 +535,9 @@ def register(subparsers):
             p.add_argument('--study')
             if name == 'status':
                 p.add_argument('ids', nargs='*', metavar='ID')
+            if name == 'list':
+                p.add_argument('--with-monitor', action='store_true',
+                               help='Show cached progress for --study and IDs needing formal status (no remote query)')
             if name == 'backlog':
                 p.add_argument('--archived', action='append', default=[], metavar='ID',
                                help='Explicitly list a historical Attempt outside the active backlog; repeatable')
@@ -581,6 +588,8 @@ def main(argv=None):
         return 0
     from ag.submit import UnknownSubmission
     try:
+        if args.command == 'list' and args.with_monitor and not args.study:
+            raise ValueError('--with-monitor requires --study')
         if args.command == 'monitor' and args.track and (args.retry is None or not args.json):
             raise ValueError('--track requires --retry and --json')
         if args.command == 'autonomy' or (args.command in CONFIG_COMMANDS and not (args.command == 'review' and args.action == 'manifest')):

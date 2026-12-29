@@ -4,13 +4,18 @@ Persist the reservation before remote writes, so a lost sbatch reply cannot
 make the same credit available for another job. Callers serialize with the
 existing submission lock; reconciliation takes that same lock.
 """
-from datetime import date
 from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
+from datetime import date
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
+from typing import BinaryIO
+
+from ag import _autonomy_store as disk, _writer_reads
 from ag.config import cluster_name, scheduler_kind, shared_clusters
 from ag.transport import redact_stderr
 
@@ -31,18 +36,99 @@ def ledger_path(cfg):
     return Path(cfg['_config_dir']) / ('budget-' + cluster_name(cfg['_cluster']) + '.json')
 
 
-def _require_covered(path, manifest, current, job, rows):
+class ReadConflict(ValueError):
+    """Only the monitor may retry a proved local publication race."""
+
+
+@dataclass
+class _Generation:
+    directory: int
+    source: BinaryIO
+    info: os.stat_result
+    raw: bytes
+    value: dict
+
+    @classmethod
+    def open(cls, cfg, path, stack):
+        # Keep the already-read inode alive until coverage has been checked.
+        # A normal budget.write replaces it without modifying the original.
+        fd = disk.directory(path.parent)
+        stack.callback(os.close, fd)
+        source = stack.enter_context(os.fdopen(disk.Store(fd).open(path.name, os.O_RDONLY), 'rb'))
+        info = os.fstat(source.fileno())
+        raw = source.read()
+        if _version(info) != _version(os.fstat(source.fileno())):
+            raise ValueError('Budget ledger changed while reading')
+        # json.loads(bytes) auto-detects BOM/UTF-16/UTF-32, unlike the
+        # original text reader. Never broaden accepted ledger encodings.
+        return cls(fd, source, info, raw, _decode_ledger(cfg, raw.decode('utf-8')))
+
+    def published(self, cfg, path, manifest):
+        from ag import attempt, autonomy_submission as records
+        ledger = ledger_path(cfg)
+        old = self.info
+        # Unlink changes link count and ctime. The old data and permissions
+        # must still be exactly the ones used to check this generation.
+        held = os.fstat(self.source.fileno())
+        if (held.st_nlink != 0 or held.st_mode != old.st_mode or held.st_mtime_ns != old.st_mtime_ns
+                or held.st_uid != old.st_uid or held.st_gid != old.st_gid):
+            return False
+        self.source.seek(0)
+        if self.source.read() != self.raw:
+            return False
+        with ExitStack() as stack:
+            new = _Generation.open(cfg, ledger, stack)
+            if (not os.path.samestat(os.fstat(self.directory), os.fstat(new.directory))
+                    or new.info.st_dev != old.st_dev or new.info.st_ino == old.st_ino
+                    or new.info.st_uid != old.st_uid or stat.S_IMODE(new.info.st_mode) != 0o600
+                    or new.info.st_nlink != 1 or new.info.st_mtime_ns < old.st_mtime_ns):
+                return False
+            # Only reserve()'s exact extension, with no removed, settled or
+            # otherwise changed old rows, can explain this particular omission.
+            if new.raw != json.dumps(new.value, indent=2).encode():
+                return False
+            previous, current = self.value['attempts'], new.value['attempts']
+            if (path.name not in current or dict(new.value, attempts=previous) != self.value
+                    or any(current.get(aid) != row for aid, row in previous.items())):
+                return False
+            with records._capture_reads():
+                for aid in current.keys() - previous.keys():
+                    row = current[aid]
+                    if row.get('state') != 'reserved' or row.get('used') != 0 or set(row) != {
+                            'state', 'used', 'reserved', 'bundle_sha256'}:
+                        return False
+                    target, frozen, _, _ = _reservation(cfg, aid, row)
+                    if aid == path.name and (target != path or manifest != frozen):
+                        return False
+                    if (records._read_file(target / '.submit-claim') != records._CLAIM
+                            or disk.decode(records._read_file(target / 'manifest.json')) != frozen):
+                        return False
+                    attempt.verified_files(cfg, target, frozen)
+            return _version(new.info) == _version(ledger.lstat()) == _version(os.fstat(new.source.fileno()))
+
+
+def _version(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _require_covered(path, manifest, current, job, rows, *, generation=None, cfg=None):
     from ag import study
     if manifest['attempt_id'] in rows:
         return
     claim = study.local_path(path.parent.parent, path / '.submit-claim')
-    if claim.exists():
+    claimed = claim.exists()
+    if claimed:
         reason = 'claimed Attempt'
     elif job is not None or current['state'] != 'prepared':
         reason = 'submission trace'
     else:
         return
-    raise ValueError(f'Attempt {path.name} (study {manifest["study_id"]}): {reason} missing from budget ledger; human reconciliation required')
+    message = (f'Attempt {path.name} (study {manifest["study_id"]}): '
+               f'{reason} missing from budget ledger; human reconciliation required')
+    if generation is not None and claimed and generation.published(cfg, path, manifest):
+        raise ReadConflict(message)
+    raise ValueError(message)
 
 
 def _check_history(cfg, rows):
@@ -53,10 +139,13 @@ def _check_history(cfg, rows):
 
 
 def _load(cfg, path):
-    from ag._autonomy_store import decode
     if path.is_symlink():
         raise ValueError('Budget ledger must not be a symbolic link')
-    value = decode(path.read_text())
+    return _decode_ledger(cfg, path.read_text())
+
+
+def _decode_ledger(cfg, raw):
+    value = disk.decode(raw)
     if not isinstance(value, dict) or value.get('cluster') != cfg['_cluster'] or not isinstance(value.get('attempts'), dict):
         raise ValueError('Invalid cluster budget ledger')
     for aid, row in value['attempts'].items():
@@ -85,7 +174,6 @@ def _reservation(cfg, aid, row):
 
 def _owned_submission_paths(cfg, rows):
     from ag import attempt, study, autonomy_submission as accounting
-    from ag import _autonomy_store as disk
 
     root = str(Path(cfg['local']['studies_root']).absolute())
     location = Path.home() / '.config/ag/autonomy-reservations'
@@ -117,10 +205,20 @@ def _owned_submission_paths(cfg, rows):
     return candidates
 
 
-def read(cfg, *, full=False):
+def read(cfg, *, full=False, monitor=False):
+    with ExitStack() as stack:
+        return _read(cfg, full, stack if monitor and not full else None)
+
+
+def _read(cfg, full, monitor_stack):
     from ag import attempt, autonomy_submission
+    generation = None
     try:
-        value = _load(cfg, ledger_path(cfg))
+        if monitor_stack is None:
+            value = _load(cfg, ledger_path(cfg))
+        else:
+            generation = _Generation.open(cfg, ledger_path(cfg), monitor_stack)
+            value = generation.value
     except FileNotFoundError:
         # An absent ledger is empty only when no submission evidence exists.
         try:
@@ -153,12 +251,12 @@ def read(cfg, *, full=False):
                 raise exc from history
         raise
     if not full:
-        candidates = autonomy_submission.registered_submission_paths(cfg, known=rows)
+        candidates = autonomy_submission.registered_submission_paths(cfg, known=rows, monitor=generation is not None)
         candidates.update(_owned_submission_paths(cfg, rows))
         for path in sorted(candidates):
             record = attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
             if record is not None:
-                _require_covered(path, *record, rows)
+                _require_covered(path, *record, rows, generation=generation, cfg=cfg)
     return value
 
 
@@ -279,7 +377,7 @@ def unobserved_cores(cfg, jobs, ledger, *, exclude=None):
     return cores
 
 
-def shared_ledgers(cfg, *, full=False):
+def shared_ledgers(cfg, *, full=False, monitor=False):
     """Read peers only, under submit's existing config-directory lock.
 
     A missing ledger may start empty only without any local submission trace.
@@ -288,7 +386,10 @@ def shared_ledgers(cfg, *, full=False):
     ledgers = {}
     for name, entry in shared_clusters(cfg).items():
         try:
-            ledgers[name] = read(entry, full=full)
+            ledgers[name] = read(entry, full=full, monitor=monitor)
+        except (_writer_reads.WriterAppend, ReadConflict) as exc:
+            message = f'Cluster {name}: cannot read budget-{name}.json ({redact_stderr(exc, entry)})'
+            raise ReadConflict(message) from exc
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             raise ValueError(f'Cluster {name}: cannot read budget-{name}.json ({redact_stderr(exc, entry)})') from None
     return ledgers

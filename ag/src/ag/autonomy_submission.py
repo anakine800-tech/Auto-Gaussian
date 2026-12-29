@@ -19,7 +19,7 @@ import re
 import stat
 
 from ag import approval, attempt, state, study, submission, _study_directory
-from ag import _autonomy_store as disk
+from ag import _autonomy_store as disk, _writer_reads
 from ag.config import cluster_name
 
 
@@ -347,6 +347,9 @@ class _EvidenceReads:
         self.identities = {}
         self.journals = {}
         self.writer_groups = {}
+        self.writer_cache = []
+        self.writer_versions = None
+        self.monitor_groups = {}
         self.pbs_origin = None
         self.final_retirements = None
         self.cutover = None
@@ -383,15 +386,23 @@ class _EvidenceReads:
             finally:
                 os.close(fd)
         for path, expected in self.directories.items():
+            if path in self.monitor_groups:
+                # The full inventory below also covers the original directory.
+                _require(self.writer_groups[path][0] == expected, 'Evidence directory changed during reading')
+                continue
             fd = disk.directory(path)
             try:
                 _require(_fingerprint(os.fstat(fd)) == expected, 'Evidence directory changed before publication')
             finally:
                 os.close(fd)
+        conflict = None
         for path, expected in self.writer_groups.items():
             fd = disk.directory(path)
             try:
-                _require(_writer_group_stamp(fd) == expected, 'Manual writer evidence changed before publication')
+                current = _writer_group_stamp(fd)
+                if current != expected:
+                    _verify_append(fd, self.monitor_groups.get(path), expected, current)
+                    conflict = _writer_reads.WriterAppend('Manual writer evidence changed before publication')
             finally:
                 os.close(fd)
         for path, expected in self.files.items():
@@ -399,6 +410,8 @@ class _EvidenceReads:
                 _require(_file_metadata(path) == expected, 'Evidence file changed before publication')
         if self.cutover is not None:
             self.cutover.verify()
+        if conflict is not None:
+            raise conflict
 
 
 @contextmanager
@@ -408,6 +421,8 @@ def _capture_reads(*, diagnostic=False):
     try:
         yield captured
         captured.verify()
+        for verified in captured.writer_cache:
+            _writer_reads.remember(*verified)
     finally:
         _CAPTURE_READS.reset(token)
 
@@ -593,6 +608,7 @@ class _PbsDirectories:
         self.retirement = retirement
         self.final_members = set()
         self.cutover = None
+        self.sealed_writers = set()
 
     def identity(self, path):
         path = Path(path)
@@ -632,6 +648,8 @@ class _PbsDirectories:
                 from ag._pbs_legacy_directories import LegacyDirectories
                 self.legacy = LegacyDirectories(_CAPTURE_READS.get(), retirement=self.retirement)
             return self.legacy.matches(Path(path), record, raw, source, live)
+        if matches and 'writer_id' in record:
+            self.sealed_writers.add(source)
         return matches
 
     def verify(self):
@@ -2453,9 +2471,7 @@ def _claimed_study_path(raw):
     return path
 
 
-# Repeated checks in one process can avoid reopening immutable writer files.
-# The cache is usable only with this exact directory and every file unchanged.
-_WRITER_EVIDENCE = {}
+_WRITER_EVIDENCE = _writer_reads._CACHE
 
 
 def _writer_group_stamp(fd):
@@ -2484,46 +2500,88 @@ class _WriterLocations:
                         for name in ('study_device', 'study_inode')))
 
 
-def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False):
+def _verify_append(fd, path, before, after):
+    """Revalidate every affected pair including the old half of a new completion."""
     from ag.autonomy import _manual_writer_records
-    stamp = _writer_group_stamp(writers.fd)
-    key = location, type(binding)
-    directory = binding.identity(path)
+    names = _writer_reads.appended(before, after) if path is not None else ()
+    _require(names, 'Manual writer evidence changed before publication')
+    identity = study_identity(path)
+    rows = _manual_writer_records(disk.Store(fd), path, identity, allow_stale=True, filenames=names)
+    for row in rows.values():
+        claim = row['claim']
+        _require(claim.get('action') != 'submit' or claim['attempt_ids'],
+                 'Manual submit has no Attempt identities')
+    _require(after == _writer_group_stamp(fd) and study_identity(path) == identity,
+             'Manual writer evidence changed while checking the append')
+
+
+def _guard_writer_records(writers, path, identity, remount_eligible):
+    location = Path.home() / '.config/ag/manual-writers' / identity['study_key']
+    return _manual_writer_rows(writers, location, path, binding=None, directory=identity,
+                               remount_eligible=remount_eligible)
+
+
+def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False,
+                        directory=None, remount_eligible=None, stamp=None, monitor=False):
+    from ag.autonomy import _manual_writer_records
+    reads = _CAPTURE_READS.get() if binding is not None else None
+    versions = reads.writer_versions if reads is not None else None
+    if versions is None:
+        versions = _writer_reads.snapshot()
+    stamp = stamp or _writer_group_stamp(writers.fd)
+    directory = directory if binding is None else binding.identity(path)
     identity = {name: directory[name] for name in ('study_key', 'study_device', 'study_inode')}
     cutover = getattr(binding, 'cutover', None)
     reviewed = cutover is not None and path in cutover.originals.sources
-    cached = None if reviewed else _WRITER_EVIDENCE.get(key)
-    if cached is not None and cached[:2] == (directory, stamp):
-        rows = cached[2]
-        if not allow_stale:
-            for writer, row in rows.items():
-                if row['closed']:
-                    continue
-                fd = writers.open(writer + '.claim.json', os.O_RDONLY)
-                try:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        pass
-                    else:
-                        raise ValueError('Unfinished manual writer has no live owner; inspect manual-writers and explicitly release-writer')
-                finally:
-                    os.close(fd)
+    key = _writer_reads.Group(path, location, stamp[0][:3], type(binding),
+                              tuple(sorted(directory.items())), identity['study_device'])
+    previous = versions.get(key)
+    if reviewed:
+        # Cutover requires its own original evidence and file receipts.
+        rows, names = {}, None
     else:
-        rows = _manual_writer_records(writers, path, identity, pbs_dirs=binding, allow_stale=allow_stale)
-        _require(stamp == _writer_group_stamp(writers.fd), 'Manual writer evidence changed during reading')
-        # A prior APFS mount generation can require live FSEvents or retirement
-        # verification. Never cache that result for account attribution.
-        if not reviewed and (isinstance(binding, _WriterLocations) or all(
-                row['claim']['study_device'] == identity['study_device'] for row in rows.values())):
-            if len(_WRITER_EVIDENCE) >= 128:
-                _WRITER_EVIDENCE.clear()
-            _WRITER_EVIDENCE[key] = directory, stamp, rows
-    _CAPTURE_READS.get().writer_groups[location] = stamp
+        rows, names = _writer_reads.select(previous, stamp)
+        if isinstance(binding, _PbsDirectories):
+            # Only same-device ordinary pairs reach here. A seal still needs its
+            # own live check. Use the pinned directory and the full final walk.
+            for wid, row in rows.items():
+                if row['sealed']:
+                    with os.fdopen(writers.open(wid + '.claim.json', os.O_RDONLY), 'rb') as source:
+                        _require(_study_directory.matches_binding(
+                            source.fileno(), row['raw'], directory.get('apfs_directory_sha256')) is True,
+                            'Manual writer study binding changed or claim is missing')
+    if names is None or names:
+        fresh = _manual_writer_records(writers, path, identity, pbs_dirs=binding,
+                    allow_stale=allow_stale, remount_eligible=remount_eligible, filenames=names)
+        if isinstance(binding, _PbsDirectories):
+            for wid, row in fresh.items():
+                row['sealed'] = location / (wid + '.claim.json') in binding.sealed_writers
+        rows.update(fresh)
+    if binding is None:
+        # Guard scans have no outer evidence receipt. Reopen by name before
+        # caching, while still under the original machine mutex.
+        fd = disk.directory(location)
+        try:
+            _require(stamp == _writer_group_stamp(fd), 'Manual writer evidence changed during reading')
+        finally:
+            os.close(fd)
+        _writer_reads.remember(key, stamp, rows, previous)
+    else:
+        if names is None or names:
+            after = _writer_group_stamp(writers.fd)
+            # Validate a possible extension at the final receipt boundary, after
+            # all other groups and files can still veto the classification.
+            _require(stamp == after or (monitor and _writer_reads.appended(stamp, after)),
+                     'Manual writer evidence changed during reading')
+        reads.writer_groups[location] = stamp
+        if monitor:
+            reads.monitor_groups[location] = path
+        if not reviewed:
+            reads.writer_cache.append((key, stamp, rows, previous))
     return rows
 
 
-def registered_submission_paths(cfg, *, known=(), writing_only=False):
+def registered_submission_paths(cfg, *, known=(), writing_only=False, monitor=False):
     """Locate submission claims via durable registration instead of a root walk.
 
     The Slurm ledger checks closed writers as well. Every manual submit
@@ -2539,20 +2597,24 @@ def registered_submission_paths(cfg, *, known=(), writing_only=False):
                 registry = None
             if registry is not None:
                 location = Path.home() / '.config/ag/manual-writers'
+                reads.writer_versions = _writer_reads.snapshot()
                 reads.directory(location, registry.fd)
                 for key in os.listdir(registry.fd):
                     with disk.manual_writers(key) as writers:
                         _require(writers is not None, 'Manual writer registration disappeared')
                         group = location / key
                         reads.directory(group, writers.fd)
-                        seeds = sorted(n for n in os.listdir(writers.fd) if n.endswith('.claim.json'))
+                        stamp = _writer_group_stamp(writers.fd) if monitor else None
+                        names = (name for name, _ in stamp[1]) if stamp else os.listdir(writers.fd)
+                        seeds = sorted(n for n in names if n.endswith('.claim.json'))
                         _require(bool(seeds), 'Manual study registration has no claim')
                         path = _claimed_study_path(_read_file(group / seeds[0]))
                         _require(sha256(str(path).encode()).hexdigest() == key,
                                  'Manual study location does not match its registry key')
                         if path.parent != root:
                             continue
-                        rows = _manual_writer_rows(writers, group, path, binding=_WriterLocations(key), allow_stale=True)
+                        rows = _manual_writer_rows(writers, group, path, binding=_WriterLocations(key),
+                                                   allow_stale=True, stamp=stamp, monitor=monitor)
                         ids = set()
                         legacy = False
                         for row in rows.values():
