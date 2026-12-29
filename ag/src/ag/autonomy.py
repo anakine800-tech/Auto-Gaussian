@@ -1480,7 +1480,8 @@ def object_refused(cfg, name, run_id, token, object_id, reason, *, unknown_attem
 
 
 @contextmanager
-def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_cluster=None):
+def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_cluster=None,
+                       review_attempt_ids=None):
     """Register a manual operation without holding a study/machine mutex over IO.
 
     A paused round admits manual writes only without a live 90-minute lease.
@@ -1491,6 +1492,8 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
     """
     from ag.autonomy_submission import machine_lock, study_identity, _publish_study_record, _guard_writer_records
     if action is not None:
+        if review_attempt_ids is not None:
+            raise ValueError('Local review targets cannot replace manual action targets')
         if attempt_ids is None:
             attempt_ids = []
         elif isinstance(attempt_ids, list):
@@ -1498,6 +1501,10 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
         _manual_action(action, attempt_ids)
     elif attempt_ids is not None:
         raise ValueError('Manual writer Attempt IDs require an action')
+    elif review_attempt_ids is not None:
+        # Keep legacy review claims in their original schema. These targets
+        # are used only to check the local operation at entry and exit.
+        review_attempt_ids = tuple(review_attempt_ids)
     writerfd = None
     try:
         with machine_lock():
@@ -1516,10 +1523,11 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
                 if action == 'prepare':
                     return (not attempt_ids and prepare_cluster is not None
                             and scheduler_kind(select_cluster(cfg, prepare_cluster)) in ('pbs', 'slurm'))
-                if not attempt_ids:
+                targets = attempt_ids if action is not None else review_attempt_ids
+                if not targets:
                     return False
-                schedulers = {scheduler_kind(for_manifest(cfg, read_manifest(root / 'attempts' / value)))
-                              for value in attempt_ids}
+                manifests = (read_manifest(root / 'attempts' / study.identifier(value)) for value in targets)
+                schedulers = {scheduler_kind(for_manifest(cfg, manifest)) for manifest in manifests}
                 return schedulers in ({'pbs'}, {'slurm'})
             present = os.path.lexists(directory)
             with disk.locked(cfg, name, write=True) if present else nullcontext() as store:
@@ -1544,7 +1552,7 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
                     # A fresh scan alone misses a removed pair or a claim rewritten
                     # to look local. Pin only completed remount evidence, allowing appends.
                     pinned = {}
-                    if action == 'prepare':
+                    if action in ('prepare', 'facts') or review_attempt_ids is not None:
                         for key, previous in records.items():
                             if previous['claim']['study_device'] != identity['study_device']:
                                 pinned[key] = (previous['raw'], disk.encode(previous['complete']))
@@ -1615,9 +1623,9 @@ def _writer_directory_matches(claim, raw, root, identity, pbs_dirs):
 
 
 def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs=None, diagnostic_only=False,
-                           remount_eligible=None, filenames=None):
+                           remount_eligible=None, filenames=None, inspect_origins=False):
     """Validate writer evidence. The lock-free diagnostic refuses every unfinished writer."""
-    from ag.autonomy_submission import _read_file, sealed_writer_remount
+    from ag.autonomy_submission import _read_file, _remount_binding
     if store is None:
         return {}
     records = {}
@@ -1669,9 +1677,13 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
                     or completion['claim_sha256'] != sha256(row['raw']).hexdigest()
                     or number(completion['finished_at']) < claim['started_at']):
                 raise ValueError('Manual writer completion does not match its claim')
-            if remounted and not sealed_writer_remount(store, writer_id + '.claim.json', row['raw'], root, identity):
-                raise ValueError('Manual writer lacks a valid original directory seal')
             row['state'] = 'completed'
+            if remounted:
+                binding = _remount_binding(store, writer_id + '.claim.json', row['raw'], root, identity)
+                if binding is None and inspect_origins:
+                    row['state'] = 'origin_unverified'
+                elif binding is not True:
+                    raise ValueError('Manual writer lacks a valid original directory seal')
         elif release is not None:
             if (set(release) != {'schema', 'writer_id', 'claim_sha256', 'released_at', 'quote'}
                     or release['schema'] != 'ag-manual-writer-release/1'
@@ -1697,8 +1709,27 @@ def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs
                 os.close(fd)
         row['complete'] = completion
         row['release'] = release
-        row['closed'] = completion is not None or release is not None
+        row['closed'] = row['state'] in ('completed', 'released')
     return records
+
+
+def _writer_history(root, identity, *, inspect_only=False):
+    """Check occupancy under machine_lock, without authorizing a new manual operation."""
+    from ag.autonomy_submission import _writer_group_stamp, study_identity
+    with disk.manual_writers(identity['study_key']) as store:
+        if store is None:
+            return {}
+        before = _writer_group_stamp(store.fd)
+        # No target scheduler here. Every drifted claim still needs its own
+        # completion and seal. Only the read-only listing can show unknowns.
+        rows = _manual_writer_records(store, root, identity, remount_eligible=lambda: True,
+                                      allow_stale=inspect_only, inspect_origins=inspect_only,
+                                      filenames=[name for name, _ in before[1]])
+        with disk.manual_writers(identity['study_key']) as current:
+            if (current is None or _writer_group_stamp(current.fd) != before
+                    or study_identity(root) != identity):
+                raise ValueError('Manual writer evidence changed during inspection')
+        return rows
 
 
 def _require_no_manual_writer(cfg, name):
@@ -1708,9 +1739,8 @@ def _require_no_manual_writer(cfg, name):
     root = study.locate(cfg, name)
     identity = study_identity(root)
     guard_writer(identity['study_key'])
-    with disk.manual_writers(identity['study_key']) as store:
-        if any(not row['closed'] for row in _manual_writer_records(store, root, identity).values()):
-            raise ValueError('An in-flight manual writer excludes autonomous progression')
+    if any(not row['closed'] for row in _writer_history(root, identity).values()):
+        raise ValueError('An in-flight manual writer excludes autonomous progression')
 
 
 def manual_writers(cfg, name):
@@ -1726,18 +1756,17 @@ def manual_writers(cfg, name):
             if os.path.lexists(Path.home() / '.config' / 'ag' / 'manual-writers'):
                 raise ValueError('Manual writer evidence exists but its machine mutex is missing')
             return result
-        with disk.manual_writers(identity['study_key']) as store:
-            records = _manual_writer_records(store, root, identity, allow_stale=True)
-            for writer_id, row in sorted(records.items()):
-                claim = row['claim']
-                item = dict(writer_id=writer_id, state=row['state'], claim_sha256=sha256(row['raw']).hexdigest(),
-                            action=claim.get('action'), attempt_ids=claim.get('attempt_ids', []),
-                            started_at=claim['started_at'])
-                if row['complete']:
-                    item['finished_at'] = row['complete']['finished_at']
-                if row['release']:
-                    item.update(released_at=row['release']['released_at'], quote=row['release']['quote'])
-                result['writers'].append(item)
+        records = _writer_history(root, identity, inspect_only=True)
+        for writer_id, row in sorted(records.items()):
+            claim = row['claim']
+            item = dict(writer_id=writer_id, state=row['state'], claim_sha256=sha256(row['raw']).hexdigest(),
+                        action=claim.get('action'), attempt_ids=claim.get('attempt_ids', []),
+                        started_at=claim['started_at'])
+            if row['complete']:
+                item['finished_at'] = row['complete']['finished_at']
+            if row['release']:
+                item.update(released_at=row['release']['released_at'], quote=row['release']['quote'])
+            result['writers'].append(item)
     return result
 
 

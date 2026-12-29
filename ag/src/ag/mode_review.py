@@ -207,7 +207,7 @@ def read_modes(block):
 
 
 def create(attempt, study, pairs, out=None, mode=1, amplitude=0.3, *,
-           offline=False, run_id=None, token=None, plan_sha256=None):
+           offline=False, run_id=None, token=None, plan_sha256=None, cfg=None):
     if offline and (out is not None or any(v is not None for v in (run_id, token, plan_sha256))):
         raise ValueError('--offline cannot be combined with --out, --run, --token or --plan-sha256')
     if not offline and out is None:
@@ -228,7 +228,7 @@ def create(attempt, study, pairs, out=None, mode=1, amplitude=0.3, *,
 
             destination = publish(root, attempt, manifest_hash, payloads, verify_offline_source)
         return dict(report, offline_review=str(destination))
-    with _local_review_write(root, run_id=run_id, token=token,
+    with _local_review_write(root, run_id=run_id, token=token, cfg=cfg, attempt_ids=[attempt],
                              plan_sha256=plan_sha256) as publication, ExitStack() as sources:
         target = Path(out).expanduser()
         if not target.is_absolute():

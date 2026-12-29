@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from ag import autonomy, autonomy_submission as records, config, study
+from ag import autonomy, autonomy_submission as records, config, overview, study
 from test_autonomy_submission import install_owned, selector
 from test_core import cfg, prepared
 from test_t216_reservation_audit import snapshot
@@ -80,7 +80,7 @@ def test_two_historical_devices_require_every_original_claim(cfg, mounts, tmp_pa
     assert snapshot(Path.home()) == before
 
 
-def test_remounted_owned_reservation_is_only_read_for_pbs(cfg, mounts, prepared, selector, monkeypatch):
+def test_remounted_owned_reservation_keeps_exact_ownership(cfg, mounts, prepared, selector, monkeypatch):
     devices, digests = mounts
     path, _ = prepared
     root = path.parent.parent
@@ -92,10 +92,16 @@ def test_remounted_owned_reservation_is_only_read_for_pbs(cfg, mounts, prepared,
     before = snapshot(Path.home())
     placement, = records.read_pbs_reservations(cfg)['placements']
     assert placement['record_sha256'] == saved['sha256'] and placement['cores'] == 8
-    with pytest.raises(ValueError, match='moved, copied or replaced'):
-        records.read_reservations(cfg)
-    with pytest.raises(ValueError, match='moved, copied or replaced'):
+    records._register_study(root)
+    assert records._record_path(saved['record']) == path
+    general, = records.read_reservations(cfg)['placements']
+    assert general['record_sha256'] == saved['sha256'] and general['cores'] == 8
+    with pytest.raises(ValueError, match='dispatch boundary'):
         records.verified_authorization(path, saved['authorization'])
+    current['submissions'][path.name]['dispatch_started'] = {'at': 1002}
+    assert records.verified_authorization(path, saved['authorization']) == saved['authorization']
+    with pytest.raises(ValueError, match='exact reserved ownership'):
+        records.verified_authorization(path, dict(saved['authorization'], round_id='other'))
     from ag import budget
     root_cfg = dict(cfg, clusters={'default': cfg, 'batch': dict(cfg, scheduler='slurm', partition='fixture')})
     batch = config.select_cluster(root_cfg, 'batch')
@@ -103,6 +109,115 @@ def test_remounted_owned_reservation_is_only_read_for_pbs(cfg, mounts, prepared,
     budget.write(batch, ledger)
     assert budget.read(batch) == ledger
     assert snapshot(Path.home()) == before
+
+
+@pytest.mark.parametrize('target', ['autonomy-studies', 'autonomy-reservations'])
+@pytest.mark.parametrize('damage', ['unsealed', 'copy', 'changed-volume', 'replaced-directory'])
+def test_general_remount_requires_each_original(cfg, mounts, prepared, selector, tmp_path, monkeypatch, target, damage):
+    devices, digests = mounts
+    path, _ = prepared
+    root = path.parent.parent
+    publish = records._publish_study_record
+
+    def publish_one(store, name, raw, location, identity):
+        if damage == 'unsealed' and (target == 'autonomy-studies') == (name == identity['study_key'] + '.json'):
+            store.exclusive(name, raw)
+        else:
+            publish(store, name, raw, location, identity)
+
+    monkeypatch.setattr(records, '_publish_study_record', publish_one)
+    saved, current = install_owned(cfg, path, selector[0])
+    devices[root] = 1
+    original, = (Path.home() / '.config/ag' / target).glob('*.json')
+    if damage == 'copy':
+        previous = original.rename(tmp_path / 'original')
+        original.write_bytes(previous.read_bytes())
+    elif damage == 'changed-volume':
+        digests[root] = 'b' * 64
+    elif damage == 'replaced-directory':
+        root.rename(tmp_path / 'previous')
+        study.init(cfg, root.name)
+    before = snapshot(Path.home())
+    with pytest.raises(ValueError, match='moved, copied or replaced'):
+        records.read_reservations(cfg, states={str(root): current})
+    if target == 'autonomy-studies':
+        with pytest.raises(ValueError, match='directory identity changed'):
+            records._register_study(root)
+    else:
+        with pytest.raises(ValueError, match='moved, copied or replaced'):
+            records._record_path(saved['record'])
+    assert snapshot(Path.home()) == before
+
+
+def test_remounted_history_keeps_live_writer_and_blocks_start(cfg, mounts, prepared, monkeypatch):
+    devices, _ = mounts
+    path, _ = prepared
+    root = path.parent.parent
+    devices[root] = 1
+    before = snapshot(Path.home())
+    assert overview._study_summary(cfg, root, 0)['manual_writers'] == []
+    assert [row['state'] for row in autonomy.manual_writers(cfg, root.name)['writers']] == ['completed']
+    assert snapshot(Path.home()) == before
+    with autonomy.manual_write_guard(cfg, root.name, action='status', attempt_ids=[path.name]) as owner:
+        row = overview._study_summary(cfg, root, 0)
+        active, = row['manual_writers']
+        assert active['writer_id'] == owner['writer_id'] and active['state'] == 'active'
+        with pytest.raises(ValueError, match='in-flight manual writer'):
+            autonomy.initialize(cfg, root.name)
+        with monkeypatch.context() as missing:
+            missing.setattr(records._study_directory, 'matches_binding', lambda *_: None)
+            row = overview._study_summary(cfg, root, 0)
+            assert row['manual_writers'] == [active] and row['manual_writers_status'] == 'origin_unverified'
+    assert autonomy.initialize(cfg, root.name)['state']['phase'] == 'ended'
+    assert overview._study_summary(cfg, root, 0)['manual_writers'] == []
+
+
+@pytest.mark.parametrize('damage', ['unsealed', 'missing-volume', 'wrong-volume', 'missing-completion',
+                                     'edited', 'path', 'inode'])
+def test_overview_never_clears_unverified_history(cfg, mounts, tmp_path, damage):
+    from hashlib import sha256
+    devices, digests = mounts
+    study.init(cfg, 'original')
+    root = study.locate(cfg, 'original')
+    if damage == 'unsealed':
+        digests[root] = None
+    with autonomy.manual_write_guard(cfg, root.name, action='prepare') as writer:
+        pass
+    bucket = Path.home() / '.config/ag/manual-writers' / writer['study_key']
+    claim, = bucket.glob('*.claim.json')
+    receipt, = bucket.glob('*.complete.json')
+    devices[root] = 1
+    digests[root] = 'b' * 64 if damage == 'wrong-volume' else 'a' * 64
+    if damage == 'missing-volume':
+        digests[root] = None
+    elif damage == 'missing-completion':
+        receipt.unlink()
+    elif damage in ('edited', 'path'):
+        value = autonomy.disk.decode(claim.read_bytes())
+        if damage == 'path':
+            value['study_path'] = str(root.with_name('other'))
+        else:
+            value['started_at'] -= 1
+        raw = autonomy.disk.encode(value)
+        claim.write_bytes(raw)
+        completion = autonomy.disk.decode(receipt.read_bytes())
+        receipt.write_bytes(autonomy.disk.encode(dict(completion, claim_sha256=sha256(raw).hexdigest())))
+    elif damage == 'inode':
+        root.rename(tmp_path / 'previous')
+        study.init(cfg, root.name)
+
+    before = snapshot(Path.home())
+    row, = overview.summarize(cfg, root.name)['studies']
+    assert row['study_id'] == root.name and row['phase'] == 'manual' and row['manual_writers'] is None
+    if damage in ('unsealed', 'missing-volume'):
+        assert row['manual_writers_status'] == 'origin_unverified'
+        item, = autonomy.manual_writers(cfg, root.name)['writers']
+        assert item['state'] == 'origin_unverified' and 'finished_at' in item
+    else:
+        assert row['manual_writers_status'] == 'invalid_evidence'
+    with pytest.raises(ValueError, match='binding changed|directory seal'):
+        autonomy.initialize(cfg, root.name)
+    assert snapshot(Path.home()) == before and not (root / 'autonomy').exists()
 
 
 @pytest.mark.parametrize('mutation', ['sibling', 'attempt', 'claim', 'status', 'writer-bytes'])
