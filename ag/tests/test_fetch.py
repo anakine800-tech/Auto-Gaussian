@@ -145,6 +145,85 @@ def unchanged(before):
         assert p.stat().st_mtime_ns == mtime
 
 
+def test_normal_fetch_stages_verified_empty_and_probes_twice(cfg, prepared):
+    path, _ = prepared
+    finish(path)
+    fake = ReadOnlyFake({'water.log': b'log', 'job.pbs.out': b''})
+    result = fetch.fetch(cfg, path, fake)
+    probe = ('fetch_probes', ('file_0', 'file_1'))
+    assert fake.calls == [probe, ('download', 'water.log'), probe]
+    assert result['state'] == 'fetched'
+    assert result['files'] == list(fake.files)
+    for name, data in fake.files.items():
+        output = path / 'outputs' / name
+        staged, = (path / 'outputs/.partial').glob('fetch-*/' + name)
+        assert output.samefile(staged) and output.read_bytes() == data
+
+
+@pytest.mark.parametrize('failure', ['missing', 'bad_hash', 'grew', 'changed_hash', 'collision', 'local_write'])
+def test_normal_fetch_empty_refuses_unverified_bytes(cfg, prepared, monkeypatch, failure):
+    path, _ = prepared
+    finish(path)
+    output = path / 'outputs'
+    name = 'job.pbs.out'
+    fake = ReadOnlyFake({'water.log': b'log', name: b''})
+    error, match = ValueError, 'hash/size mismatch'
+    if failure == 'missing':
+        del fake.files[name]
+        error, match = TransportError, 'missing'
+    elif failure in ('bad_hash', 'changed_hash'):
+        run = fake.run
+
+        def wrong_digest(command):
+            reply = run(command)
+            if command.operation == 'metadata' and (failure == 'bad_hash' or fake.downloaded):
+                return Result(stdout=reply.stdout.replace(sha256(b'').hexdigest(), '0' * 64))
+            return reply
+
+        monkeypatch.setattr(fake, 'run', wrong_digest)
+    elif failure == 'grew':
+        fake.after_download = lambda: fake.files.update({name: b'new bytes'})
+    elif failure == 'collision':
+        def occupy():
+            stage, = (output / '.partial').glob('fetch-*')
+            (stage / name).write_bytes(b'preserve')
+
+        fake.after_download = occupy
+        error, match = FileExistsError, None
+    else:
+        verify = fetch._local_matches
+
+        def corrupt(root, target, *args, **kwargs):
+            if target.name == name:
+                assert target.read_bytes() == b''
+                target.write_bytes(b'changed after creation')
+            return verify(root, target, *args, **kwargs)
+
+        monkeypatch.setattr(fetch, '_local_matches', corrupt)
+
+    with pytest.raises(error, match=match):
+        fetch.fetch(cfg, path, fake)
+    assert state.read(path)['state'] == 'finished'
+    assert not (output / 'water.log').exists() and not (output / name).exists()
+    if failure == 'collision':
+        staged, = (output / '.partial').glob('fetch-*/' + name)
+        assert staged.read_bytes() == b'preserve'
+    if failure == 'missing':
+        assert not fake.downloaded
+    elif failure == 'bad_hash':
+        assert fake.downloaded == ['water.log', name]
+    else:
+        assert fake.downloaded == ['water.log']
+
+
+def test_add_missing_still_downloads_verified_empty(cfg, fetched):
+    path, fake = fetched
+    fake.files['job.pbs.out'] = b''
+    assert fetch.fetch(cfg, path, fake, add_missing=True)['files'] == ['job.pbs.out']
+    assert fake.downloaded == ['job.pbs.out']
+    assert (path / 'outputs/job.pbs.out').read_bytes() == b''
+
+
 def test_add_missing_only_downloads_missing_and_keeps_original_records(cfg, fetched):
     path, fake = fetched
     before = snapshot(path.parent.parent)

@@ -1,6 +1,7 @@
 """Gaussian/cclib and text output readers. Optional libraries load only on use."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from functools import cache
 import io
 import math
 import re
@@ -597,8 +598,45 @@ def final_scf_spin(text):
     return facts
 
 
+@cache
+def _gaussian_io():
+    """Keep cclib's detector and parser, deferring two expensive imports.
+
+    Even importing Gaussian directly runs cclib 1.8's package initializers.
+    pandas is for ccframe, and scipy.spatial is only needed when cclib
+    rotates gradients. Let the real modules load on first attribute use.
+    """
+    from importlib.machinery import PathFinder, SourceFileLoader
+    from importlib.util import LazyLoader
+    import sys
+    from threading import get_ident
+
+    owner = get_ident()
+
+    class DeferImports:
+        def find_spec(self, fullname, path=None, target=None):
+            if (fullname not in ('pandas', 'scipy.spatial') or target is not None
+                    or get_ident() != owner):
+                return None
+            spec = PathFinder.find_spec(fullname, path)
+            if spec and isinstance(spec.loader, SourceFileLoader):
+                spec.loader = LazyLoader(spec.loader)
+            return spec
+
+    # Preserve higher-priority finders and never replace an existing module.
+    finder = DeferImports()
+    if PathFinder in sys.meta_path:
+        sys.meta_path.insert(sys.meta_path.index(PathFinder), finder)
+    try:
+        import cclib.io
+        return cclib.io
+    finally:
+        if finder in sys.meta_path:
+            sys.meta_path.remove(finder)
+
+
 def _parse_gaussian_section(text, *, internal=False):
-    from cclib.io import ccread
+    ccread = _gaussian_io().ccread
     from cclib.parser.utils import PeriodicTable, convertor
 
     facts = termination(text, 'Normal termination of Gaussian')
@@ -648,7 +686,8 @@ def _parse_gaussian_section(text, *, internal=False):
     facts['final_geometry_orientation'] = None
     if data is not None and hasattr(data, 'atomcoords') and hasattr(data, 'atomnos'):
         coords = data.atomcoords[-1]
-        elements = [PeriodicTable().element[int(n)] for n in data.atomnos]
+        table = PeriodicTable().element
+        elements = [table[int(n)] for n in data.atomnos]
         geometry = xyz_text(elements, coords)
         # cclib prefers Standard; without it, it uses Input/Z-Matrix coordinates.
         # Label only a frame whose printed coordinates actually match the export.

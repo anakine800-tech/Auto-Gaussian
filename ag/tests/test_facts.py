@@ -130,6 +130,72 @@ except SystemExit as exc:
     subprocess.run([sys.executable, '-c', script], check=True, capture_output=True)
 
 
+def test_cold_gaussian_facts_match_eager_cclib_byte_for_byte(tmp_path):
+    # Exercise both paths in fresh interpreters regardless of collection order.
+    # Leave water until last: its gradient rotation really uses scipy.spatial.
+    script = '''
+import sys
+import time
+from pathlib import Path
+from ag.facts import build_facts
+
+mode, *attempts = sys.argv[1:]
+start = time.perf_counter()
+if mode == 'eager':
+    import cclib.io
+for index, path in enumerate(attempts):
+    build_facts(Path(path))
+    if index == 0:
+        print(mode, 'first facts seconds', round(time.perf_counter() - start, 3))
+        reader = sys.modules['cclib.io']
+    assert sys.modules['cclib.io'] is reader
+    # Third-party dependencies may register their own importers.
+    assert not any(type(f).__module__ == 'ag._parse_outputs' for f in sys.meta_path)
+    if mode == 'cold':
+        # LazyLoader registers the packages, but must not execute them yet.
+        assert not any(name.startswith('pandas.') for name in sys.modules)
+        if index == 0:
+            assert not any(name.startswith(('scipy.spatial.', 'scipy.linalg.', 'scipy.sparse.'))
+                           for name in sys.modules)
+if mode == 'cold':
+    assert 'scipy.spatial.transform' in sys.modules
+    if 'pandas' in sys.modules:
+        import pandas
+        assert pandas.DataFrame is not None
+'''
+    fixtures = sorted(FIXTURES.glob('*.log'), key=lambda p: (p.name == 'water_opt_freq.log', p.name))
+    outputs = {}
+    for mode in ('eager', 'cold'):
+        paths = [attempt(tmp_path / mode, log.stem, log.name) for log in fixtures]
+        subprocess.run([sys.executable, '-c', script, mode, *paths], check=True)
+        outputs[mode] = {p.name: {f.name: f.read_bytes() for f in [p / 'facts.json', *p.glob('*.xyz')]}
+                         for p in paths}
+    assert outputs['cold'] == outputs['eager']
+
+
+def test_cold_gaussian_import_failure_restores_finders():
+    script = '''
+import sys
+from ag._parse_outputs import _parse_gaussian_section
+
+class Missing:
+    def find_spec(self, name, *args):
+        if name == 'cclib':
+            raise ModuleNotFoundError(name)
+
+sys.meta_path.insert(0, Missing())
+before = sys.meta_path.copy()
+try:
+    _parse_gaussian_section('Gaussian, Inc.')
+except ModuleNotFoundError as exc:
+    assert str(exc) == 'cclib'
+else:
+    raise AssertionError('missing dependency was hidden')
+assert sys.meta_path == before
+'''
+    subprocess.run([sys.executable, '-c', script], check=True)
+
+
 @pytest.mark.skipif(not os.getenv('AG_LOCAL_FIXTURES'), reason='Private local logs are opt-in')
 def test_private_ts_and_optional_irc():
     root = Path(os.environ['AG_LOCAL_FIXTURES'])

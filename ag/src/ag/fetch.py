@@ -20,6 +20,7 @@ from ag.submit import _file_metadata
 # Multiwfn can declare more than a thousand outputs. Keep pinned descriptors
 # for ordinary groups, then use per-file revalidation for larger collections.
 MAX_STAGED_DESCRIPTORS = 128
+_EMPTY_FILE = (0, sha256(b'').hexdigest())
 
 
 def _facts_reason(exc, path, *, conflict=False):
@@ -124,7 +125,8 @@ def fetch(cfg, path, transport, *, add_missing=False, incomplete=False, publicat
     before = _remote_outputs(cfg, m, transport)
     root = Path(cfg['local']['studies_root'])
     with ExitStack() as handles:
-        staged = _download_outputs(cfg, m, transport, stage, before, handles)
+        staged = _download_outputs(cfg, m, transport, stage, before, handles,
+                                   skip_verified_empty=True)
         _recheck_staged(root, staged, before)
         if _remote_outputs(cfg, m, transport) != before:
             raise ValueError('Downloaded file hash/size mismatch or remote output changed; stop')
@@ -187,13 +189,20 @@ def _remote_outputs(cfg, manifest, transport, *, incomplete=False):
     return outputs
 
 
-def _download_outputs(cfg, manifest, transport, stage, expected, handles):
+def _download_outputs(cfg, manifest, transport, stage, expected, handles, *, skip_verified_empty=False):
     root = Path(cfg['local']['studies_root'])
     retain = len(expected) <= MAX_STAGED_DESCRIPTORS
     staged = {}
     for name, metadata in expected.items():
         target = stage / name
-        transport.download(manifest, name, target)
+        # Normal probes require a successful, path-bound response for every
+        # declared file. Only replace the transfer, never either verification.
+        if skip_verified_empty and metadata == _EMPTY_FILE:
+            fd = os.open(study.local_path(root, target),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        else:
+            transport.download(manifest, name, target)
         with nullcontext(handles) if retain else ExitStack() as descriptors:
             try:
                 path, handle, identity = _local_matches(root, target, name, metadata, descriptors, sync=True)

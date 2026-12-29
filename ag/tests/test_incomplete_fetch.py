@@ -254,6 +254,17 @@ def slurm_finished(multi, tmp_path):
     return path, manifest, IncompleteFake(manifest)
 
 
+@pytest.mark.parametrize('incomplete', [False, True])
+def test_only_normal_fetch_skips_empty_slurm_streams(multi, slurm_finished, incomplete):
+    path, _, fake = slurm_finished
+    fake.files.update({'job.slurm.out': b'', 'job.slurm.err': b''})
+    result = fetch.fetch(multi, path, fake, incomplete=incomplete)
+    assert result['files'] == list(fake.files)
+    assert fake.downloaded == (list(fake.files) if incomplete else ['water.log'])
+    for name, data in fake.files.items():
+        assert (path / 'outputs' / name).read_bytes() == data
+
+
 @pytest.mark.parametrize('terminal', ['TIMEOUT', 'CANCELLED', 'FAILED', 'OUT_OF_MEMORY', 'NODE_FAIL', 'COMPLETED'])
 @pytest.mark.parametrize('purged', [False, True])
 def test_slurm_terminal_with_missing_outputs(multi, slurm_finished, terminal, purged):
