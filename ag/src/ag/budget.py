@@ -36,6 +36,151 @@ def ledger_path(cfg):
     return Path(cfg['_config_dir']) / ('budget-' + cluster_name(cfg['_cluster']) + '.json')
 
 
+PENDING_ERROR = ('Pending submission state missing, damaged or inconsistent. Stop submitting; '
+                 'inspect pending-*/state.json, claims, bindings and budget ledgers read-only, '
+                 'use ag status for UNKNOWN and reconcile with the owner. Do not reset the set.')
+
+
+def pending_directory(cfg):
+    from ag import approval, config
+    scheduler, path, host = config.cluster_identity(cfg)
+    account = approval.digest([scheduler, str(path), host])
+    return Path(cfg['_config_dir']) / ('pending-' + account)
+
+
+@dataclass
+class Pending:
+    """One account under submit.lock. The directory marks completed or interrupted initialization."""
+    cfg: dict
+    rows: dict
+    ledgers: set
+    coverage: dict
+
+    @property
+    def root(self):
+        from ag import approval
+        return approval.digest(str(Path(self.cfg['local']['studies_root']).absolute()))
+
+    def extend(self, initialize):
+        # Adding a peer or using another studies root must neither forget
+        # existing holds nor give the new scope an implicit empty inventory.
+        peers = shared_clusters(self.cfg)
+        known = self.coverage.get(self.root, [])
+        missing = peers.keys() - set(known)
+        if not missing:
+            return False
+        initialize(self, {name: peers[name] for name in sorted(missing)})
+        self.coverage[self.root] = sorted(peers)
+        return True
+
+    @classmethod
+    def open(cls, cfg, *, initialize=None):
+        from ag import approval, study
+        path = pending_directory(cfg)
+        try:
+            fd = disk.directory(path)
+        except FileNotFoundError:
+            if initialize is None:
+                raise ValueError(PENDING_ERROR) from None
+            pending = cls(cfg, {}, set(), {})
+            pending.extend(initialize)
+            # Never publish an empty substitute if the initial audit failed.
+            parent = disk.directory(path.parent)
+            try:
+                os.mkdir(path.name, 0o700, dir_fd=parent)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+            pending.save()
+            return pending
+        except OSError:
+            raise ValueError(PENDING_ERROR) from None
+        try:
+            raw = disk.Store(fd).read('state.json')
+            value = disk.decode(raw)
+            pending = cls(cfg, value['attempts'], set(value['ledgers']), value['coverage'])
+            if raw != disk.encode(pending.payload()) or not isinstance(pending.rows, dict):
+                raise ValueError
+            peers = shared_clusters(cfg)
+            if (not pending.ledgers <= peers.keys() or not isinstance(pending.coverage, dict)
+                    or not pending.coverage or any(not re.fullmatch('[0-9a-f]{64}', root)
+                    or not names or names != sorted(set(names)) or not set(names) <= peers.keys()
+                    for root, names in pending.coverage.items())):
+                raise ValueError
+            for aid, row in pending.rows.items():
+                study.identifier(aid)
+                study.identifier(row['study_id'])
+                approval.timestamp(row['timestamp'])
+                if (set(row) != {'cluster', 'root', 'study_id', 'cores', 'bundle_sha256', 'job_id', 'state', 'timestamp'}
+                        or row['cluster'] not in pending.coverage[row['root']]
+                        or type(row['cores']) is not int or row['cores'] < 1
+                        or not re.fullmatch('[0-9a-f]{64}', row['bundle_sha256'])
+                        or row['state'] not in ('dispatching', 'unknown', 'submitted')
+                        or (row['job_id'] is not None and not isinstance(row['job_id'], str))
+                        or (row['state'] == 'submitted') != (row['job_id'] is not None)):
+                    raise ValueError
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            raise ValueError(PENDING_ERROR) from None
+        finally:
+            os.close(fd)
+        if initialize is not None and pending.extend(initialize):
+            pending.save()
+        return pending
+
+    def payload(self):
+        from ag import approval
+        data = dict(schema='ag-pending/1', account=pending_directory(self.cfg).name,
+                    coverage=self.coverage, ledgers=sorted(self.ledgers), attempts=self.rows)
+        return dict(data, sha256=approval.digest(data))
+
+    def save(self):
+        fd = disk.directory(pending_directory(self.cfg))
+        try:
+            disk.Store(fd).publish(self.payload())
+        finally:
+            os.close(fd)
+
+    def ledger(self, entry):
+        name = entry['_cluster']
+        try:
+            return _load(entry, ledger_path(entry))
+        except FileNotFoundError:
+            if name in self.ledgers:
+                raise ValueError(PENDING_ERROR) from None
+            return dict(cluster=name, attempts={})
+
+    @staticmethod
+    def reservation(ledger, m):
+        row = ledger['attempts'].get(m['attempt_id'])
+        if (not row or row.get('bundle_sha256') != m['bundle_sha256'] or row['state'] != 'reserved'
+                or row['reserved'] != requested(m) or row['used'] != 0):
+            raise ValueError(PENDING_ERROR)
+        return row
+
+    def add(self, m, *, job_id=None, state='dispatching'):
+        from ag import journal
+        aid = m['attempt_id']
+        if aid in self.rows:
+            raise ValueError(PENDING_ERROR)
+        self.rows[aid] = dict(cluster=m.get('cluster', 'default'), root=self.root, study_id=m['study_id'],
+                              cores=m['cores'], bundle_sha256=m['bundle_sha256'], job_id=job_id,
+                              state='submitted' if job_id else state, timestamp=journal.now())
+
+    def check(self, m):
+        row = self.rows.get(m['attempt_id'])
+        if (row is None or row['root'] != self.root or row['cluster'] != m.get('cluster', 'default')
+                or row['study_id'] != m['study_id']
+                or row['cores'] != m['cores'] or row['bundle_sha256'] != m['bundle_sha256']):
+            raise ValueError(PENDING_ERROR)
+        return row
+
+    def remove(self, m, job):
+        row = self.check(m)
+        if row['job_id'] is not None and row['job_id'] != job:
+            raise ValueError(PENDING_ERROR)
+        del self.rows[m['attempt_id']]
+
+
 class ReadConflict(ValueError):
     """Only the monitor may retry a proved local publication race."""
 
@@ -350,12 +495,18 @@ def settle(cfg, m, elapsed=None, *, rejected=False, job_id=None, publication=Non
             final = dict(state='rejected' if rejected else 'settled', reserved=0,
                          used=0 if rejected else m['cores'] * seconds(elapsed),
                          bundle_sha256=m['bundle_sha256'], job_id=job_id)
-            if row == final:
-                return
-            if row['state'] != 'reserved':
+            if row != final and row['state'] != 'reserved':
                 raise ValueError('Conflicting budget settlement; human reconciliation required')
-            ledger['attempts'][m['attempt_id']] = final
-            write(cfg, ledger)
+            # Legacy accounts may not have crossed the admission cutover yet.
+            pending = Pending.open(cfg) if os.path.lexists(pending_directory(cfg)) else None
+            retire = pending is not None and m['attempt_id'] in pending.rows
+            if retire:
+                pending.remove(m, job_id.split(':')[-1] if job_id else None)
+            if row != final:
+                ledger['attempts'][m['attempt_id']] = final
+                write(cfg, ledger)
+            if retire:
+                pending.save()
 
 
 def expiry_warning(cfg, today=None):
