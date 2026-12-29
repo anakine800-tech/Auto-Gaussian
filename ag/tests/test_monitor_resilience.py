@@ -1,4 +1,5 @@
 """T127 offline acceptance: synthetic clocks, schedulers, and local IPC only."""
+from concurrent.futures import Future
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
@@ -30,6 +31,142 @@ class Clock:
 
     def advance(self, seconds):
         self.tick += seconds
+
+
+class RoundPool:
+    """Drive the real dispatch loop and watch control without worker threads or sleeps."""
+
+    def __init__(self, monkeypatch, **durations):
+        self.clock = Clock(monkeypatch)
+        self.durations = durations
+        self.starts = []
+        self.waits = []
+        self.work = {}
+        monkeypatch.setattr(monitor, 'wait', self.wait)
+
+    def submit(self, fn, entry, transport, interval, *, schedule, trigger, config_warning):
+        name = entry['_cluster']
+        self.starts.append((name, self.clock.tick, trigger))
+        future = Future()
+        end = self.clock.tick + self.durations[name]
+        self.work[future] = (end, schedule, trigger, self.clock.tick, self.clock.now)
+        return future
+
+    def wait(self, running, *, timeout, return_when):
+        assert return_when == monitor.FIRST_COMPLETED
+        assert len(set(running.values())) == len(running) <= 4
+        assert timeout is None or timeout > 0
+        assert len(self.waits) < 100, 'round did not terminate'
+        self.waits.append((self.clock.tick, len(running), timeout))
+        delay = min(self.work[f][0] for f in running) - self.clock.tick
+        self.clock.advance(delay if timeout is None else min(timeout, delay))
+        done = {f for f in running if self.work[f][0] <= self.clock.tick}
+        for future in done:
+            _, schedule, trigger, started, at = self.work.pop(future)
+            if schedule is not None:
+                schedule.record(True, None, trigger, started, at)
+            future.set_result(dict(ok=True, sampled_at=monitor.iso_at(at)))
+        return done, set(running) - done
+
+    def run(self, cfg, schedules, control=None, config_changed=lambda: False):
+        selected = monitor.entries(cfg)
+        transports = dict.fromkeys(selected)
+        interval = 60 if any(schedules.values()) else None
+        return monitor._sample_round(selected, transports, schedules, interval, None, control, {}, self, config_changed)
+
+
+@pytest.mark.parametrize('deadline', [2, 1.25])
+def test_round_dispatches_first_sample_at_deadline(multi, monkeypatch, deadline):
+    pool = RoundPool(monkeypatch, default=69.325, batch=1)
+    schedules = dict(default=monitor.Sampling(60), batch=monitor.Sampling(90, due=deadline))
+    with monitor.WatchControl(multi) as control:
+        assert pool.run(multi, schedules, control) == {'default', 'batch'}
+    assert pool.starts == [('default', 0, 'scheduled'), ('batch', deadline, 'scheduled')]
+    assert pool.clock.tick == 69.325
+
+
+def test_round_full_pool_waits_for_slot_with_overdue_entry(multi, monkeypatch):
+    for name in ('third', 'fourth', 'fifth'):
+        multi['clusters'][name] = deepcopy(multi['clusters']['default'])
+    pool = RoundPool(monkeypatch, default=6, batch=8, third=8, fourth=8, fifth=1)
+    schedules = {name: monitor.Sampling(60) for name in multi['clusters']}
+    schedules['fourth'].due, schedules['fifth'].due = 1, 2
+    with monitor.WatchControl(multi) as control:
+        assert pool.run(multi, schedules, control) == set(schedules)
+    assert pool.starts[-2:] == [('fourth', 1, 'scheduled'), ('fifth', 6, 'scheduled')]
+    assert (3, 4, 2) in pool.waits
+
+
+def test_round_manual_retry_preempts_due_peer_while_both_deferred(multi, monkeypatch):
+    monkeypatch.setattr(monitor, 'MAX_PARALLEL_SAMPLES', 2)
+    multi['clusters']['later'] = deepcopy(multi['clusters']['default'])
+    pool = RoundPool(monkeypatch, default=7, batch=1, later=2)
+    schedules = dict(default=monitor.Sampling(60), batch=monitor.Sampling(60, due=2),
+                     later=monitor.Sampling(60, due=6))
+    with monitor.WatchControl(multi) as control:
+        pending = control.pending
+
+        def request_at_deadline(selected):
+            if pool.clock.tick == 2:
+                assert monitor.retry(multi, 'later', json_output=True, track=True) == 0
+            return pending(selected)
+
+        monkeypatch.setattr(control, 'pending', request_at_deadline)
+        assert pool.run(multi, schedules, control) == set(schedules)
+        root = monitor.cache_dir(control.selected['later'])
+        assert monitor.retry_status(root, 'later')['state'] == 'finished'
+    assert pool.starts == [('default', 0, 'scheduled'), ('later', 2, 'manual'), ('batch', 4, 'scheduled')]
+
+
+def test_round_returns_without_claiming_or_waiting_for_future_entries(multi, monkeypatch):
+    pool = RoundPool(monkeypatch)
+    schedules = {name: monitor.Sampling(60, due=2) for name in multi['clusters']}
+    with monitor.WatchControl(multi) as control:
+        monkeypatch.setattr(control, 'begin', lambda *a: pytest.fail('premature claim'))
+        assert pool.run(multi, schedules, control) == set()
+    assert not pool.waits and not pool.starts
+
+
+def test_round_discards_unconfirmed_retry_after_pause(multi, monkeypatch):
+    pool = RoundPool(monkeypatch, default=5)
+    schedules = dict(default=monitor.Sampling(60), batch=monitor.Sampling(60))
+    with monitor.WatchControl(multi) as control:
+        assert monitor.retry(multi, 'batch', json_output=True, track=True) == 0
+        schedules['batch'].record(False, 'auth', 'scheduled', 0, pool.clock.now)
+        assert pool.run(multi, schedules, control) == {'default'}
+        root = monitor.cache_dir(control.selected['batch'])
+        status = monitor.retry_status(root, 'batch')
+        assert (status['state'], status['reason']) == ('discarded', 'auth_confirmation_required')
+        assert not (root / monitor.REQUEST_FILE).exists()
+    assert pool.starts == [('default', 0, 'scheduled')]
+
+
+def test_round_drains_on_config_change_at_first_deadline(multi, monkeypatch):
+    pool = RoundPool(monkeypatch, default=5, batch=1)
+    schedules = dict(default=monitor.Sampling(60), batch=monitor.Sampling(60, due=1))
+    with monitor.WatchControl(multi) as control:
+        assert pool.run(multi, schedules, control, lambda: pool.clock.tick >= 1) == {'default'}
+    assert pool.starts == [('default', 0, 'scheduled')]
+    assert pool.waits == [(0, 1, 1), (1, 1, 2), (3, 1, 2)]
+
+
+@pytest.mark.parametrize('once', [True, False])
+def test_round_without_control_handles_missing_schedules_and_deadlines(multi, monkeypatch, once):
+    pool = RoundPool(monkeypatch, default=5, batch=1)
+    schedules = dict(default=None, batch=None if once else monitor.Sampling(60, due=1))
+    assert pool.run(multi, schedules) == {'batch', 'default'}
+    assert ('batch', 0 if once else 1, 'scheduled') in pool.starts
+    assert pool.waits[0][2] == (None if once else 1)
+
+
+def test_round_deferred_first_sample_extends_round_but_repeats_do_not(multi, monkeypatch):
+    pool = RoundPool(monkeypatch, default=31, batch=45)
+    schedules = dict(default=monitor.Sampling(30), batch=monitor.Sampling(30, due=1))
+    with monitor.WatchControl(multi) as control:
+        assert pool.run(multi, schedules, control) == {'default', 'batch'}
+    # Both entries outlast their interval. Only the first batch sample keeps repeats eligible.
+    assert pool.starts == [('default', 0, 'scheduled'), ('batch', 1, 'scheduled'), ('default', 31, 'scheduled')]
+    assert pool.clock.tick == 62
 
 
 @pytest.mark.parametrize('base', [30, 60, 90, 600])

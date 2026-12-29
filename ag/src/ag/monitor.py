@@ -1119,19 +1119,27 @@ def run(cfg, interval=None, *, json_output=False):
 def _sample_round(selected, transports, schedules, interval, warning, control, snapshots, pool, config_changed):
     sampled, running = set(), {}
     remaining = set(selected)
+    waiting_due = set()
     first_in_flight = set()
     draining = False
     while True:
         pending = control.pending(selected) if control and not draining else set()
+        now = time.monotonic()
         due = {name for name in sampled if schedules[name] is not None
-               and name not in running.values() and time.monotonic() >= schedules[name].due}
-        if running and control and not draining and (remaining or pending or due) and config_changed():
+               and name not in running.values() and now >= schedules[name].due}
+        ready_waiting = {name for name in waiting_due if schedules[name] is not None
+                         and schedules[name].state != 'paused' and now >= schedules[name].due}
+        if (running and control and not draining and (remaining or pending or due or ready_waiting)
+                and config_changed()):
             # Finish only already-claimed samples under the current config.
             # Outer reload retires old folders before any new dispatch.
             draining = True
             remaining.clear()
+            waiting_due.clear()
             pending.clear()
         candidates = remaining | pending
+        if running and not draining:
+            candidates.update(ready_waiting)
         if first_in_flight and not draining:
             candidates.update(due)
         candidates.difference_update(running.values())
@@ -1140,9 +1148,18 @@ def _sample_round(selected, transports, schedules, interval, warning, control, s
             # Do not claim a retry until a worker can start it.
             if len(running) == MAX_PARALLEL_SAMPLES:
                 break
-            first = name in remaining
-            remaining.discard(name)
             entry, schedule = selected[name], schedules[name]
+            # Deferred entries still get one first pass. Retries must reach begin()
+            # even during a pause so it can publish the request's terminal state.
+            first = name in remaining or name in waiting_due
+            remaining.discard(name)
+            if first and name not in pending and schedule is not None:
+                if schedule.state == 'paused':
+                    continue
+                if time.monotonic() < schedule.due:
+                    waiting_due.add(name)
+                    continue
+            waiting_due.discard(name)
             trigger = control.begin(name, entry, schedule) if control else 'scheduled'
             if trigger is None:
                 continue
@@ -1158,17 +1175,22 @@ def _sample_round(selected, transports, schedules, interval, warning, control, s
                 running[future] = name
                 if first:
                     first_in_flight.add(future)
-        if running:
-            completed, _ = wait(running, timeout=2 if control else None, return_when=FIRST_COMPLETED)
-            for future in completed:
-                name = running.pop(future)
-                first_in_flight.discard(future)
-                snapshots[name] = future.result()
-                sampled.add(name)
-                if control is not None:
-                    control.finish(name, schedules[name], snapshots[name])
-        elif not candidates:
+        if not running:
             return sampled
+        timeout = 2.0 if control else None
+        # A deadline can wake us only if a worker is free to take the sample.
+        if waiting_due and not draining and len(running) < MAX_PARALLEL_SAMPLES:
+            earliest_due = min(schedules[name].due for name in waiting_due)
+            delay = max(0.0, earliest_due - time.monotonic())
+            timeout = min(timeout, delay) if timeout is not None else delay
+        completed, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
+        for future in completed:
+            name = running.pop(future)
+            first_in_flight.discard(future)
+            snapshots[name] = future.result()
+            sampled.add(name)
+            if control is not None:
+                control.finish(name, schedules[name], snapshots[name])
 
 
 def run_clusters(cfg, interval=None, *, json_output=True):
