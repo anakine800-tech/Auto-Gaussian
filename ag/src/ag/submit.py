@@ -39,14 +39,28 @@ def autonomous_transaction(cfg):
 
 
 def _initialize_pending(pending, peers):
-    """One legacy coverage audit under submit.lock, never a writer-registry scan."""
+    """Only discover durable dispatch evidence at cutover, never writer history."""
+    from ag import study
     cfg = pending.cfg
+    root = Path(cfg['local']['studies_root'])
+    claims = {path.parent for pattern in ('.submit-claim', 'submission-summary.json')
+              for path in root.glob('*/attempts/*/' + pattern)}
     for name, peer in peers.items():
         if scheduler_kind(peer) == 'slurm':
             try:
-                ledger = budget.read(peer, full=True)
+                # A missing ledger still needs the strict, status-only trace
+                # check. With a ledger, unrelated unclaimed damage belongs
+                # to explicit inventory. Always check orphaned claims.
                 if budget.ledger_path(peer).exists():
+                    ledger = pending.ledger(peer)
                     pending.ledgers.add(name)
+                else:
+                    ledger = budget.read(peer, full=True)
+                for path in claims:
+                    if path.name not in ledger['attempts']:
+                        record = attempt.local_record(study.local_path(root, path), name, 'slurm')
+                        if record is not None:
+                            budget._require_covered(path, *record, ledger['attempts'])
                 for aid, row in ledger['attempts'].items():
                     if row['state'] == 'reserved':
                         _, m, _, job = budget._reservation(peer, aid, row)
@@ -54,13 +68,15 @@ def _initialize_pending(pending, peers):
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ValueError(f'Cluster {name}: cannot read budget-{name}.json ({redact_stderr(exc, peer)})') from None
         else:
-            for path, m, current, job in attempt.local_records(cfg['local']['studies_root'], name, 'pbs'):
+            for path in claims:
+                record = attempt.local_record(study.local_path(root, path), name, 'pbs')
+                if record is None:
+                    continue
+                m, current, job = record
                 if current['state'] in ('finished', 'fetched', 'cancelled', 'failed_presubmit'):
                     continue
                 if current['state'] == 'prepared' and job is None:
-                    if os.path.lexists(path / '.submit-claim'):
-                        raise ValueError(budget.PENDING_ERROR)
-                    continue
+                    raise ValueError(budget.PENDING_ERROR)
                 pending.add(m, job_id=job, state='unknown')
 
 
@@ -79,7 +95,7 @@ def _pending_inventory(cfg, paths, transport):
     return status.inventory(transport)
 
 
-def _pending_usage(cfg, jobs, username, *, preview=False, projection=False):
+def _pending_usage(cfg, jobs, username, *, preview=False, projection=False, batch=()):
     """Recheck only indexed bindings. A name alone can never clear UNKNOWN."""
     from ag import study
     pending = budget.Pending.open(cfg, initialize=_initialize_pending if projection else None)
@@ -126,11 +142,18 @@ def _pending_usage(cfg, jobs, username, *, preview=False, projection=False):
                 matches = observed.get('Job_Name') == m['pbs_job_name'] and (
                     observed['job_state'] == 'C' or status.occupied([observed], username) == m['cores'])
             if not matches:
+                if aid in batch and (observed['job_state'] == 'C' or status.occupied([observed], username) >= m['cores']):
+                    # The current batch already counts the owner's live
+                    # allocation. A display-name difference cannot retire
+                    # the persistent hold, even on a retained C row.
+                    continue
                 raise ValueError(f'Attempt {aid}: scheduler/core reservation identity mismatch')
         if observed is not None or (not is_slurm and bound and current['state'] in ('finished', 'fetched', 'cancelled')):
             pending.remove(m, bound)
             changed = True
             continue
+        if aid in batch:
+            continue  # _pbs_batch_usage counts this just-acknowledged ID.
         if bound and not row['job_id']:
             row.update(job_id=bound, state='submitted')
             changed = True
@@ -1116,7 +1139,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     jobs = status.parse_jobs(require_ok(transport.run(remote.jobs()), 'qstat'))
                     fresh_used, fresh_queued = _pbs_batch_usage(jobs, username, submitted)
                     if not full_pbs and not autonomous_run:
-                        held = _pending_usage(cfg, jobs, username)
+                        held = _pending_usage(cfg, jobs, username, batch={r['attempt_id'] for r in results})
                         fresh_used += held
                         fresh_queued += held
                     _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
@@ -1172,7 +1195,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 if target_probes or compact_pbs:
                     fresh_used, fresh_queued = _pbs_batch_usage(live_jobs, live_user, submitted)
                     with submission_lock(cfg) if autonomous_run else nullcontext():
-                        held = _pending_usage(cfg, live_jobs, live_user)
+                        held = _pending_usage(cfg, live_jobs, live_user, batch={r['attempt_id'] for r in results})
                     if not full_pbs and not autonomous_run:
                         fresh_used += held
                         fresh_queued += held
@@ -1234,7 +1257,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 except ValueError as exc:
                     raise UnknownSubmission(f'Unparseable {scheduler_command} response; stop and use read-only status') from exc
                 results.append(dict(attempt_id=path.name, **accepted))
-                if full_pbs:
+                if not is_slurm:
                     submitted[job] = m['cores']
             except BaseException as exc:
                 if is_slurm and not qsub_started and autonomous_run is None:

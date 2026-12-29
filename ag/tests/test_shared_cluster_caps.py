@@ -727,3 +727,47 @@ def test_added_pbs_peer_and_second_root_retain_first_hold(shared, tmp_path, monk
         submit.submit(shared, [second.name], fake)
     assert list(budget.Pending.open(peer).rows) == [first.name]
     assert not (second / '.submit-claim').exists() and 'submit' not in fake.operations()
+
+
+@pytest.mark.parametrize('cluster', ['batch', 'default'])
+@pytest.mark.parametrize('claimed', [True, False])
+def test_bootstrap_ignores_unclaimed_damage_but_checks_claims(shared, tmp_path, monkeypatch, cluster, claimed):
+    from test_core import Fake
+
+    broken, _ = prepare(shared, tmp_path, cluster, 'broken')
+    target, _ = prepare(shared, tmp_path, cluster, 'target')
+    entry = config.select_cluster(shared, cluster)
+    if cluster == 'batch':
+        budget.write(entry, dict(cluster=cluster, attempts={}))
+    (broken / 'status.json').write_text('{')
+    fake = SlurmFake(entry) if cluster == 'batch' else Fake(entry)
+    allow(monkeypatch)
+    if claimed:
+        (broken / '.submit-claim').touch()
+        with pytest.raises(ValueError, match=broken.name):
+            submit.submit(shared, [target.name], fake)
+        assert not fake.calls and not budget.pending_directory(entry).exists()
+        return
+    assert submit.submit(shared, [target.name], fake)[0]['state'] == 'submitted'
+    assert list(budget.Pending.open(entry).rows) == [target.name]
+
+
+@pytest.mark.parametrize('phase', ['Q', 'C'])
+def test_pbs_batch_display_name_does_not_retire_persistent_hold(shared, tmp_path, monkeypatch, phase):
+    from test_core import Fake, job_text
+
+    shared['clusters']['default']['resources']['max_committed_cores'] = 16
+    entry = config.select_cluster(shared, 'default')
+    paths = [prepare(shared, tmp_path, 'default', label)[0] for label in ('first', 'second')]
+    allow(monkeypatch)
+
+    class Batch(Fake):
+        def run(self, command):
+            reply = super().run(command)
+            if command.operation == 'submit':
+                self.qstat = Result(stdout=job_text(state_=phase))
+                self.qsub = Result(stdout='124.fixture\n')
+            return reply
+
+    assert len(submit.submit(shared, [p.name for p in paths], Batch(entry))) == 2
+    assert set(budget.Pending.open(entry).rows) == {p.name for p in paths}
