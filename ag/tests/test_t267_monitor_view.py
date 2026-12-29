@@ -12,7 +12,7 @@ from ag import _autonomy_store as disk, attempt, budget, cli, config, monitor, m
 from ag.transport import Result
 from test_core import cfg, prepared, Fake as StatusFake, job_text
 from test_monitor import Fake, job
-from test_shared_cluster_caps import shared
+from test_shared_cluster_caps import SSH_CONFIG_CASES, shared
 from test_slurm import multi, prepare, SlurmFake
 from test_t254_workflow import _bind, _cli_fixture, _second
 
@@ -82,6 +82,47 @@ def test_view_reads_existing_pbs_only(cfg, prepared, tmp_path, monkeypatch, caps
     assert [r['monitor']['scheduler_state'] for r in result['attempts']] == ['R', 'Q']
     assert 'outsider' not in str(result) and '125.fixture' not in str(result)
     assert before == evidence(cfg)
+
+
+@pytest.mark.parametrize('host', ['fixture', 'other'])
+@pytest.mark.parametrize('directive,cacheable', SSH_CONFIG_CASES)
+def test_static_config_monitor_json(cfg, prepared, monkeypatch, capsys, host, directive, cacheable):
+    path, manifest = prepared
+    _bind(path, manifest, '123.fixture', 'running')
+    sample = monitor.sample(cfg, Fake(jobs=pbs_job(manifest)), 30)
+    assert sample['ok']
+    ssh = Path(cfg['ssh']['config_file'])
+    ssh.write_text(f'Host {host}\n  {directive}\n')
+    if not cacheable:
+        monkeypatch.setattr(config, 'ssh_identity', lambda _: pytest.fail('unsafe expansion'))
+    result = observe(cfg, 'smoke', monkeypatch, capsys)
+    view = result['attempts'][0]['monitor']
+    reason = None if cacheable else 'account_unverified'
+    assert view['scheduler_state'] == ('R' if cacheable else None)
+    assert view['reason'] == reason and not view['needs_status']
+    assert result['status_ids'] == []
+    assert result['unverified_ids'] == ([] if cacheable else [path.name])
+    assert result['all_verified'] is cacheable
+    assert result['monitor_clusters'] == {'default': dict(
+        verification_state=reason or 'verified', reason=reason,
+        sampled_at=datetime.fromisoformat(sample['sampled_at']).isoformat())}
+
+
+def test_config_change_during_expansion_blocks_projection(multi, slurm_job, monkeypatch):
+    path, _, _ = slurm_job
+    ssh = Path(multi['clusters']['batch']['ssh']['config_file'])
+    ssh.write_text('CanonicalizeHostname no\n')
+
+    def replace_config(entry):
+        ssh.write_text('Include other\n')
+        return 'fixture', 22, 'fixture'
+
+    monkeypatch.setattr(config, 'ssh_identity', replace_config)
+    result = monitor_view.progress(multi, 'water')
+    assert result['attempts'][0]['monitor']['scheduler_state'] is None
+    assert result['monitor_clusters']['batch']['verification_state'] == 'account_unverified'
+    assert result['unverified_ids'] == [path.name] and not result['status_ids']
+    assert not result['all_verified']
 
 
 def test_conflict_only_affects_the_ambiguous_job(cfg, prepared, tmp_path):
@@ -239,8 +280,17 @@ def test_uncertain_or_conflicting_sample_never_matches(multi, slurm_job, change,
     projected = view['attempts'][0]['monitor']
     assert projected['scheduler_state'] is None and projected['reason']
     assert 'private' not in str(view)
-    if change in ('failed', 'stale', 'oneshot', 'missing_cache'):
+    if change in ('failed', 'stale', 'oneshot', 'missing_cache', 'bad_json', 'different_account', 'ssh_drift'):
         assert not view['status_ids']
+        assert view['unverified_ids'] == [path.name] and not view['all_verified']
+        expected = {'stale': 'stale', 'different_account': 'account_mismatch', 'ssh_drift': 'account_mismatch'}
+        assert view['monitor_clusters'] == {'batch': dict(
+            verification_state=expected.get(change, 'unavailable'), reason=projected['reason'],
+            sampled_at=projected['sampled_at'])}
+    if change in ('bad_manifest', 'bad_binding', 'oversize_status', 'duplicate_status', 'linked_status'):
+        assert projected['reason'] == 'invalid_local_record'
+        assert view['unverified_ids'] == [path.name] and not view['all_verified']
+        assert not view['monitor_clusters'] and not view['status_ids']
 
 
 @pytest.mark.parametrize('case,reason', [
@@ -262,6 +312,51 @@ def test_slurm_lifecycle_is_never_published(multi, slurm_job, case, reason):
     assert view['attempts'][0]['monitor']['reason'] == reason
     assert view['status_ids'] == ([path.name] if reason else [])
     assert status.read_bytes() == original
+
+
+@pytest.mark.parametrize('case', [
+    'unknown', 'submitting', 'cancelled', 'cancel_claim', 'stalled', 'interrupted', 'awaiting_second_observation'])
+def test_required_status_survives_unverified_cluster(multi, slurm_job, case):
+    path, _, cache = slurm_job
+    cache.unlink()
+    if case == 'cancel_claim':
+        (path / '.cancel-claim').touch()
+    else:
+        status = path / 'status.json'
+        status.write_bytes(disk.encode(dict(disk.decode(status.read_bytes()), state=case)))
+    view = monitor_view.progress(multi, 'water')
+    assert view['status_ids'] == [path.name] and not view['unverified_ids']
+    assert not view['all_verified']
+    assert view['monitor_clusters'] == {'batch': dict(
+        verification_state='unavailable', reason='missing', sampled_at=None)}
+
+
+@pytest.mark.parametrize('case', ['prepared', 'failed_presubmit', 'finished', 'fetched'])
+def test_inactive_only_cluster_does_not_require_verification(cfg, prepared, case):
+    path, manifest = prepared
+    if case in ('finished', 'fetched'):
+        _bind(path, manifest, '123.fixture')
+    status = path / 'status.json'
+    status.write_bytes(disk.encode(dict(disk.decode(status.read_bytes()), state=case)))
+    result = monitor_view.progress(cfg, 'smoke')
+    assert not result['status_ids'] and not result['unverified_ids']
+    assert result['all_verified']
+    assert result['monitor_clusters']['default']['verification_state'] == 'unavailable'
+
+
+def test_mixed_clusters_and_unverified_ids_are_independent(multi, slurm_job, tmp_path):
+    good, _, _ = slurm_job
+    ordinary, manifest = prepare(multi, tmp_path, 'default', 'ordinary')
+    _bind(ordinary, manifest, '123.fixture', 'running')
+    unknown, _ = prepare(multi, tmp_path, 'default', 'pending')
+    (unknown / 'status.json').write_bytes(disk.encode(dict(state='unknown')))
+    result = monitor_view.progress(multi, 'water')
+    assert result['attempts'][0]['attempt_id'] == good.name
+    assert result['attempts'][0]['monitor']['scheduler_state'] == 'RUNNING'
+    assert result['status_ids'] == [unknown.name]
+    assert result['unverified_ids'] == [ordinary.name] and not result['all_verified']
+    assert {key: entry['verification_state'] for key, entry in result['monitor_clusters'].items()} == {
+        'batch': 'verified', 'default': 'unavailable'}
 
 
 def test_autonomous_account_checks_only_the_selected_attempt(multi, slurm_job, monkeypatch):
@@ -309,6 +404,12 @@ def test_same_number_in_two_entries_is_not_a_match(shared, tmp_path):
     result = monitor_view.progress(shared, 'water')
     assert len(result['status_ids']) == 2
     assert all(r['monitor']['reason'] == 'identity_conflict' for r in result['attempts'])
+    assert result['all_verified'] and not result['unverified_ids']
+    latest(config.select_cluster(shared, 'trial')).unlink()
+    missing = monitor_view.progress(shared, 'water')
+    assert missing['status_ids'] == result['status_ids']
+    assert not missing['unverified_ids'] and not missing['all_verified']
+    assert missing['monitor_clusters']['trial']['verification_state'] == 'unavailable'
 
 
 def test_default_pbs_old_status_only_and_ambiguous_cache(cfg, prepared):

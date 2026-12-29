@@ -169,6 +169,68 @@ def test_shared_submit_lock_serializes_different_entries(shared, tmp_path, monke
         assert sorted(pool.map(one, paths)) == ['refused', 'submitted']
 
 
+# Exercise the same static-config boundary in the read-only monitor view.
+SSH_CONFIG_CASES = [
+    ('CanonicalizeHostname no', True),
+    ('CanonicalizeHostname = no', True),
+    ('CanonicalizeHostname "no"', True),
+    ('CaNoNiCaLiZeHoStNaMe\t= "NO"\t\r', True),
+    ('CanonicalizeHostname=no\n  CanonicalizeHostname NO', True),
+    ('# Match all\n  # Include other\n  # CanonicalizeHostname yes', True),
+    ('CanonicalizeHostname yes', False),
+    ('CanonicalizeHostname always', False),
+    ('CanonicalizeHostname no extra', False),
+    ('CanonicalizeHostname no # comment', False),
+    ('CanonicalizeHostname no\rextra', False),
+    ('CanonicalizeHostname', False),
+    ('CanonicalizeHostname ${MODE}', False),
+    ('CanonicalizeHostname maybe', False),
+    ("CanonicalizeHostname 'no'", False),
+    ('CanonicalizeHostname no\nHost another\n  CanonicalizeHostname=yes', False),
+    ('CanonicalDomains example.invalid', False),
+    ('CanonicalizeFallbackLocal no', False),
+    ('CanonicalizeMaxDots 1', False),
+    ('CanonicalizePermittedCNAMEs none', False),
+    ('CanonicalizeOther no', False),
+    ('Include other', False),
+    ('iNcLuDe=other', False),
+    ('Match all', False),
+    ('mAtCh exec "false"', False),
+]
+
+
+@pytest.mark.parametrize('directive,cacheable', SSH_CONFIG_CASES)
+def test_ssh_identity_cache_requires_static_config(cfg, monkeypatch, directive, cacheable):
+    path = Path(cfg['ssh']['config_file'])
+    path.write_text(f'Host fixture\n  User fixture\nHost other\n  {directive}\n')
+    assert config._ssh_config_snapshot(path)[2] is cacheable
+    calls = []
+
+    def expand(argv, **kwargs):
+        assert argv == ['ssh', '-G', '-F', str(path), 'fixture']
+        calls.append(argv)
+        return Result(stdout=f'hostname synthetic\nport 22\nuser fixture{len(calls)}\n')
+
+    monkeypatch.setattr(config.subprocess, 'run', expand)
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, 'fixture1')
+    expected = 'fixture1' if cacheable else 'fixture2'
+    assert config.cached_ssh_identity(cfg) == ('synthetic', 22, expected)
+    assert len(calls) == (1 if cacheable else 2)
+
+
+def test_ssh_identity_does_not_cache_changed_expansion(cfg, monkeypatch):
+    path = Path(cfg['ssh']['config_file'])
+    path.write_text('CanonicalizeHostname no\n')
+
+    def replace_config(argv, **kwargs):
+        path.write_text('CanonicalizeHostname yes\n')
+        return Result(stdout='hostname synthetic\nport 22\nuser fixture\n')
+
+    monkeypatch.setattr(config.subprocess, 'run', replace_config)
+    assert config.cached_ssh_identity(cfg) is None
+    assert (path.resolve(), cfg['ssh']['host']) not in config._SSH_IDENTITIES
+
+
 @pytest.mark.parametrize('difference', ['host', 'config_file', 'scheduler'])
 def test_group_identity_and_foreign_ledger_isolation(shared, tmp_path, difference):
     trial = shared['clusters']['trial']
