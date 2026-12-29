@@ -1,5 +1,4 @@
 """Single-use submission. Ambiguous qsub outcomes stop the entire batch."""
-from copy import deepcopy
 from contextlib import contextmanager, nullcontext, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,7 +6,7 @@ import os
 import tempfile
 import sys
 from ag import node_targeting, approval, attempt, cards, confirm, journal, parent_chk, remote, state, status, slurm, submission, budget
-from ag.config import (for_manifest, scheduler_kind, committed_cap, shared_cap_summary,
+from ag.config import (for_manifest, scheduler_kind, shared_clusters, committed_cap, shared_cap_summary,
                        optional_resource_caps, validate_job_resources, validate_walltime)
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
@@ -39,15 +38,172 @@ def autonomous_transaction(cfg):
             yield
 
 
+def _initialize_pending(pending, peers):
+    """Only discover durable dispatch evidence at cutover, never writer history."""
+    from ag import study
+    cfg = pending.cfg
+    root = Path(cfg['local']['studies_root'])
+    claims = {path.parent for pattern in ('.submit-claim', 'submission-summary.json')
+              for path in root.glob('*/attempts/*/' + pattern)}
+    for name, peer in peers.items():
+        if scheduler_kind(peer) == 'slurm':
+            try:
+                # A missing ledger still needs the strict, status-only trace
+                # check. With a ledger, unrelated unclaimed damage belongs
+                # to explicit inventory. Always check orphaned claims.
+                if budget.ledger_path(peer).exists():
+                    ledger = pending.ledger(peer)
+                    pending.ledgers.add(name)
+                else:
+                    ledger = budget.read(peer, full=True)
+                for path in claims:
+                    if path.name not in ledger['attempts']:
+                        record = attempt.local_record(study.local_path(root, path), name, 'slurm')
+                        if record is not None:
+                            budget._require_covered(path, *record, ledger['attempts'])
+                for aid, row in ledger['attempts'].items():
+                    if row['state'] == 'reserved':
+                        _, m, _, job = budget._reservation(peer, aid, row)
+                        pending.add(m, job_id=job, state='unknown')
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ValueError(f'Cluster {name}: cannot read budget-{name}.json ({redact_stderr(exc, peer)})') from None
+        else:
+            for path in claims:
+                record = attempt.local_record(study.local_path(root, path), name, 'pbs')
+                if record is None:
+                    continue
+                m, current, job = record
+                if current['state'] in ('finished', 'fetched', 'cancelled', 'failed_presubmit'):
+                    continue
+                if current['state'] == 'prepared' and job is None:
+                    raise ValueError(budget.PENDING_ERROR)
+                pending.add(m, job_id=job, state='unknown')
+
+
+def _check_attempts(cfg, paths):
+    # Only check the current batch here. Pending dispatches are checked by
+    # exact path, without discovering other writers via the global registry.
+    for path in paths:
+        if attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg)) is None:
+            raise ValueError(f'Attempt {path.name}: local inventory cluster mismatch')
+
+
+def _pending_inventory(cfg, paths, transport):
+    if scheduler_kind(cfg) == 'slurm':
+        return status.inventory(transport, cfg, paths=paths)
+    _check_attempts(cfg, paths)
+    return status.inventory(transport)
+
+
+def _pending_usage(cfg, jobs, username, *, preview=False, projection=False, batch=()):
+    """Recheck only indexed bindings. A name alone can never clear UNKNOWN."""
+    from ag import study
+    pending = budget.Pending.open(cfg, initialize=_initialize_pending if projection else None)
+    peers = shared_clusters(cfg)
+    is_slurm = scheduler_kind(cfg) == 'slurm'
+    visible = {}
+    for job in jobs:
+        if not is_slurm and job['Job_Owner'].partition('@')[0] != username:
+            continue
+        if job['job_id'] in visible:
+            raise ValueError('Duplicate scheduler job identity')
+        visible[job['job_id']] = job
+    ledgers = {}
+    active = {name: dict(cluster=name, attempts={}) for name in peers}
+    held = 0
+    changed = False
+    for aid, row in list(pending.rows.items()):
+        name = row['cluster']
+        if row['root'] != pending.root:
+            # Never read a path supplied by a different root or release on
+            # a same-number guess. The owning root must verify this hold.
+            if is_slurm:
+                raise ValueError(budget.PENDING_ERROR)
+            held += row['cores']
+            continue
+        root = study.locate(cfg, row['study_id'])
+        path = study.local_path(root, root / 'attempts' / aid)
+        record = attempt.local_record(path, name, scheduler_kind(cfg))
+        if record is None or record[0]['attempt_id'] != aid:
+            raise ValueError(budget.PENDING_ERROR)
+        m, current, bound = record
+        pending.check(m)
+        if row['job_id'] is not None and row['job_id'] != bound:
+            raise ValueError(budget.PENDING_ERROR)
+        if is_slurm:
+            if name not in ledgers:
+                ledgers[name] = pending.ledger(peers[name])
+            reservation = pending.reservation(ledgers[name], m)
+        observed = visible.get(bound)
+        if observed is not None:
+            if is_slurm:
+                matches = observed['name'] == aid and observed['cores'] == m['cores']
+            else:
+                matches = observed.get('Job_Name') == m['pbs_job_name'] and (
+                    observed['job_state'] == 'C' or status.occupied([observed], username) == m['cores'])
+            if not matches:
+                if aid in batch and (observed['job_state'] == 'C' or status.occupied([observed], username) >= m['cores']):
+                    # The current batch already counts the owner's live
+                    # allocation. A display-name difference cannot retire
+                    # the persistent hold, even on a retained C row.
+                    continue
+                raise ValueError(f'Attempt {aid}: scheduler/core reservation identity mismatch')
+        if observed is not None or (not is_slurm and bound and current['state'] in ('finished', 'fetched', 'cancelled')):
+            pending.remove(m, bound)
+            changed = True
+            continue
+        if aid in batch:
+            continue  # _pbs_batch_usage counts this just-acknowledged ID.
+        if bound and not row['job_id']:
+            row.update(job_id=bound, state='submitted')
+            changed = True
+        if is_slurm and (projection or current.get('queue_handoff') == 'departed'):
+            active[name]['attempts'][aid] = reservation
+        else:
+            held += row['cores']
+    if changed and not preview:
+        pending.save()
+    if projection:
+        return active
+    if is_slurm:
+        # Retain the established verified queue-handoff departure exception.
+        held += budget.shared_unobserved_cores(cfg, [], active)
+    return held
+
+
+def _dispatch_hold(cfg, m):
+    pending = budget.Pending.open(cfg)
+    pending.add(m)
+    if scheduler_kind(cfg) == 'slurm':
+        pending.reservation(pending.ledger(cfg), m)
+        pending.ledgers.add(cfg['_cluster'])
+    pending.save()
+
+
+def _dispatch_result(cfg, m, *, job=None, rejected=False):
+    pending = budget.Pending.open(cfg)
+    # A late reply can follow an independent exact status binding and
+    # settlement while autonomous dispatch was outside the config lock.
+    if job and m['attempt_id'] not in pending.rows:
+        return
+    row = pending.check(m)
+    if rejected:
+        pending.remove(m, None)
+    else:
+        if row['job_id'] is not None and job != row['job_id']:
+            raise ValueError(budget.PENDING_ERROR)
+        row.update(state='submitted' if job else 'unknown', job_id=job)
+    pending.save()
+
+
 def _autonomous_unobserved_cores(root_cfg, selected, jobs, *, exclude=None):
     """Project verified resource releases without forgiving any core-hour debt."""
     from ag import autonomy_submission, route
-    from ag.config import shared_clusters
     with autonomous_transaction(root_cfg):
         # Re-audit on both inventory checks. A prior finished placement is not
         # enough: its negative observation may have expired or changed accounts.
         usage = autonomy_submission.read_reservations(root_cfg)
-        ledgers = deepcopy(budget.shared_ledgers(selected))
+        ledgers = _pending_usage(selected, jobs, None, projection=True)
         peers = shared_clusters(selected)
         placements = route.retain_live_unknowns(usage['placements'], peers, [job.get('name') for job in jobs])
         finished = {item['record_sha256'] for item in placements if item['state'] == 'finished'}
@@ -202,7 +358,7 @@ class AutonomousSubmission:
 
     def checked(self, guard, *, consumed=False):
         from ag import autonomy, autonomy_policy, autonomy_submission, route
-        from ag.config import select_cluster, shared_clusters
+        from ag.config import select_cluster
         cfg = autonomous_configuration(self.cfg)
         snapshot = guard.snapshot
         autonomy.check_presubmit_retry(snapshot, self.context['object_id'])
@@ -311,6 +467,12 @@ class AutonomousSubmission:
                 if (running + queued + held + manifest['cores'] > committed_cap(selected)
                         or queue_cap is not None and queued + held + manifest['cores'] > queue_cap):
                     raise ValueError('Live account core limit exceeded with an unbound UNKNOWN reservation')
+            if consumed and not self.queue_source:
+                # A manual peer may dispatch during autonomous upload. Check
+                # the freshly audited placements under the same config lock.
+                _check_fresh_capacity(running + queued + held, queued + held, manifest['cores'],
+                                      committed_cap(selected), optional_resource_caps(selected).get('max_queued_cores'),
+                                      ValueError)
         if self.queue_source and self.live is not None:
             entry_cap = optional_resource_caps(selected).get('max_queued_cores')
             load = occupancy[0]
@@ -363,7 +525,7 @@ class AutonomousSubmission:
             selected = for_manifest(cfg, manifest)
             ledger = None
             if scheduler_kind(selected) == 'slurm':
-                ledger = budget.shared_ledgers(selected)[selected['_cluster']]
+                ledger = budget.Pending.open(selected).ledger(selected)
                 budget.check(selected, budget.requested(manifest), ledger=ledger)
             evidence = autonomy_submission.read_reservations(cfg,
                 states={str(self.path.parent.parent): guard.snapshot})
@@ -392,7 +554,13 @@ class AutonomousSubmission:
                 _record_dispatch_wait(self.path, manifest, self.wait_reason, self.authorized_at)
                 # Linearization point: pause can run during the subsequent
                 # remote call, but cannot undo an already started dispatch.
-                guard.dispatch_started(self.path.name)
+                selected = for_manifest(self.cfg, manifest)
+                _dispatch_hold(selected, manifest)
+                try:
+                    guard.dispatch_started(self.path.name)
+                except BaseException:
+                    _dispatch_result(selected, manifest, rejected=True)
+                    raise
                 self.dispatch_started = True
 
     def failed(self, target, note, *, failure_kind='global'):
@@ -417,7 +585,7 @@ class AutonomousSubmission:
                 manifest = attempt.read_manifest(self.path)
                 selected = for_manifest(self.cfg, manifest)
                 if scheduler_kind(selected) == 'slurm':
-                    ledger = budget.shared_ledgers(selected)[selected['_cluster']]
+                    ledger = budget.Pending.open(selected).ledger(selected)
                     budget.reject(selected, manifest, ledger)
 
     def observe_placement(self, cfg, manifest, job_id, transport):
@@ -594,7 +762,7 @@ def capacity(cfg):
 
 
 def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap, *,
-                            shared_manual=False, account=None):
+                            shared_manual=False, account=None, pending_cores=None):
     """Describe the observed account and distinguish advisory from verified reserves."""
     own = [j for j in jobs if j['Job_Owner'].partition('@')[0] == username]
     active = {j['job_id']: j for j in own if j['job_state'] != 'C'}
@@ -604,6 +772,8 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
     verified = isinstance(proof, dict) and proof.get('source', 'full') == 'full'
     if verified:
         held = proof['queued'] - queued
+    elif account is None and pending_cores is not None:
+        held = pending_cores
     elif account is None and not shared_manual and sum(j['job_id'] in ids for j in jobs) == len(ids):
         try:
             held = node_targeting._unobserved_cores(cfg, active, username, None, [j.get('Job_Name') for j in own])
@@ -797,16 +967,20 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         first_manifest = prepared[0][1]
         paths = [path for path, _, _ in prepared]
         target_probes = not is_slurm and ('node_target' in first_manifest or node_targeting.account_servers(cfg))
-        ledgers = budget.shared_ledgers(cfg) if is_slurm else None
-        budget_ledger = ledgers[cfg['_cluster']] if is_slurm else None
+        with submission_lock(cfg) if autonomous_run else nullcontext():
+            pending = budget.Pending.open(cfg, initialize=_initialize_pending)
+            peers = shared_clusters(cfg)
+            if any(not budget.ledger_path(peers[name]).is_file() for name in pending.ledgers):
+                raise ValueError(budget.PENDING_ERROR)
+            budget_ledger = pending.ledger(cfg) if is_slurm else None
         account = None
         if compact_pbs and target_probes:
-            status.check_local_inventory(cfg, paths=paths)
+            _check_attempts(cfg, paths)
             username, jobs, account = _fresh_target_check(cfg, first_manifest, transport, None,
                                                            claimed=False, manual=True)
             used = status.occupied(jobs, username)
         else:
-            username, jobs, used = status.inventory(transport, cfg, paths=paths)
+            username, jobs, used = _pending_inventory(cfg, paths, transport)
         if autonomous_run is not None:
             autonomous_run.live = (username, jobs)
         attachments = {}
@@ -820,11 +994,18 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                         raise ValueError('FormChk source SHA-256 differs from the frozen checkpoint')
                 attachments[path.name] = (parent, observed)
         running, queued = (slurm.core_breakdown(jobs, username) if is_slurm else status.core_breakdown(jobs, username))
-        if is_slurm:
-            held = (_autonomous_unobserved_cores(root_cfg, cfg, jobs) if autonomous_run is not None
-                    else budget.shared_unobserved_cores(cfg, jobs, ledgers))
-            used += held
-            queued += held
+        # Named PBS accounts retain the full live proof (including cross-root
+        # releases). Autonomous PBS placement accounting runs inside checked().
+        full_pbs = not is_slurm and bool(node_targeting.account_servers(cfg))
+        if autonomous_run is not None and is_slurm:
+            held = _autonomous_unobserved_cores(root_cfg, cfg, jobs)
+        else:
+            with submission_lock(cfg) if autonomous_run else nullcontext():
+                held = _pending_usage(cfg, jobs, username, preview=dialog)
+            if full_pbs or autonomous_run is not None:
+                held = 0  # Do not add the same placements twice.
+        used += held
+        queued += held
         cap = capacity(cfg)
         limits = optional_resource_caps(cfg)
         queue_cap = limits.get('max_queued_cores')
@@ -880,7 +1061,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 text += '\n' + path.name + ' | ' + parent_chk.summary(m['parent_chk'], attachments[path.name][1])
         if target_probes:
             text += _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap, queue_cap,
-                                            shared_manual=shared_manual, account=account)
+                                            shared_manual=shared_manual, account=account,
+                                            pending_cores=held if not full_pbs and not autonomous_run else None)
         else:
             text += (f'\n当前占用 {used} 核（运行 {running}、排队 {queued}；按集群上本人全部作业统计，含其他电脑和非 ag 提交的作业），'
                      f'\n提交后合计 {used + requested} / 上限 {cap} 核。'
@@ -936,6 +1118,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             qsub_started = False
             binding_started = False
             rejection = None
+            dispatch_held = False
             try:
                 # Archive only claimed members; an interrupted batch must leave
                 # later prepared members free to submit with fresh authorization.
@@ -946,17 +1129,19 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     jobs = slurm.parse_queue(require_ok(transport.run(remote.slurm_jobs(user=username)), 'squeue'))
                     fresh_running, fresh_queued = slurm.core_breakdown(jobs, username)
                     fresh_used = fresh_running + fresh_queued
-                    # Read every peer again; the current reservation is now on
-                    # disk, and earlier batch submissions must remain counted.
+                    # The current Attempt has not reached dispatch yet.
                     fresh_held = (_autonomous_unobserved_cores(root_cfg, cfg, jobs, exclude=m['attempt_id'])
-                        if autonomous_run is not None else budget.shared_unobserved_cores(
-                            cfg, jobs, budget.shared_ledgers(cfg), exclude=m['attempt_id']))
+                                  if autonomous_run else _pending_usage(cfg, jobs, username))
                     fresh_used += fresh_held
                     fresh_queued += fresh_held
                     _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
                 elif not compact_pbs:
                     jobs = status.parse_jobs(require_ok(transport.run(remote.jobs()), 'qstat'))
                     fresh_used, fresh_queued = _pbs_batch_usage(jobs, username, submitted)
+                    if not full_pbs and not autonomous_run:
+                        held = _pending_usage(cfg, jobs, username, batch={r['attempt_id'] for r in results})
+                        fresh_used += held
+                        fresh_queued += held
                     _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
                 if path.name in attachments:
                     parent, observed = attachments[path.name]
@@ -1009,6 +1194,11 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                         raise ValueError('PBS live login account changed')
                 if target_probes or compact_pbs:
                     fresh_used, fresh_queued = _pbs_batch_usage(live_jobs, live_user, submitted)
+                    with submission_lock(cfg) if autonomous_run else nullcontext():
+                        held = _pending_usage(cfg, live_jobs, live_user, batch={r['attempt_id'] for r in results})
+                    if not full_pbs and not autonomous_run:
+                        fresh_used += held
+                        fresh_queued += held
                     _check_fresh_capacity(fresh_used, fresh_queued, m['cores'], cap, queue_cap, capacity_error)
                     if compact_pbs and path.name in attachments:
                         if parent_chk.resolve(cfg, m, live_jobs) != parent:
@@ -1019,13 +1209,15 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 dispatch_command = dispatch(cfg, m, uploaded=names)
                 if autonomous_run is not None:
                     if target_probes:
-                        status.check_local_inventory(cfg, paths=(path,))
+                        _check_attempts(cfg, (path,))
                     else:
-                        live_user, live_jobs, _ = status.inventory(transport, cfg, paths=(path,))
+                        live_user, live_jobs, _ = _pending_inventory(cfg, (path,), transport)
                     autonomous_run.live = (live_user, live_jobs)
                     autonomous_run.boundary('dispatch')
                 else:
                     _record_dispatch_wait(path, m, wait_reason, authorized_at)
+                    _dispatch_hold(cfg, m)
+                dispatch_held = True
                 qsub_started = True
                 result = transport.run(dispatch_command)
                 if result.returncode:
@@ -1054,6 +1246,7 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     with autonomous_transaction(root_cfg) if autonomous_run is not None else nullcontext():
                         submission.record(path, m, job, scheduler_cluster=reported_cluster,
                                           authorization=authorization)
+                        _dispatch_result(cfg, m, job=job)
                         accepted = state.read(path)
                         if autonomous_run is None or accepted['state'] in ('submitting', 'unknown'):
                             accepted = state.write(path, 'submitted', job_id=submission.qualified(m, job))
@@ -1064,7 +1257,8 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 except ValueError as exc:
                     raise UnknownSubmission(f'Unparseable {scheduler_command} response; stop and use read-only status') from exc
                 results.append(dict(attempt_id=path.name, **accepted))
-                submitted[job] = m['cores']
+                if not is_slurm:
+                    submitted[job] = m['cores']
             except BaseException as exc:
                 if is_slurm and not qsub_started and autonomous_run is None:
                     budget.reject(cfg, m, budget_ledger)
@@ -1082,6 +1276,9 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                     state.write(path, target, note=note, **fields)
                     if rejection:
                         journal.append(path.parent.parent, 'submit_rejection', path.name, target, rejection)
+                if dispatch_held and not binding_started:
+                    with submission_lock(cfg) if autonomous_run else nullcontext():
+                        _dispatch_result(cfg, m, rejected=not qsub_started)
                 if qsub_started:
                     raise UnknownSubmission(f'{scheduler_command} outcome unknown; no further remote writes') from exc
                 raise

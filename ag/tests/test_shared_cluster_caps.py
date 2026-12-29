@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -556,3 +557,217 @@ def test_failed_monitor_refreshes_changed_caps_and_membership(shared, monkeypatc
     shared['clusters']['batch']['ssh']['host'] = 'distinct-alias'
     failed = monitor.sample(selected, fake)
     assert failed['own']['committed_cap'] == 128 and 'shared_with' not in failed['own']
+
+
+@pytest.mark.parametrize('cluster,peer', [('batch', 'trial'), ('default', 'default')])
+def test_pending_admission_skips_writer_history_and_retires_exact_match(
+        shared, tmp_path, monkeypatch, cluster, peer):
+    from ag import autonomy_submission
+    from test_core import Fake, job_text
+
+    first, m = prepare(shared, tmp_path, cluster, 'first')
+    second, _ = prepare(shared, tmp_path, peer, 'second')
+    entry = config.select_cluster(shared, cluster)
+    other = config.select_cluster(shared, peer)
+    is_slurm = cluster == 'batch'
+    transport = SlurmFake if is_slurm else Fake
+    allow(monkeypatch)
+    submit.submit(shared, [first.name], transport(entry))
+    pending = budget.Pending.open(other)
+    assert list(pending.rows) == [first.name]
+    assert pending.rows[first.name]['bundle_sha256'] == m['bundle_sha256']
+    assert pending.rows[first.name]['state'] == 'submitted'
+    if is_slurm:
+        original = budget.ledger_path(entry).read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Steady-state admission traversed writer or Attempt history')
+
+    monkeypatch.setattr(autonomy_submission, 'registered_submission_paths', forbidden)
+    monkeypatch.setattr(budget, 'shared_ledgers', forbidden)
+    monkeypatch.setattr(attempt, 'local_records', forbidden)
+    fake = transport(other)
+    if is_slurm:
+        fake.queue = Result(stdout=row(m))
+        fake.qsub = Result(stdout='124\n')
+    else:
+        fake.qstat = Result(stdout=job_text(m))
+        fake.qsub = Result(stdout='124.fixture\n')
+    submit.submit(shared, [second.name], fake)
+    assert list(budget.Pending.open(entry).rows) == [second.name]
+    if is_slurm:
+        assert budget.ledger_path(entry).read_bytes() == original
+        budget.settle(other, attempt.read_manifest(second), '00:00:01', job_id='124')
+        assert not budget.Pending.open(entry).rows
+        assert budget.ledger_path(entry).read_bytes() == original
+
+
+@pytest.mark.parametrize('cluster,peer', [('batch', 'trial'), ('default', 'default')])
+def test_dispatch_is_durable_before_reply_and_unknown_blocks_peer(shared, tmp_path, monkeypatch, cluster, peer):
+    from test_core import Fake
+
+    shared['clusters'][cluster]['resources']['max_committed_cores'] = 8
+    first, m = prepare(shared, tmp_path, cluster, 'first')
+    second, _ = prepare(shared, tmp_path, peer, 'second')
+    entry = config.select_cluster(shared, cluster)
+    other = config.select_cluster(shared, peer)
+    transport = SlurmFake if cluster == 'batch' else Fake
+    allow(monkeypatch)
+
+    class LostReply(transport):
+        def run(self, command):
+            if command.operation == 'submit':
+                row = budget.Pending.open(other).rows[first.name]
+                assert row['state'] == 'dispatching' and row['job_id'] is None
+                assert row['cores'] == m['cores'] and (first / '.submit-claim').is_file()
+                return Result(255)
+            return super().run(command)
+
+    with pytest.raises(submit.UnknownSubmission):
+        submit.submit(shared, [first.name], LostReply(entry))
+    fake = transport(other)
+    with pytest.raises(ValueError, match='8 occupied'):
+        submit.submit(shared, [second.name], fake)
+    assert 'submit' not in fake.operations() and not (second / '.submit-claim').exists()
+    assert budget.Pending.open(other).rows[first.name]['state'] == 'unknown'
+
+
+@pytest.mark.parametrize('damage', ['missing', 'truncated', 'empty', 'unreadable', 'symlink'])
+def test_pending_damage_blocks_before_inventory_and_preserves_evidence(shared, tmp_path, monkeypatch, damage):
+    first, _ = prepare(shared, tmp_path, 'batch', 'first')
+    second, _ = prepare(shared, tmp_path, 'trial', 'second')
+    entry = config.select_cluster(shared, 'batch')
+    allow(monkeypatch)
+    submit.submit(shared, [first.name], SlurmFake(entry))
+    ledger = budget.ledger_path(entry).read_bytes()
+    path = budget.pending_directory(entry) / 'state.json'
+    if damage == 'missing':
+        path.unlink()
+    elif damage == 'truncated':
+        path.write_bytes(b'{')
+    elif damage == 'empty':
+        data = json.loads(path.read_bytes())
+        data['attempts'].clear()
+        path.write_bytes(budget.disk.encode(data))
+    elif damage == 'unreadable':
+        original = budget.disk.Store.read
+
+        def read(store, name):
+            if name == 'state.json' and os.path.samestat(path.parent.stat(), os.fstat(store.fd)):
+                raise PermissionError('private pending location')
+            return original(store, name)
+
+        monkeypatch.setattr(budget.disk.Store, 'read', read)
+    else:
+        backup = path.rename(path.with_suffix('.saved'))
+        path.symlink_to(backup)
+    before = path.read_bytes() if path.exists() else None
+    fake = SlurmFake(config.select_cluster(shared, 'trial'))
+    with pytest.raises(ValueError, match='Pending submission.*read-only') as error:
+        submit.submit(shared, [second.name], fake)
+    assert 'private pending' not in str(error.value)
+    assert not fake.calls and not (second / '.submit-claim').exists()
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert budget.ledger_path(entry).read_bytes() == ledger
+
+
+def test_pbs_explicit_rejection_removes_only_its_dispatch(shared, tmp_path, monkeypatch):
+    from test_core import Fake
+
+    entry = config.select_cluster(shared, 'default')
+    first, _ = prepare(shared, tmp_path, 'default', 'first')
+    second, _ = prepare(shared, tmp_path, 'default', 'second')
+    allow(monkeypatch)
+    submit.submit(shared, [first.name], Fake(entry))
+    original = budget.Pending.open(entry).rows
+    fake = Fake(entry)
+    fake.qsub = Result(1, stderr='qsub: synthetic refusal')
+    with pytest.raises(ValueError, match='explicitly rejected'):
+        submit.submit(shared, [second.name], fake)
+    assert budget.Pending.open(entry).rows == original
+    assert state.read(second)['state'] == 'failed_presubmit'
+    assert (second / '.submit-claim').is_file()
+
+
+def test_scheduler_only_proof_never_verifies_local_zero(cfg):
+    proof = {'occupied_queue_account': dict(source='scheduler', committed=0, queued=0)}
+    text = submit._pbs_confirmation_usage(cfg, [], 'fixture', 0, 0, 8, 16, 16, account=proof)
+    assert '未回显预留尚待核验' in text and '预留 0 核' not in text
+
+
+def test_pending_wrong_core_count_never_confirms_bound_peer(shared, tmp_path, monkeypatch):
+    first, m = prepare(shared, tmp_path, 'batch', 'first')
+    second, _ = prepare(shared, tmp_path, 'trial', 'second')
+    allow(monkeypatch)
+    selected = config.select_cluster(shared, 'batch')
+    submit.submit(shared, [first.name], SlurmFake(selected))
+    before = budget.Pending.open(selected).rows
+    fake = SlurmFake(config.select_cluster(shared, 'trial'))
+    fake.queue = Result(stdout=row(m, cores=1))
+    with pytest.raises(ValueError, match='identity mismatch'):
+        submit.submit(shared, [second.name], fake)
+    assert budget.Pending.open(selected).rows == before
+    assert not (second / '.submit-claim').exists()
+
+
+def test_added_pbs_peer_and_second_root_retain_first_hold(shared, tmp_path, monkeypatch):
+    from test_core import Fake
+
+    first, _ = prepare(shared, tmp_path, 'default', 'first')
+    selected = config.select_cluster(shared, 'default')
+    allow(monkeypatch)
+    submit.submit(shared, [first.name], Fake(selected))
+    shared['clusters']['second'] = deepcopy(shared['clusters']['default'])
+    shared['clusters']['second']['resources']['max_committed_cores'] = 8
+    shared['local']['studies_root'] = str(tmp_path / 'another-root')
+    second, _ = prepare(shared, tmp_path, 'second', 'second')
+    peer = config.select_cluster(shared, 'second')
+    fake = Fake(peer)
+    with pytest.raises(ValueError, match='8 occupied'):
+        submit.submit(shared, [second.name], fake)
+    assert list(budget.Pending.open(peer).rows) == [first.name]
+    assert not (second / '.submit-claim').exists() and 'submit' not in fake.operations()
+
+
+@pytest.mark.parametrize('cluster', ['batch', 'default'])
+@pytest.mark.parametrize('claimed', [True, False])
+def test_bootstrap_ignores_unclaimed_damage_but_checks_claims(shared, tmp_path, monkeypatch, cluster, claimed):
+    from test_core import Fake
+
+    broken, _ = prepare(shared, tmp_path, cluster, 'broken')
+    target, _ = prepare(shared, tmp_path, cluster, 'target')
+    entry = config.select_cluster(shared, cluster)
+    if cluster == 'batch':
+        budget.write(entry, dict(cluster=cluster, attempts={}))
+    (broken / 'status.json').write_text('{')
+    fake = SlurmFake(entry) if cluster == 'batch' else Fake(entry)
+    allow(monkeypatch)
+    if claimed:
+        (broken / '.submit-claim').touch()
+        with pytest.raises(ValueError, match=broken.name):
+            submit.submit(shared, [target.name], fake)
+        assert not fake.calls and not budget.pending_directory(entry).exists()
+        return
+    assert submit.submit(shared, [target.name], fake)[0]['state'] == 'submitted'
+    assert list(budget.Pending.open(entry).rows) == [target.name]
+
+
+@pytest.mark.parametrize('phase', ['Q', 'C'])
+def test_pbs_batch_display_name_does_not_retire_persistent_hold(shared, tmp_path, monkeypatch, phase):
+    from test_core import Fake, job_text
+
+    shared['clusters']['default']['resources']['max_committed_cores'] = 16
+    entry = config.select_cluster(shared, 'default')
+    paths = [prepare(shared, tmp_path, 'default', label)[0] for label in ('first', 'second')]
+    allow(monkeypatch)
+
+    class Batch(Fake):
+        def run(self, command):
+            reply = super().run(command)
+            if command.operation == 'submit':
+                self.qstat = Result(stdout=job_text(state_=phase))
+                self.qsub = Result(stdout='124.fixture\n')
+            return reply
+
+    assert len(submit.submit(shared, [p.name for p in paths], Batch(entry))) == 2
+    assert set(budget.Pending.open(entry).rows) == {p.name for p in paths}
