@@ -352,6 +352,7 @@ def test_new_scheduler_download_mismatch_never_published(cfg, tmp_path, monkeypa
         observe(cfg, path, fake, monkeypatch, 1300)
     else:
         finish(path)
+        files['job.pbs.out'] = b'healthy'  # Force a download with the same size as b'corrupt'.
         fake = ReadOnlyFake(files)
     original = fake.download
     def download(manifest, name, local):
