@@ -979,6 +979,58 @@ class OwnListFake(TargetFake):
         return super().run(command)
 
 
+@pytest.mark.parametrize('source', ['scheduler', 'full', None])
+def test_monitor_uses_scheduler_only_and_cached_views_accept_sources(targeted, monkeypatch, source):
+    from ag import autonomy_submission, pbs_retirement, route
+    cfg, _ = targeted
+    queue_site(cfg)
+    cfg['routing'] = dict(gaussian=['default'])
+    monkeypatch.setattr(monitor, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('monitor entered local reservation verification')
+
+    monkeypatch.setattr(pbs_retirement, 'live_verifier', forbidden)
+    monkeypatch.setattr(autonomy_submission, 'machine_lock', forbidden)
+    monkeypatch.setattr(autonomy_submission, 'read_pbs_reservations', forbidden)
+    fake = OwnListFake(cfg)
+    # Start without targeted's minimal candidate-only cache.
+    (monitor.cache_dir(cfg) / 'latest.json').unlink()
+    result = monitor.sample(cfg, fake, 30)
+    assert result['ok'] and result['account_sha256'], result['error']
+    assert fake.operations() == ['monitor_probes']
+    for item in [result['own'], *result['cluster']['nodes']]:
+        proof = item['occupied_queue_account']
+        assert proof == dict(server='fixture', committed=4, queued=0, source='scheduler')
+    if source != 'scheduler':
+        for item in [result['own'], *result['cluster']['nodes']]:
+            proof = item['occupied_queue_account']
+            if source is None:
+                proof.pop('source', None)
+            else:
+                proof['source'] = source
+        (monitor.cache_dir(cfg) / 'latest.json').write_text(json.dumps(result))
+    assert nt.candidates(cfg)['nodes'][1]['selectable']
+    assert capacity.assess(cfg, 'default', 'general', 'compute-a')['fits_total'] is True
+    assert route.suggest(cfg, 'gaussian', 'general')['recommendation']['needs_queue']
+    text = submit._pbs_confirmation_usage(cfg, [], 'fixture', 4, 0, 24, 48, 32, account=result['own'])
+    if source == 'scheduler':
+        assert '未回显预留尚待核验' in text and '完整账号占用尚待核验' in text
+        assert '未回显预留 0 核' not in text
+    else:
+        assert '未回显预留 0 核' in text
+
+
+def test_live_verification_refuses_scheduler_only_proof(targeted, monkeypatch):
+    cfg, _ = targeted
+    queue_site(cfg)
+    fake = OwnListFake(cfg)
+    cached = monitor.observation(cfg, fake, 'fixture')['own']
+    monkeypatch.setattr(nt, 'observe_occupied_account', lambda *a, **kw: cached)
+    with pytest.raises(ValueError, match='requires verified local reservations'):
+        nt._live_account_rows(cfg, fake, 'fixture')
+
+
 def test_site_permitted_queue_with_restricted_details_full_submission(targeted, monkeypatch):
     from ag import autonomy_submission, remote, route
     cfg, args = targeted
@@ -1022,14 +1074,23 @@ def test_site_permitted_queue_with_restricted_details_full_submission(targeted, 
     Result(stdout='AG_OWNER fixture\n833[]\nAG_END\n'),
     Result(stdout='AG_OWNER fixture\n833.fixt\nAG_END\n'),
 ])
-def test_partial_failed_or_conflicting_owner_proof_blocks_hidden_queue(targeted, reply):
+def test_partial_failed_or_conflicting_owner_proof_blocks_hidden_queue(targeted, reply, monkeypatch):
     cfg, args = targeted
     queue_site(cfg)
     fake = OwnListFake(cfg)
+    monkeypatch.setattr(monitor, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
+    (monitor.cache_dir(cfg) / 'latest.json').unlink()
+    assert monitor.sample(cfg, fake, 30)['own']['occupied_queue_account']['source'] == 'scheduler'
     fake.account = reply
-    rows = monitor.observation(cfg, fake, 'fixture')['cluster']['nodes']
-    snapshot(cfg, rows)
-    assert not nt.candidates(cfg)['nodes'][1]['selectable']
+    result = monitor.sample(cfg, fake, 30)
+    assert result['ok'], result['error']
+    for item in [result['own'], *result['cluster']['nodes']]:
+        assert 'occupied_queue_account' not in item
+        assert item['occupied_queue_error'] and item['occupied_queue_diagnostic']['stage'] == 'scheduler_account'
+    assert result['cluster']['nodes'][0]['selectable'] is False
+    candidate = nt.candidates(cfg)['nodes'][1]
+    assert candidate['selectable'] is False and candidate['occupied_queue_diagnostic']
+    assert all(opt['selectable'] is False for opt in candidate['options'])
     manifest = attempt.prepare(cfg, **args)
     with pytest.raises(ValueError, match='login-account'):
         nt.fresh_check(config.select_cluster(cfg), manifest, fake)
@@ -1155,14 +1216,14 @@ def test_hidden_queue_counts_other_entry_unobserved_reservation(targeted, monkey
     selected = config.select_cluster(combined)
     monkeypatch.setattr(config, 'ssh_identity', lambda _: ('fixture', 22, 'fixture'))
     fake = OwnListFake(selected)
-    if manual:
-        rows, _, _, _ = nt._live_account_rows(selected, fake, 'fixture', shared_account=True)
-    else:
-        rows = monitor.observation(selected, fake, 'fixture')['cluster']['nodes']
+    observed = monitor.observation(selected, fake, 'fixture')['cluster']['nodes'][0]
+    assert observed['occupied_queue_account'] == dict(source='scheduler', server='fixture', committed=4, queued=0)
+    rows, _, _, _ = nt._live_account_rows(selected, fake, 'fixture', shared_account=manual)
     occupied = rows[0]
+    assert occupied['occupied_queue_account']['source'] == 'full'
     assert occupied['occupied_queue_account']['committed'] == 4 + 24
     assert occupied['occupied_queue_account']['queued'] == 24
-    assert pbs_step_count(fake, 'own_jobs') == 1
+    assert pbs_step_count(fake, 'own_jobs') == 2
     assert not nt.admission(occupied, 24, 48, selected)['selectable']
     assert nt.admission(occupied, 12, 24, selected)['selectable']
 
@@ -1445,7 +1506,8 @@ def test_closed_manual_writer_in_other_root_retains_accepted_cores(targeted, mon
     if phase == 'prepare':
         accept_peer()
         row = observe()
-        assert row['occupied_queue_account']['committed'] == 28
+        assert row['occupied_queue_account']['committed'] == 4
+        assert nt._live_account_rows(cfg, fake, 'fixture')[1]['occupied_queue_account']['committed'] == 28
         assert nt.admission(row, 12, 24, cfg)['selectable']
         manifest = attempt.prepare(cfg, **args)
         monkeypatch.setattr(confirm, 'confirm', lambda _: True)
@@ -1573,7 +1635,8 @@ def test_known_manual_root_includes_pre_registry_siblings(targeted, monkeypatch,
         with pytest.raises(ValueError, match='after confirmation.*reservations could not be verified'):
             submit.submit(cfg, [target['attempt_id']], fake)
     else:
-        assert rows[1]['occupied_queue_account']['committed'] == 28
+        assert rows[1]['occupied_queue_account']['committed'] == 4
+        assert nt._live_account_rows(cfg, fake, 'fixture')[1]['occupied_queue_account']['committed'] == 28
         if remount or case in ('at-cap', 'unverifiable-at-dialog'):
             target = attempt.prepare(cfg, **requested)
             fake.job = Result(stdout=f"Job Id: 123.fixture\n    Job_Name = {target['pbs_job_name']}\n    job_state = Q\n")

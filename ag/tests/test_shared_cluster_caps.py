@@ -501,7 +501,7 @@ def test_monitor_all_paths_shared_caps(shared, monkeypatch, failed, old_cache):
         assert result['cluster']['budget'] is None
 
 
-def test_monitor_over_cap_includes_peer_reservation_without_changing_remote_fields(shared, tmp_path):
+def test_monitor_excludes_peer_reservation_but_admission_counts_it(shared, tmp_path):
     reserve(shared, tmp_path, cores=24)
     shared['clusters']['trial']['resources']['max_committed_cores'] = 32
     selected = config.select_cluster(shared, 'trial')
@@ -510,7 +510,8 @@ def test_monitor_over_cap_includes_peer_reservation_without_changing_remote_fiel
     result = monitor.observation(selected, fake, 'fixture')
     assert result['own']['cores_in_use'] == result['own']['cores_running'] == 16
     assert result['own']['cores_queued'] == 0
-    assert any(w['kind'] == 'over-cap' and '预留 24 核' in w['detail'] for w in result['warnings'])
+    assert not any(w['kind'] == 'over-cap' for w in result['warnings'])
+    assert budget.shared_unobserved_cores(selected, [], budget.shared_ledgers(selected)) == 24
 
 
 def test_failed_monitor_refreshes_changed_caps_and_membership(shared, monkeypatch):

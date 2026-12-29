@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
-import logging
 import os
 from pathlib import Path
 import re
@@ -111,7 +110,8 @@ def observation(cfg, transport, username, *, storage_state=None, sampled_at=None
                                    response=sections['nodes'])
     if site.get('empty_only'):
         pbs.observe_empty_queue(site, nodes, queues if pbs.query_stderr_ok(queue_result) else [], jobs)
-    account = (observe_occupied_account(cfg, nodes, jobs, username, transport, response=sections.get('own_jobs'))
+    account = (observe_occupied_account(cfg, nodes, jobs, username, transport, source='scheduler',
+                                         response=sections.get('own_jobs'))
                if named else {})
     attempts = local_attempts(Path(cfg['local']['studies_root']), cfg.get('_cluster', 'default'), 'pbs')
     by_job = {}
@@ -545,36 +545,7 @@ def sample(cfg, transport, interval=None, *, config_warning=None, schedule=None,
     return snapshot
 
 
-# Leave most of even the minimum 30 s watch period for the original probe.
-# This bounds starts of additional scans, never interrupts an integrity check.
-_LEDGER_RESCAN_SECONDS = 5.0
-
-
-def _monitor_ledgers(cfg):
-    started = time.monotonic()
-    waited = 0.0
-    try:
-        for number, delay in enumerate((0.1, 0.3, None), 1):
-            try:
-                return budget.shared_ledgers(cfg, monitor=True)
-            except budget.ReadConflict:
-                before = time.monotonic()
-                if delay is None or before + delay >= started + _LEDGER_RESCAN_SECONDS:
-                    raise
-                time.sleep(delay)
-                after = time.monotonic()
-                waited += after - before
-                if after >= started + _LEDGER_RESCAN_SECONDS:
-                    raise
-    finally:
-        logging.getLogger(__name__).debug(
-            'Slurm ledger rounds=%d read_ms=%.1f wait_ms=%.1f',
-            number, (time.monotonic() - started - waited) * 1000, waited * 1000)
-
-
 def slurm_observation(cfg, transport, username, *, storage_state=None):
-    ledgers = _monitor_ledgers(cfg)
-    budget_summary = budget.public_summary(cfg)
     storage_state = storage_state if storage_state is not None else {}
     expiry = budget.expiry_warning(cfg)
     storage_at = storage_due(storage_state)
@@ -582,7 +553,6 @@ def slurm_observation(cfg, transport, username, *, storage_state=None):
         cfg, username, storage_timeout=STORAGE_TIMEOUT if storage_at is not None else None))
     jobs = slurm.parse_queue(require_ok(sections['jobs'], 'squeue monitor'))
     running, queued = slurm.core_breakdown(jobs, username)
-    held = budget.shared_unobserved_cores(cfg, jobs, ledgers)
     records = local_attempts(Path(cfg['local']['studies_root']), cfg['_cluster'], 'slurm')
     by_job = {}
     for record in records:
@@ -616,9 +586,9 @@ def slurm_observation(cfg, transport, username, *, storage_state=None):
                                  study=record['study'], attempt=record['attempt'], detail='运行 ag status 核对；不会自动重提或取消'))
     cap = cfg['resources']['max_cores']
     total_cap = committed_cap(cfg)
-    if running + queued + held > total_cap:
+    if running + queued > total_cap:
         warnings.append(dict(kind='over-cap', job_id=None, study=None, attempt=None,
-                             detail=f'本人运行加排队 {running + queued} 核、同组本地未观测预留 {held} 核，超过上限 {total_cap} 核'))
+                             detail=f'本人运行加排队 {running + queued} 核，超过上限 {total_cap} 核'))
     summary, hardware, summary_error = slurm_partition(cfg, sections, own)
     nodes, nodes_error = slurm_nodes(cfg, sections)
     if storage_at is not None:
@@ -631,7 +601,7 @@ def slurm_observation(cfg, transport, username, *, storage_state=None):
                              job_summary_error=summary_error, scheduler_timezone=None,
                              display_order=cfg.get('display_order'), name=cfg['_cluster'], scheduler='slurm',
                              **storage_state, expiry_warning=expiry,
-                             budget=budget_summary, expires=cfg.get('expires')), warnings=warnings)
+                             budget=None, expires=cfg.get('expires')), warnings=warnings)
 
 
 def shared_fields(cfg):

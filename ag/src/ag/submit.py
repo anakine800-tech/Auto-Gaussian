@@ -601,7 +601,8 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
     held = None
     ids = {j['job_id'] for j in own}
     proof = (account or {}).get('occupied_queue_account')
-    if proof is not None:
+    verified = isinstance(proof, dict) and proof.get('source', 'full') == 'full'
+    if verified:
         held = proof['queued'] - queued
     elif account is None and not shared_manual and sum(j['job_id'] in ids for j in jobs) == len(ids):
         try:
@@ -616,7 +617,7 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
         text += (f'\n本机核算的未回显预留 {held} 核，本次申请 {requested} 核。'
                  f'\n按已观测作业、未回显预留与本次申请小计 {observed + held + requested}')
     text += f' / 上限 {cap} 核。'
-    if proof is None:
+    if not verified:
         text += '完整账号占用尚待核验。'
     if queue_cap is not None:
         text += '\n按已知证据，排队及本次申请'
