@@ -308,20 +308,51 @@ def reserve(cfg, m, ledger):
     write(cfg, ledger)
 
 
+def _settlement_ledger(cfg, m, job_id, rejected):
+    """Check one existing reservation without discovering other submissions."""
+    from ag import attempt, study, submission
+    try:
+        ledger = _load(cfg, ledger_path(cfg))
+    except FileNotFoundError as exc:
+        raise ValueError('Budget ledger missing; cannot settle reservation') from exc
+    aid = study.identifier(m['attempt_id'])
+    row = ledger['attempts'].get(aid)
+    if (row is None or row.get('bundle_sha256') != m['bundle_sha256']
+            or m.get('cluster') != cfg['_cluster'] or row.get('cluster', cfg['_cluster']) != cfg['_cluster']):
+        raise ValueError('Budget reservation missing or mismatched')
+
+    # reserve() precedes sbatch, so the binding normally lives in submission.json,
+    # not in the reserved row. Recheck it without searching other studies.
+    root = study.locate(cfg, m['study_id'])
+    path = study.local_path(root, root / 'attempts' / aid)
+    record = attempt.local_record(path, cfg['_cluster'], scheduler_kind(cfg))
+    if (record is None or record[0] != m or type(m['cores']) is not int or m['cores'] < 1
+            or (row['state'] == 'reserved' and (row['used'] or row['reserved'] != requested(m)))):
+        raise ValueError('Budget reservation differs from the frozen manifest')
+    bound = record[2]
+    if rejected:
+        if bound is not None or job_id is not None:
+            raise ValueError('Cannot reject a bound budget reservation')
+    elif bound is None or job_id not in (bound, submission.qualified(m, bound)):
+        raise ValueError('Budget settlement job binding mismatch')
+    if row.get('job_id') is not None and row['job_id'] != job_id:
+        raise ValueError('Conflicting budget settlement job')
+    return ledger, row
+
+
 def settle(cfg, m, elapsed=None, *, rejected=False, job_id=None, publication=None):
     from ag.locks import submission_lock
     with submission_lock(cfg):
         # Recheck after waiting for the config mutex, before any local write.
         # The optional guard takes machine -> study locks; no remote IO occurs.
         with publication() if publication is not None else nullcontext():
-            ledger = read(cfg)
-            row = ledger['attempts'].get(m['attempt_id'])
-            if row is None or row['bundle_sha256'] != m['bundle_sha256']:
-                raise ValueError('Budget reservation missing or mismatched')
+            ledger, row = _settlement_ledger(cfg, m, job_id, rejected)
             final = dict(state='rejected' if rejected else 'settled', reserved=0,
                          used=0 if rejected else m['cores'] * seconds(elapsed),
                          bundle_sha256=m['bundle_sha256'], job_id=job_id)
-            if row['state'] != 'reserved' and row != final:
+            if row == final:
+                return
+            if row['state'] != 'reserved':
                 raise ValueError('Conflicting budget settlement; human reconciliation required')
             ledger['attempts'][m['attempt_id']] = final
             write(cfg, ledger)
