@@ -9,10 +9,12 @@ from uuid import uuid4
 import pytest
 
 from ag import _pbs_legacy_directories as legacy, autonomy, autonomy_submission as accounting, config, study
-from ag import _autonomy_store as disk
+from ag import _autonomy_store as disk, _pbs_legacy_events as events_db
 from ag import attempt, pbs_legacy_index, snapshot, state
 from test_core import cfg, INPUT, seed_submission
 from test_snapshot import Fake as SnapshotTransport
+from test_t229_directory_identity import legacy_prepare, legacy_writer
+from test_t263_pbs_history_review import separate_synthetic_writes  # noqa: F401
 
 
 @pytest.fixture
@@ -32,6 +34,7 @@ def historical(cfg, monkeypatch, tmp_path):
         return obj
     monkeypatch.setattr(accounting, 'study_identity', identity)
     study.init(cfg, root.name)
+    legacy_prepare(cfg, root)
     data = attempt.prepare(cfg, method_basis='Synthetic test', study_name=root.name, template='gaussian',
                            input_path=source, tier='simple', walltime='00:30:00', label='sp')
     aid = data['attempt_id']
@@ -41,13 +44,14 @@ def historical(cfg, monkeypatch, tmp_path):
     state.write(target, 'running')
     folders = []
     for _ in range(2):
-        with autonomy.manual_write_guard(cfg, root.name, action='snapshot', attempt_ids=[aid]):
+        with legacy_writer(cfg, root, 'snapshot', aid):
             receipt = snapshot.capture(cfg, target, SnapshotTransport(b'synthetic output'))
             folders.append(target / receipt['snapshot'])
     folder, later = folders
     state.write(target, 'finished')
     claims = sorted((Path.home() / '.config/ag/manual-writers').rglob('*.claim.json'),
                     key=lambda p: json.loads(p.read_bytes())['started_at'])
+    assert [json.loads(p.read_bytes())['action'] for p in claims] == ['prepare', 'snapshot', 'snapshot']
     bucket = claims[0].parent
     events = {root.parent: [(10, 0x100)], root: [(20, 0x100)], folder: [(42, 0x800)],
               folder / 'snapshot.json': [(43, 0x1000)], later: [(52, 0x800)],
@@ -78,6 +82,9 @@ def historical(cfg, monkeypatch, tmp_path):
             return 1 if seconds < time.time() else 100
 
     monkeypatch.setattr(legacy, '_DarwinEvents', Kernel)
+    # Keep the synthetic event history independent of the host's FSEvents database.
+    device = root.stat().st_dev
+    monkeypatch.setattr(events_db, 'event_store_uuid', lambda dev: 'a' * 32 if dev == device else None)
     remounted[0] = True
     index = Path.home() / '.config/ag/pbs-legacy-event-index.json'
     hints = {sha256(os.fsencode(p)).hexdigest(): [i for i, _ in rows] for p, rows in events.items()}
@@ -136,10 +143,15 @@ def test_index_never_supplies_directory_identity(cfg, historical, monkeypatch, c
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin exclusive-rename publication')
-def test_index_is_derived_and_installed_only_for_the_verified_bytes(cfg, historical):
+def test_index_is_derived_and_installed_only_for_the_verified_bytes(cfg, historical, monkeypatch):
     root, index, events, hints, folder = historical
     initial = pbs_legacy_index.derive(cfg)
     assert not index.exists() and not initial['installed']
+    with monkeypatch.context() as missing:
+        missing.setattr(events_db, 'event_store_uuid', lambda _: None)
+        with pytest.raises(ValueError, match='event database UUID'):
+            pbs_legacy_index.derive(cfg, install=initial['sha256'])
+    assert not index.exists()
     with pytest.raises(ValueError, match='reviewed digest'):
         pbs_legacy_index.derive(cfg, install='0' * 64)
     assert not index.exists()

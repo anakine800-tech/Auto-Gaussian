@@ -165,9 +165,10 @@ def test_history_cost_including_final_verify(cfg, prepared, tmp_path, monkeypatc
     assert cold['decode'] >= 2000 and hot['decode'] <= 1
     assert added['body'] == added['decode'] <= 3
     assert added['verify_members'] == 2002
-    assert enter['added'] == leave['added'] == 1 and leave['body'] <= 1
+    assert enter['added'] == leave['added'] == 0 and leave['body'] <= 1
     assert single['body'] <= 5 and batch['body'] <= 12
-    assert single['added'] == 2 and batch['added'] == 4
+    assert single['added'] == batch['added'] == 0
+    assert not any(row['locks'] for row in (enter, leave, single, batch))
 
 
 def pbs_inventory(group, root):

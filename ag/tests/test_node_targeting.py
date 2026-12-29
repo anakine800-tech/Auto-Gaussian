@@ -1476,6 +1476,9 @@ def test_peer_completed_array_outside_target_does_not_block_queue(targeted, monk
 
 @pytest.mark.parametrize('phase', ['prepare', 'confirmation', 'upload'])
 def test_closed_manual_writer_in_other_root_retains_accepted_cores(targeted, monkeypatch, tmp_path, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from test_t229_directory_identity import legacy_prepare
+
     cfg, args = targeted
     queue_site(cfg)
     cfg['resources']['max_committed_cores'] = 48
@@ -1487,6 +1490,7 @@ def test_closed_manual_writer_in_other_root_retains_accepted_cores(targeted, mon
     Path(other['_config_dir']).mkdir()
     study.init(other, 'peer-study')
     peer = attempt.prepare(other, **(args | dict(study_name='peer-study', target_node=None)))
+    legacy_prepare(other, study.locate(other, 'peer-study'))
     fake = OwnListFake(cfg)
     def observe():
         row, = monitor.observation(cfg, fake, 'fixture')['cluster']['nodes']
@@ -1495,7 +1499,7 @@ def test_closed_manual_writer_in_other_root_retains_accepted_cores(targeted, mon
     # A closed prepare writer has no consumed submission.
     row = observe()
     assert row['occupied_queue_account']['committed'] == 4 and nt.admission(row, 24, 48, cfg)['selectable']
-    def accept_peer():
+    def submit_peer():
         otherfake = Fake(other)
         otherfake.qsub = Result(stdout='567.fixture\n')
         with monkeypatch.context() as patch:
@@ -1503,6 +1507,11 @@ def test_closed_manual_writer_in_other_root_retains_accepted_cores(targeted, mon
             submit.submit(other, [peer['attempt_id']], otherfake)
         assert otherfake.operations().count('submit') == 1
         assert state.read(attempt.find(other, peer['attempt_id']))['state'] == 'submitted'
+    def accept_peer():
+        # The independent submitter must not inherit the first writer's
+        # lock order. Wait for its acceptance at the exact admission boundary.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(submit_peer).result(timeout=15)
     if phase == 'prepare':
         accept_peer()
         row = observe()
@@ -1835,6 +1844,7 @@ def test_ambiguous_queue_columns_leave_empty_only_waiting_unverified():
 def test_manual_writer_history_reuses_validated_reads_and_retains_foreign_unknown(targeted, monkeypatch, tmp_path):
     from ag import _autonomy_store as disk
     from ag import autonomy_submission as accounting
+    from test_t229_directory_identity import legacy_prepare
 
     cfg, args = targeted
     queue_site(cfg)
@@ -1847,6 +1857,7 @@ def test_manual_writer_history_reuses_validated_reads_and_retains_foreign_unknow
     study.init(old, 'peer-study')
     root = study.locate(old, 'peer-study')
     manifest = attempt.prepare(old, **(args | dict(study_name='peer-study', target_node=None)))
+    legacy_prepare(old, root)
     fake = Fake(old)
     fake.qsub = Result(255)
     monkeypatch.setattr(confirm, 'confirm', lambda _: True)

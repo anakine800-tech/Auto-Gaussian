@@ -388,7 +388,7 @@ def test_budget_reserves_settles_without_balance_rejection(multi, tmp_path, monk
 
 def test_terminal_settlement_reads_only_target_and_replay_does_not_write(multi, tmp_path, monkeypatch):
     from unittest.mock import Mock
-    from ag import autonomy_submission
+    from ag import autonomy_submission, pbs_final_retirement as final
 
     multi['clusters']['trial'] = deepcopy(multi['clusters']['batch'])
     multi['clusters']['trial']['partition'] = 'trial'
@@ -403,7 +403,18 @@ def test_terminal_settlement_reads_only_target_and_replay_does_not_write(multi, 
 
     forbidden = Mock(side_effect=AssertionError('settlement must not discover other submissions'))
     monkeypatch.setattr(autonomy_submission, 'registered_submission_paths', forbidden)
-    monkeypatch.setattr(autonomy_submission, '_registry', forbidden)
+    registry = autonomy_submission._registry
+    opened = set()
+
+    def guarded_registry(name, *, create=False):
+        # Only the operation mutex and read-only retirement fences may
+        # precede settlement. Submission discovery remains forbidden.
+        if name != 'study-locks' and (create or name not in (final.CLAIMS, final.REGISTRY, final.COMMITS)):
+            forbidden(name)
+        opened.add(name)
+        return registry(name, create=create)
+
+    monkeypatch.setattr(autonomy_submission, '_registry', guarded_registry)
     monkeypatch.setattr(budget.disk, 'manual_writers', forbidden)
     monkeypatch.setattr(budget, '_owned_submission_paths', forbidden)
     monkeypatch.setattr(budget, 'shared_ledgers', forbidden)
@@ -419,6 +430,7 @@ def test_terminal_settlement_reads_only_target_and_replay_does_not_write(multi, 
     monkeypatch.setattr(budget, 'write', forbidden)
     assert status.check(multi, path, fake)['state'] == 'finished'
     assert [call.args[1] for call in load.call_args_list] == [ledger, ledger]
+    assert opened == {'study-locks', final.CLAIMS, final.REGISTRY, final.COMMITS}
     forbidden.assert_not_called()
     assert ledger.read_bytes() == raw and peer.read_bytes() == b'broken'
 

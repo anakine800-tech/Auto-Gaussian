@@ -251,17 +251,27 @@ def test_unknown_cluster_record_fails_both_cluster_scans(mixed):
 
 @pytest.mark.parametrize('cluster', ['default', 'batch'])
 def test_inflight_claim_integrity_still_blocks_a_different_submit(mixed, tmp_path, monkeypatch, cluster):
-    from ag import autonomy, locks
+    from ag import autonomy, locks, study
 
     multi, _ = mixed
     inflight, _ = prepare(multi, tmp_path, cluster, 'inflight')
     target, _ = prepare(multi, tmp_path, cluster, 'next')
+    study.init(multi, 'water-peer')
+    peer = attempt.prepare(multi, study_name='water-peer', method_basis='Synthetic test', template='gaussian',
+                           input_path=tmp_path / 'water.gjf', tier='simple', walltime='01:30:00',
+                           label='next', cluster=cluster)
+    other = attempt.find(multi, peer['attempt_id'])
     _, fake = scheduler(multi, cluster)
     monkeypatch.setattr('ag.confirm.confirm', lambda _: pytest.fail('must refuse before confirmation'))
     with autonomy.manual_write_guard(multi, 'water', action='submit', attempt_ids=[inflight.name]):
         locks.claim(inflight / '.submit-claim')
         (inflight / 'status.json').write_text('{')
-        with pytest.raises(ValueError, match=inflight.name):
+        # The same study stops at the operation boundary. A different
+        # study must still reach and reject the damaged in-flight claim.
+        with pytest.raises(ValueError, match='in-flight manual writer'):
             submit.submit(multi, [target.name], fake)
+        with pytest.raises(ValueError, match=inflight.name):
+            submit.submit(multi, [other.name], fake)
     assert not (target / '.submit-claim').exists()
+    assert not (other / '.submit-claim').exists()
     assert not fake.calls

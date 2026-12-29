@@ -239,6 +239,7 @@ def test_missing_reservation_never_waits_for_repair(ledger_case, monkeypatch, ch
 def test_overtaken_inventory_is_not_a_deletion(shared, tmp_path, identity, monkeypatch):
     path, _ = prepare(shared, tmp_path)
     group = writers_for(path.parent.parent)
+    append_writer(group, path.parent.parent, 0, action='prepare')
     entries = [config.select_cluster(shared, name) for name in ('batch', 'trial')]
     for entry in entries:
         budget.write(entry, dict(cluster=entry['_cluster'], attempts={}))

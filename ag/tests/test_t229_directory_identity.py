@@ -1,12 +1,28 @@
 """Exercise original records through the PBS reader, with synthetic mount facts."""
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from ag import autonomy, autonomy_submission as records, config, overview, study
+from ag import autonomy, autonomy_submission as records, config, locks, overview, study
 from test_autonomy_submission import install_owned, selector
 from test_core import cfg, prepared
 from test_t216_reservation_audit import snapshot
+
+
+@contextmanager
+def legacy_writer(cfg, root, action, *ids):
+    """Reproduce a pre-T271d pair with the real claim, seal and completion writer."""
+    with locks.study_operation(cfg, root.name) as opened:
+        assert opened == root
+        with autonomy._manual_writer(cfg, root.name, root, action, list(ids), prepare_cluster=None,
+                                     review_attempt_ids=None, persistent=True) as writer:
+            yield writer
+
+
+def legacy_prepare(cfg, root):
+    with autonomy.manual_write_guard(cfg, root.name, action='prepare'):
+        pass
 
 
 @pytest.fixture
@@ -153,12 +169,19 @@ def test_remounted_history_keeps_live_writer_and_blocks_start(cfg, mounts, prepa
     devices, _ = mounts
     path, _ = prepared
     root = path.parent.parent
+    legacy_prepare(cfg, root)
     devices[root] = 1
     before = snapshot(Path.home())
     assert overview._study_summary(cfg, root, 0)['manual_writers'] == []
     assert [row['state'] for row in autonomy.manual_writers(cfg, root.name)['writers']] == ['completed']
     assert snapshot(Path.home()) == before
-    with autonomy.manual_write_guard(cfg, root.name, action='status', attempt_ids=[path.name]) as owner:
+    with autonomy.manual_write_guard(cfg, root.name, action='status', attempt_ids=[path.name]):
+        row = overview._study_summary(cfg, root, 0)
+        assert row['operation_active'] and row['manual_writers'] == []
+        with pytest.raises(ValueError, match='in-flight manual writer'):
+            autonomy.initialize(cfg, root.name)
+    assert snapshot(Path.home()) == before
+    with legacy_writer(cfg, root, 'status', path.name) as owner:
         row = overview._study_summary(cfg, root, 0)
         active, = row['manual_writers']
         assert active['writer_id'] == owner['writer_id'] and active['state'] == 'active'
@@ -223,6 +246,7 @@ def test_overview_never_clears_unverified_history(cfg, mounts, tmp_path, damage)
 @pytest.mark.parametrize('mutation', ['sibling', 'attempt', 'claim', 'status', 'writer-bytes'])
 def test_pbs_rechecks_all_members_and_accounting_reads(cfg, prepared, selector, monkeypatch, mutation):
     path, _ = prepared
+    legacy_prepare(cfg, path.parent.parent)
     scan = records._manual_accounting
 
     def classify(*args, **kwargs):
@@ -265,6 +289,7 @@ def test_legacy_originals_are_not_endorsed_later(cfg, mounts):
 
 
 def test_rechecks_directory_used_for_registry_enumeration(cfg, prepared, selector, monkeypatch):
+    legacy_prepare(cfg, prepared[0].parent.parent)
     registry = Path.home() / '.config/ag/manual-writers'
     complete = registry.with_name('original-registry')
     registry.rename(complete)

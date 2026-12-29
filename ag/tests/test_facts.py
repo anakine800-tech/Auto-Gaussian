@@ -13,7 +13,7 @@ from ag.facts import build_facts, resolve_attempt
 from ag._parse_outputs import imaginary_modes, parse_gaussian, parse_crest, parse_xtb
 from test_core import cfg, write_config
 from test_slurm import multi, prepare
-from test_t229_directory_identity import mounts
+from test_t229_directory_identity import legacy_prepare, mounts
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -29,6 +29,7 @@ def test_named_cluster_local_writes_after_remount(multi, mounts, tmp_path, monke
 
     path, manifest = prepare(multi, tmp_path, cluster='batch')
     root = path.parent.parent
+    legacy_prepare(multi, root)
     (path / 'outputs').mkdir(exist_ok=True)
     (path / 'outputs/water.log').write_text(synthetic_log())
     monkeypatch.setattr(cards, 'snapshot', lambda name: dict(name=name, content=CARD, git_commit='a' * 40, dirty=False))
@@ -66,7 +67,8 @@ def test_named_cluster_local_writes_after_remount(multi, mounts, tmp_path, monke
         assert code == 0, output
         assert checked == [manifest['attempt_id']] * 2
         assert len(list(root.glob(product))) == 1
-        assert len(list(registry.rglob('*.complete.json'))) == 2
+        assert len(list(registry.rglob('*.complete.json'))) == 1
+        assert snapshot(registry) == before[1]
 
 
 def attempt(tmp_path, name='water', fixture='water_opt_freq.log', template='gaussian'):
