@@ -386,6 +386,120 @@ def test_budget_reserves_settles_without_balance_rejection(multi, tmp_path, monk
     assert '预算' not in seen[0][0] and '累计已用' not in seen[0][0]
 
 
+def test_terminal_settlement_reads_only_target_and_replay_does_not_write(multi, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from ag import autonomy_submission
+
+    multi['clusters']['trial'] = deepcopy(multi['clusters']['batch'])
+    multi['clusters']['trial']['partition'] = 'trial'
+    path, m, fake = submitted(multi, tmp_path, monkeypatch)
+    ledger = budget.ledger_path(fake.cfg)
+    peer = budget.ledger_path(config.select_cluster(multi, 'trial'))
+    peer.write_bytes(b'broken')
+    previous = dict(state='settled', reserved=0, used=37, bundle_sha256='a' * 64, job_id='batch:42')
+    value = json.loads(ledger.read_bytes())
+    value['attempts']['water-000-old'] = previous
+    budget.write(fake.cfg, value)
+
+    forbidden = Mock(side_effect=AssertionError('settlement must not discover other submissions'))
+    monkeypatch.setattr(autonomy_submission, 'registered_submission_paths', forbidden)
+    monkeypatch.setattr(autonomy_submission, '_registry', forbidden)
+    monkeypatch.setattr(budget.disk, 'manual_writers', forbidden)
+    monkeypatch.setattr(budget, '_owned_submission_paths', forbidden)
+    monkeypatch.setattr(budget, 'shared_ledgers', forbidden)
+    monkeypatch.setattr(attempt, 'find', forbidden)
+    monkeypatch.setattr(attempt, 'local_records', forbidden)
+    load = Mock(wraps=budget._load)
+    monkeypatch.setattr(budget, '_load', load)
+    assert status.check(multi, path, fake)['state'] == 'finished'
+    value['attempts'][path.name] = dict(state='settled', reserved=0, used=60 * m['cores'],
+                                        bundle_sha256=m['bundle_sha256'], job_id='batch:123')
+    raw = ledger.read_bytes()
+    assert json.loads(raw) == value
+    monkeypatch.setattr(budget, 'write', forbidden)
+    assert status.check(multi, path, fake)['state'] == 'finished'
+    assert [call.args[1] for call in load.call_args_list] == [ledger, ledger]
+    forbidden.assert_not_called()
+    assert ledger.read_bytes() == raw and peer.read_bytes() == b'broken'
+
+
+@pytest.mark.parametrize('damage', [
+    'missing', 'malformed', 'invalid-rows', 'cluster', 'missing-row', 'row-job', 'reserved', 'used', 'rejected',
+    'manifest-cluster', 'bundle', 'job', 'foreign-job', 'settled-used', 'settled-bundle', 'settled-job',
+])
+def test_settlement_conflicts_preserve_ledger(multi, tmp_path, monkeypatch, damage):
+    path, m, fake = submitted(multi, tmp_path, monkeypatch)
+    ledger = budget.ledger_path(fake.cfg)
+    elapsed, job = '00:01:00', 'batch:123'
+    if damage.startswith('settled-'):
+        budget.settle(fake.cfg, m, elapsed, job_id=job)
+    value = json.loads(ledger.read_bytes())
+    row = value['attempts'][path.name]
+    if damage == 'missing':
+        ledger.unlink()
+    elif damage == 'malformed':
+        ledger.write_bytes(b'{')
+    elif damage == 'manifest-cluster':
+        m = dict(m, cluster='trial')
+    elif damage in ('bundle', 'settled-bundle'):
+        m = dict(m, bundle_sha256='0' * 64)
+    elif damage in ('job', 'settled-job'):
+        job = 'batch:124'
+    elif damage == 'foreign-job':
+        job = 'trial:123'
+    elif damage == 'settled-used':
+        elapsed = '00:01:01'
+    else:
+        if damage == 'cluster':
+            value['cluster'] = 'trial'
+        elif damage == 'invalid-rows':
+            value['attempts'] = []
+        elif damage == 'missing-row':
+            del value['attempts'][path.name]
+        elif damage == 'row-job':
+            row['job_id'] = 'batch:124'
+        elif damage == 'rejected':
+            row.update(state='rejected', reserved=0, job_id=None)
+        else:
+            row[damage] += 1
+        budget.write(fake.cfg, value)
+    before = ledger.read_bytes() if ledger.exists() else None
+    monkeypatch.setattr(budget, 'write', lambda *_: pytest.fail('conflict must not write'))
+    monkeypatch.setattr(budget, '_check_history', lambda *_: pytest.fail('no fallback scan'))
+    with pytest.raises(ValueError):
+        budget.settle(fake.cfg, m, elapsed, job_id=job)
+    assert (ledger.read_bytes() if ledger.exists() else None) == before
+
+
+def test_settlement_preserves_reserve_published_while_waiting_for_lock(multi, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+    from ag import locks
+
+    path, m, fake = submitted(multi, tmp_path, monkeypatch)
+    other, next_manifest = prepare(multi, tmp_path, label='next')
+    lock, waiting = locks.submission_lock, Event()
+
+    @contextmanager
+    def observed_lock(cfg):
+        waiting.set()
+        with lock(cfg):
+            yield
+
+    monkeypatch.setattr(locks, 'submission_lock', observed_lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with lock(fake.cfg):
+            future = pool.submit(budget.settle, fake.cfg, m, '00:01:00', job_id='batch:123')
+            assert waiting.wait(5)
+            latest = budget.read(fake.cfg)
+            budget.reserve(fake.cfg, next_manifest, latest)
+        future.result(timeout=5)
+    rows = json.loads(budget.ledger_path(fake.cfg).read_bytes())['attempts']
+    assert rows[path.name]['state'] == 'settled'
+    assert rows[other.name] == latest['attempts'][other.name]
+
+
 def test_budget_unknown_keeps_reservation_and_cancel_settles(multi, tmp_path, monkeypatch):
     p, _, fake = submitted(multi, tmp_path, monkeypatch)
     cancel.cancel(multi, p, fake)
