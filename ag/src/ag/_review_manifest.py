@@ -161,12 +161,14 @@ def _analysis_reference(root, source, value, explicit, field='reference', key=''
         return invalid('path exceeds the filesystem length limit (ENAMETOOLONG)')
 
 
-def create(directory, *, accept_unresolved=False, run_id=None, token=None, plan_sha256=None):
+def create(directory, *, accept_unresolved=False, run_id=None, token=None, plan_sha256=None, cfg=None):
     if accept_unresolved and any(value is not None for value in (run_id, token, plan_sha256)):
         raise ValueError('Accepting unresolved signature references still requires manual review')
     root = Path(directory).expanduser().absolute()
     root = local_path(root, root)
-    with _local_review_write(root, run_id=run_id, token=token,
+    attempts = local_path(root, root / 'attempts')
+    targets = (entry.name for entry in attempts.glob('*') if entry.is_dir())
+    with _local_review_write(root, run_id=run_id, token=token, cfg=cfg, attempt_ids=targets,
                              plan_sha256=plan_sha256) as publication, ExitStack() as sources:
         if not (root / 'study.md').is_file() or not (root / 'analyses').is_dir():
             raise ValueError('Expected a study directory with study.md and analyses/')
