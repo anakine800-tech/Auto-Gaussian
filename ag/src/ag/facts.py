@@ -404,7 +404,7 @@ def _publication_unchanged(proof):
 
 @contextmanager
 def _local_review_write(root, *, run_id=None, token=None, plan_sha256=None,
-                        action=None, attempt_ids=None):
+                        cfg=None, action=None, attempt_ids=None):
     """Reuse the existing owner/manual guards for these local review writers."""
     from ag import autonomy, study
     root = study.local_path(Path(root).absolute(), Path(root).absolute())
@@ -422,7 +422,16 @@ def _local_review_write(root, *, run_id=None, token=None, plan_sha256=None,
         # Existing standalone directories cannot acquire an ag lease.
         yield nullcontext
         return
-    cfg = {'local': {'studies_root': str(root.parent)}}
+    if cfg is None and not owned and os.path.lexists(Path.home() / '.config/ag/config.toml'):
+        from ag.config import load_config
+        # Same local config as review init: all cluster names and schedulers,
+        # without requiring remote credentials for an offline command.
+        cfg = load_config(local_only=True)
+    # A standalone directory must never lock a same-named configured study.
+    if cfg is None or Path(cfg['local']['studies_root']) != root.parent:
+        cfg = {'local': {'studies_root': str(root.parent)}}
+        if action is None:
+            attempt_ids = None  # No configured targets for a legacy review.
     if owned:
         def publication():
             return autonomy.observation_publication_guard(cfg, root.name, run_id, token,
@@ -431,7 +440,9 @@ def _local_review_write(root, *, run_id=None, token=None, plan_sha256=None,
             pass
         yield publication
     else:
-        with autonomy.manual_write_guard(cfg, root.name, action=action, attempt_ids=attempt_ids):
+        targets = (dict(action=action, attempt_ids=attempt_ids) if action is not None
+                   else dict(review_attempt_ids=attempt_ids))
+        with autonomy.manual_write_guard(cfg, root.name, **targets):
             yield nullcontext
 
 
@@ -799,7 +810,7 @@ def _reparse_facts(attempt_dir, *, dry_run, out, verify):
 
 
 def write_facts(directory, *, refresh=False, reparse=False, dry_run=False, out=None,
-                run_id=None, token=None, plan_sha256=None):
+                run_id=None, token=None, plan_sha256=None, cfg=None):
     """Standalone writer; fetch retains its own existing publication context."""
     from ag import study
     directory = Path(directory).expanduser().absolute()
@@ -823,7 +834,7 @@ def write_facts(directory, *, refresh=False, reparse=False, dry_run=False, out=N
         context = nullcontext(nullcontext)
     else:
         context = _local_review_write(root, run_id=run_id, token=token, plan_sha256=plan_sha256,
-                                      action='facts', attempt_ids=[directory.name])
+                                      cfg=cfg, action='facts', attempt_ids=[directory.name])
     with context as publication:
         return (reparse_facts(directory, out=out) if reparse else
                 build_facts(directory, refresh=refresh,

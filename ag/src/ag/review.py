@@ -101,9 +101,10 @@ def facts_snapshot(path):
     return facts, fingerprint
 
 
-def init(path, card=None, *, run_id=None, token=None, plan_sha256=None):
-    with _local_review_write(path.parent.parent, run_id=run_id, token=token,
-                             plan_sha256=plan_sha256) as publication, ExitStack() as sources:
+def init(path, card=None, *, run_id=None, token=None, plan_sha256=None, cfg=None):
+    targets = [path.name] if path.parent.name == 'attempts' else None
+    with _local_review_write(path.parent.parent, run_id=run_id, token=token, cfg=cfg,
+                             plan_sha256=plan_sha256, attempt_ids=targets) as publication, ExitStack() as sources:
         verify = _attempt_publication_sources(path, sources)
         return _init(path, card, publication, verify, pending=run_id is not None)
 
@@ -236,4 +237,4 @@ def run(cfg, action, attempt_id, *, card=None, run_id=None, token=None, plan_sha
         if any(value is not None for value in (run_id, token, plan_sha256)):
             raise ValueError('Read-only review check does not accept write ownership')
         return check(path)
-    return init(path, card=card, run_id=run_id, token=token, plan_sha256=plan_sha256)
+    return init(path, card=card, run_id=run_id, token=token, plan_sha256=plan_sha256, cfg=cfg)

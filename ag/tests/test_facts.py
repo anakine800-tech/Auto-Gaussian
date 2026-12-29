@@ -11,8 +11,62 @@ import pytest
 
 from ag.facts import build_facts, resolve_attempt
 from ag._parse_outputs import imaginary_modes, parse_gaussian, parse_crest, parse_xtb
+from test_core import cfg, write_config
+from test_slurm import multi, prepare
+from test_t229_directory_identity import mounts
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+
+
+@pytest.mark.usefixtures('synthetic_cwd')
+@pytest.mark.parametrize('command', ['facts', 'init', 'mode-review', 'manifest'])
+@pytest.mark.parametrize('damage', [None, 'scheduler', 'missing-cluster'])
+def test_named_cluster_local_writes_after_remount(multi, mounts, tmp_path, monkeypatch, capsys, command, damage):
+    from ag import cards, cli, config
+    from test_mode_review import synthetic_log
+    from test_review import CARD
+    from test_t216_reservation_audit import snapshot
+
+    path, manifest = prepare(multi, tmp_path, cluster='batch')
+    root = path.parent.parent
+    (path / 'outputs').mkdir(exist_ok=True)
+    (path / 'outputs/water.log').write_text(synthetic_log())
+    monkeypatch.setattr(cards, 'snapshot', lambda name: dict(name=name, content=CARD, git_commit='a' * 40, dirty=False))
+    devices, _ = mounts
+    devices[root] = 1
+    if damage == 'scheduler':
+        multi['clusters']['batch'] = multi['clusters']['default']
+    elif damage == 'missing-cluster':
+        del multi['clusters']['batch']
+    registry = Path.home() / '.config/ag'
+    shutil.copyfile(write_config(multi), registry / 'config.toml')
+    checked = []
+    resolve = config.for_manifest
+
+    def check(cfg, value):
+        checked.append(value['attempt_id'])
+        return resolve(cfg, value)
+
+    monkeypatch.setattr(config, 'for_manifest', check)
+    args, product = {
+        'facts': (['facts', path.name, '--study', root.name], 'attempts/*/facts.json'),
+        'init': (['review', 'init', path.name, '--card', 'test'], 'attempts/*/review.md'),
+        'mode-review': (['mode-review', path.name, '--study', str(root), '--pair', '1-2',
+                         '--out', 'analyses/mode.json'], 'analyses/mode.json'),
+        'manifest': (['review', 'manifest', str(root)], 'analyses/review-manifest-*.json'),
+    }[command]
+    before = snapshot(root), snapshot(registry)
+    code = cli.main([*args, '--json'])
+    output = capsys.readouterr()
+    if damage:
+        assert code != 0 and checked == [manifest['attempt_id']]
+        assert ('Scheduler changed' if damage == 'scheduler' else 'not configured') in output.err + output.out
+        assert (snapshot(root), snapshot(registry)) == before
+    else:
+        assert code == 0, output
+        assert checked == [manifest['attempt_id']] * 2
+        assert len(list(root.glob(product))) == 1
+        assert len(list(registry.rglob('*.complete.json'))) == 2
 
 
 def attempt(tmp_path, name='water', fixture='water_opt_freq.log', template='gaussian'):

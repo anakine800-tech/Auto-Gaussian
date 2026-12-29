@@ -586,18 +586,28 @@ def _publish_study_record(store, name, raw, path, identity):
 
 def sealed_writer_remount(store, name, raw, path, identity):
     """Verify existing APFS evidence on an original registry record without rebinding it."""
+    return _remount_binding(store, name, raw, path, identity) is True
+
+
+def _remount_binding(store, name, raw, path, identity):
+    """Only inspection distinguishes missing origin evidence from a contradiction."""
     current = study_identity(path, apfs=True)
     digest = current.pop('apfs_directory_sha256', None)
-    if current != identity or digest is None:
+    if current != identity:
         return False
+    if digest is None:
+        return None
     with os.fdopen(store.open(name, os.O_RDONLY), 'rb') as source:
         fd = source.fileno()
         before = _fingerprint(os.fstat(fd))
-        if source.read() != raw or _study_directory.matches_binding(fd, raw, digest) is not True:
+        if source.read() != raw:
             return False
+        binding = _study_directory.matches_binding(fd, raw, digest)
         named = os.stat(name, dir_fd=store.fd, follow_symlinks=False)
-        return (before == _fingerprint(os.fstat(fd)) == _fingerprint(named)
-                and study_identity(path, apfs=True) == dict(identity, apfs_directory_sha256=digest))
+        if (before != _fingerprint(os.fstat(fd)) or before != _fingerprint(named)
+                or study_identity(path, apfs=True) != dict(identity, apfs_directory_sha256=digest)):
+            return False
+        return binding
 
 
 class _PbsDirectories:
@@ -661,7 +671,29 @@ class _PbsDirectories:
 def _registration_matches(path, record, raw, pbs_dirs, source):
     if pbs_dirs is not None:
         return pbs_dirs.matches(path, record, raw, source)
-    return all(type(record.get(k)) is type(v) and record[k] == v for k, v in study_identity(path).items())
+    identity = study_identity(path)
+    if (any(type(record.get(k)) is not type(v) for k, v in identity.items())
+            or record['study_key'] != identity['study_key'] or record['study_inode'] != identity['study_inode']):
+        return False
+    if record['study_device'] == identity['study_device']:
+        return True
+
+    # Later ownership checks may have only a decoded reservation. Always
+    # reopen its own canonical original, never a sibling or the study seal.
+    if record.get('schema') == RESERVATION_SCHEMA:
+        registry = 'autonomy-reservations'
+        name = _filename(path / 'attempts' / record['attempt_id'])
+    elif record.get('schema') == 'ag-autonomy-study-location/1' and record.get('study_path') == str(path):
+        registry = 'autonomy-studies'
+        name = identity['study_key'] + '.json'
+    else:
+        return False
+    encoded = disk.encode(record)
+    if ((source is not None and source != Path.home() / '.config/ag' / registry / name)
+            or (raw is not None and raw != encoded)):
+        return False
+    with _registry(registry) as store:
+        return sealed_writer_remount(store, name, encoded, path, identity)
 
 
 def _register_study(path):
@@ -675,8 +707,13 @@ def _register_study(path):
             existing = store.read(filename)
         except FileNotFoundError:
             _publish_study_record(store, filename, raw, path, identity)
-        else:
-            _require(existing == raw, 'Registered study location or directory identity changed')
+            return
+        if existing != raw:
+            previous = _json(existing)
+            _require(isinstance(previous, dict) and type(previous.get('study_device')) is int
+                     and existing == disk.encode(dict(value, study_device=previous['study_device']))
+                     and sealed_writer_remount(store, filename, existing, path, identity),
+                     'Registered study location or directory identity changed')
 
 
 def _registered_studies(diagnostic=None, *, pbs_dirs=None):

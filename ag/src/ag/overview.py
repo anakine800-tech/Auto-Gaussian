@@ -49,8 +49,12 @@ def _study_summary(cfg, root, now):
         writers = autonomy.manual_writers(cfg, root.name)['writers']
         row['manual_writers'] = [{key: writer[key] for key in ('writer_id', 'state', 'action', 'started_at')}
                                  for writer in writers if writer['state'] in ('active', 'stale')]
+        if any(writer['state'] == 'origin_unverified' for writer in writers):
+            row['manual_writers_status'] = 'origin_unverified'
+            if not row['manual_writers']:
+                row['manual_writers'] = None
     except (OSError, ValueError, KeyError, TypeError):
-        row['manual_writers'] = None
+        row.update(manual_writers=None, manual_writers_status='invalid_evidence')
     return row
 
 
