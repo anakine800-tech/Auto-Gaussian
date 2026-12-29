@@ -130,6 +130,31 @@ set_at = "<含时区的 ISO 时间>"
 
 ## 批量状态查询
 
+手动查看一个研究的进度，先用现有常驻监控。例如，研究名为 `demo` 时运行
+
+```sh
+ag list --study demo --with-monitor --json
+```
+
+只读这个研究的 Attempt 和相关入口的最新缓存，每入口至多读一次。用本机静态配置的
+`ssh -G` 展开核对账号，不连接远端、不重采样、不登记写入者。原 `ag list` 输出保持不变。
+`attempts` 中的 `local_state` 是本地状态，`monitor` 中的 `source`、`sampled_at`、
+`scheduler_state` 和 `reason` 分别说明快照来源、采样时间、调度状态和待核原因。
+只有新鲜且唯一匹配的正常运行或排队行可直接看进度。同一代命中无需再查。
+
+`status_ids` 按本地顺序列出需要正式核对的去重 ID。核对原因与当前观察窗口后再查询。
+例如只有两个对象出现状态变化或离队迹象时运行
+
+```sh
+ag status demo-001-opt demo-002-sp --json
+```
+
+列表为空时不要省略 ID 执行 `ag status`。缓存缺失、过期、单次样本、配置或账号无法核实、
+采样失败时，不沿用上次成功的数据，也不因此把整个研究加入查询。先看 `reason` 和
+`ag overview --study demo --json`，持续失败时报告入口和原因，只核对确有需要的对象。
+需要日志或几何时才运行 `ag snapshot demo-001-opt --json`。正式观察可能写入本地证据。
+缓存不能确认终态或取消离队、核清 UNKNOWN、结算或释放预留，不能作为再次取消依据或科学签字。
+
 `ag status <ATTEMPT_ID> [<ATTEMPT_ID> ...] --json` 按输入顺序返回状态列表。也可用
 `ag status --study <STUDY>` 查询该 study。普通的已绑定 Attempt 在一个只读探针中查询调度器、回执和声明输出。
 单个 Attempt 的远端查询预算为 180 秒，包括共享探针、连接重试及后续证据查询。超时保留原 status.json。
@@ -155,7 +180,9 @@ PBS 的观察窗口和旧作业的追加证据见[状态速查](../docs/DEVELOPI
 多集群快照保存到 study 根下的 `.ag-monitor/<CLUSTER>/latest.json`。旧单集群读取 `.ag-monitor/latest.json`，
 两个 default 来源并存时须核查歧义。每个入口合并调度器和当次可选硬件或存储查询，并发入口独立发布。
 快入口到期后可继续采样，即使另一入口仍在等待。前端读取原 `ag-monitor/1` 快照。采样失败保留 `last_ok_at` 对应的旧证据，
-无新鲜证据时容量为未知。服务部署、退避和恢复见[运维文档](../docs/OPERATIONS.md#3-常驻服务及回退)。
+无新鲜证据时容量为未知。Slurm 监控只对探针前已核实的本地登记追加或匹配的新预留重读同组台账，
+最多重读两次。稳定缺账、证据损坏或远端失败时，保留原件并按报错核查，不手工补账或重提。
+服务部署、退避和恢复见[运维文档](../docs/OPERATIONS.md#3-常驻服务及回退)。
 
 `ag monitor --retry '<ENTRY>' --track --json` 为运行中的 watch 登记一次本地追踪请求。
 认证或主机指纹修复后可显式加 `--auth-fixed`。查看 `retry-status.json` 的请求标识及终态可核实对应采样，

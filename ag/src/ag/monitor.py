@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -544,8 +545,35 @@ def sample(cfg, transport, interval=None, *, config_warning=None, schedule=None,
     return snapshot
 
 
+# Leave most of even the minimum 30 s watch period for the original probe.
+# This bounds starts of additional scans, never interrupts an integrity check.
+_LEDGER_RESCAN_SECONDS = 5.0
+
+
+def _monitor_ledgers(cfg):
+    started = time.monotonic()
+    waited = 0.0
+    try:
+        for number, delay in enumerate((0.1, 0.3, None), 1):
+            try:
+                return budget.shared_ledgers(cfg, monitor=True)
+            except budget.ReadConflict:
+                before = time.monotonic()
+                if delay is None or before + delay >= started + _LEDGER_RESCAN_SECONDS:
+                    raise
+                time.sleep(delay)
+                after = time.monotonic()
+                waited += after - before
+                if after >= started + _LEDGER_RESCAN_SECONDS:
+                    raise
+    finally:
+        logging.getLogger(__name__).debug(
+            'Slurm ledger rounds=%d read_ms=%.1f wait_ms=%.1f',
+            number, (time.monotonic() - started - waited) * 1000, waited * 1000)
+
+
 def slurm_observation(cfg, transport, username, *, storage_state=None):
-    ledgers = budget.shared_ledgers(cfg)
+    ledgers = _monitor_ledgers(cfg)
     budget_summary = budget.public_summary(cfg)
     storage_state = storage_state if storage_state is not None else {}
     expiry = budget.expiry_warning(cfg)

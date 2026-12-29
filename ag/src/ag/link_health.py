@@ -143,6 +143,34 @@ def validate(report):
     return report
 
 
+class AmbiguousCache(ValueError):
+    """Both the legacy and named default caches exist."""
+
+
+def latest(cfg, name):
+    """Load one bounded latest file at the configured location, without fallback."""
+    root = Path(cfg['local']['studies_root']) / '.ag-monitor'
+    named, legacy = root / cluster_name(name) / 'latest.json', root / 'latest.json'
+    path = named if ('clusters' in cfg or '_cluster_entries' in cfg
+                     or cfg.get('_cluster') or name != 'default') else legacy
+    if name == 'default' and named.exists() and legacy.exists():
+        raise AmbiguousCache('Ambiguous default monitor cache')
+    return disk.decode(_bounded_bytes(path))
+
+
+def _bounded_bytes(path):
+    """Read one local evidence file without following redirects or blocking on a FIFO."""
+    fd = disk.directory(path.parent)
+    try:
+        with os.fdopen(disk.Store(fd).open(path.name, os.O_RDONLY), 'rb') as handle:
+            raw = handle.read(2 * 1024 * 1024 + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > 2 * 1024 * 1024:
+        raise ValueError('Oversize local monitor evidence')
+    return raw
+
+
 def read(cfg, *, now=None):
     """Read bounded cache files without creating directories or contacting SSH."""
     at = datetime.now(timezone.utc) if now is None else now
@@ -150,21 +178,7 @@ def read(cfg, *, now=None):
     for name in _entries(cfg):
         snapshots[name] = None
         try:
-            root = Path(cfg['local']['studies_root']) / '.ag-monitor'
-            named, legacy = root / name / 'latest.json', root / 'latest.json'
-            path = named if ('clusters' in cfg or '_cluster_entries' in cfg
-                             or cfg.get('_cluster') or name != 'default') else legacy
-            if name == 'default' and named.exists() and legacy.exists():
-                raise ValueError('Ambiguous default monitor cache')
-            fd = disk.directory(path.parent)
-            try:
-                with os.fdopen(disk.Store(fd).open(path.name, os.O_RDONLY), 'rb') as handle:
-                    raw = handle.read(2 * 1024 * 1024 + 1)
-            finally:
-                os.close(fd)
-            if len(raw) > 2 * 1024 * 1024:
-                raise ValueError('Oversize monitor cache')
-            snapshots[name] = disk.decode(raw)
+            snapshots[name] = latest(cfg, name)
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError, UnicodeError, RecursionError):

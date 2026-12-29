@@ -1489,7 +1489,7 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
     An individual claim lock distinguishes concurrent legacy manual work from a
     crashed writer; an abandoned or damaged claim is never silently cleared.
     """
-    from ag.autonomy_submission import machine_lock, study_identity, _publish_study_record
+    from ag.autonomy_submission import machine_lock, study_identity, _publish_study_record, _guard_writer_records
     if action is not None:
         if attempt_ids is None:
             attempt_ids = []
@@ -1538,7 +1538,7 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
                             raise ValueError('A live autonomous lease excludes manual writes until 90 minutes')
                         takeover = True
                 with disk.manual_writers(identity['study_key'], create=True) as writers:
-                    records = _manual_writer_records(writers, root, identity, remount_eligible=remount_eligible)
+                    records = _guard_writer_records(writers, root, identity, remount_eligible)
                     if state and state['phase'] != 'ended' and any(not row['closed'] for row in records.values()):
                         raise ValueError('An in-flight manual writer already owns the paused study')
                     # A fresh scan alone misses a removed pair or a claim rewritten
@@ -1574,7 +1574,7 @@ def manual_write_guard(cfg, name, *, action=None, attempt_ids=None, prepare_clus
                 with disk.manual_writers(identity['study_key']) as writers:
                     if writers is None:
                         raise ValueError('Manual writer registry disappeared; preserve evidence')
-                    records = _manual_writer_records(writers, root, identity, remount_eligible=remount_eligible)
+                    records = _guard_writer_records(writers, root, identity, remount_eligible)
                     for key, evidence in pinned.items():
                         current = records.get(key)
                         if current is None or (current['raw'], disk.encode(current['complete'])) != evidence:
@@ -1615,14 +1615,14 @@ def _writer_directory_matches(claim, raw, root, identity, pbs_dirs):
 
 
 def _manual_writer_records(store, root, identity, *, allow_stale=False, pbs_dirs=None, diagnostic_only=False,
-                           remount_eligible=None):
+                           remount_eligible=None, filenames=None):
     """Validate writer evidence. The lock-free diagnostic refuses every unfinished writer."""
     from ag.autonomy_submission import _read_file, sealed_writer_remount
     if store is None:
         return {}
     records = {}
     remount_allowed = None
-    for filename in os.listdir(store.fd):
+    for filename in os.listdir(store.fd) if filenames is None else filenames:
         match = re.fullmatch(r'([0-9a-f]{32})\.(claim|complete|release)\.json', filename)
         if not match:
             raise ValueError('Unknown manual writer evidence; preserve files for inspection')
