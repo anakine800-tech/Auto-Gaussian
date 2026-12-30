@@ -135,6 +135,17 @@ def test_nested_exception_is_private(multi, tmp_path, monkeypatch, capsys, failu
     else:
         check(result, 'pbs_retirement', 'retirement_receipt_unverified', 'retirement_receipt', 'unknown')
 
+        def invalid_writer(*args, **kwargs):
+            raise ValueError('Manual writer evidence changed ' + PRIVATE)
+
+        monkeypatch.setattr(retirement, 'live_verifier', lambda *a, **kw: None)
+        monkeypatch.setattr(records, 'read_pbs_reservations', invalid_writer)
+        with pytest.raises(ValueError, match='writer evidence') as caught:
+            targeting._unobserved_cores(fake.cfg, {}, 'fixture', None, [])
+        assert str(caught.value) == str(caught.value.__cause__)
+        result = receipt(multi, path, fake, monkeypatch, capsys)
+        check(result, 'reservation_registry', 'reservation_unverified', 'local_reservation', 'unknown')
+
 
 @pytest.mark.parametrize('named', [True, False])
 def test_live_scheduler_or_quota_failure(multi, tmp_path, monkeypatch, capsys, named):

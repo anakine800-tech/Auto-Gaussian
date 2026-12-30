@@ -279,7 +279,9 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
             fallback = Issue.LOCAL_IO_FAILED if isinstance(exc, OSError) else Issue.RESERVATION_UNVERIFIED
             if isinstance(retirement, pbs_retirement.Verifier):
                 retirement.annotate_failure(exc)
-            error = _ReservationEvidenceError('Local reservation evidence could not be verified')
+            # Local audit callers depend on this detail. The account observation
+            # below exposes only a fixed refusal and the typed diagnostic.
+            error = _ReservationEvidenceError(str(exc))
             raise fallback.mark(propagate(error, exc)) from exc
         held = 0
         mapped = []
