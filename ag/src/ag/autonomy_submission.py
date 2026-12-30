@@ -21,6 +21,7 @@ import stat
 from ag import approval, attempt, state, study, submission, _study_directory
 from ag import _autonomy_store as disk, _writer_reads
 from ag.config import cluster_name
+from ag.budget import Issue, Scope, diagnosing
 
 
 _CLAIM = b'Claimed permanently; never resubmit this Attempt.\n'
@@ -234,9 +235,10 @@ _SCIENTIFIC_KEYS = {'schema', 'study_id', 'study_key', 'study_device', 'study_in
     'facts_sha256', 'outputs', 'mode_review'}
 
 
-def _require(ok, message):
+def _require(ok, message, issue=None):
     if not ok:
-        raise ValueError(message)
+        error = ValueError(message)
+        raise issue.mark(error) if issue else error
 
 
 def _object_require(ok, message):
@@ -369,7 +371,7 @@ class _EvidenceReads:
     def remember(self, path, before, after, data=None):
         path = Path(path).absolute()
         _require(before == after and self.files.get(path, before) == before,
-                 'Evidence changed while preparing its read receipt')
+                 'Evidence changed while preparing its read receipt', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         self.files[path] = after
         if path.name == 'journal.jsonl' and data is not None:
             self.journals[path] = data
@@ -386,7 +388,8 @@ class _EvidenceReads:
             # listdir must describe this opened directory. Reopening the name
             # here could certify a replacement while we enumerate the old fd.
             identity = _fingerprint(os.fstat(opened_fd))
-        _require(self.directories.get(path, identity) == identity, 'Evidence directory changed during reading')
+        _require(self.directories.get(path, identity) == identity, 'Evidence directory changed during reading',
+                 Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         self.directories[path] = identity
 
     def verify(self, *, skip=()):
@@ -394,17 +397,20 @@ class _EvidenceReads:
             fd = disk.directory(path)
             try:
                 info = os.fstat(fd)
-                _require((info.st_dev, info.st_ino) == expected, 'Evidence study directory changed')
+                _require((info.st_dev, info.st_ino) == expected, 'Evidence study directory changed',
+                         Issue.EVIDENCE_CHANGED_CONCURRENTLY)
             finally:
                 os.close(fd)
         for path, expected in self.directories.items():
             if path in self.monitor_groups:
                 # The full inventory below also covers the original directory.
-                _require(self.writer_groups[path][0] == expected, 'Evidence directory changed during reading')
+                _require(self.writer_groups[path][0] == expected, 'Evidence directory changed during reading',
+                         Issue.EVIDENCE_CHANGED_CONCURRENTLY)
                 continue
             fd = disk.directory(path)
             try:
-                _require(_fingerprint(os.fstat(fd)) == expected, 'Evidence directory changed before publication')
+                _require(_fingerprint(os.fstat(fd)) == expected, 'Evidence directory changed before publication',
+                         Issue.EVIDENCE_CHANGED_CONCURRENTLY)
             finally:
                 os.close(fd)
         conflict = None
@@ -419,11 +425,12 @@ class _EvidenceReads:
                 os.close(fd)
         for path, expected in self.files.items():
             if path not in skip:
-                _require(_file_metadata(path) == expected, 'Evidence file changed before publication')
+                _require(_file_metadata(path) == expected, 'Evidence file changed before publication',
+                         Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         if self.cutover is not None:
             self.cutover.verify()
         if conflict is not None:
-            raise conflict
+            raise Issue.EVIDENCE_CHANGED_CONCURRENTLY.mark(conflict)
 
 
 @contextmanager
@@ -528,7 +535,8 @@ def _remember_absence(path):
             captured.directory(parent)
         except FileNotFoundError:
             continue
-        _require(not os.path.lexists(path), 'Absent evidence appeared during enumeration')
+        _require(not os.path.lexists(path), 'Absent evidence appeared during enumeration',
+                 Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         return
 
 
@@ -546,7 +554,8 @@ def account_identity(selected):
     """Hash local SSH expansion, never a remote probe or an alias alone."""
     from ag.config import ssh_identity, scheduler_kind
     identity = ssh_identity(selected)
-    _require(identity is not None, 'Cannot verify local scheduler/account identity')
+    _require(identity is not None, 'Cannot verify local scheduler/account identity',
+             Issue.ACCOUNT_IDENTITY_UNVERIFIED)
     return approval.digest({'scheduler': scheduler_kind(selected), 'ssh': list(identity)})
 
 
@@ -571,7 +580,7 @@ def study_identity(path, *, apfs=False):
         if captured is not None:
             identity = (info.st_dev, info.st_ino)
             _require(captured.identities.get(path, identity) == identity,
-                     'Study directory changed during evidence reading')
+                     'Study directory changed during evidence reading', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
             captured.identities[path] = identity
         result = dict(study_key=sha256(str(path).encode()).hexdigest(),
                       study_device=info.st_dev, study_inode=info.st_ino)
@@ -677,7 +686,7 @@ class _PbsDirectories:
     def verify(self):
         for path, previous in self.observed.items():
             _require(study_identity(path, apfs=True) == previous,
-                     'PBS study directory changed during account verification')
+                     'PBS study directory changed during account verification', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
 
 
 def _registration_matches(path, record, raw, pbs_dirs, source):
@@ -1244,7 +1253,8 @@ def _monitor_pair(cfg, name, *, unbound):
             _remember_absence(missing)
         before = [_file_metadata(path) for path in present]
         raws = {path: _read_file(path) for path in present}
-        _require(before == [_file_metadata(path) for path in present], 'Monitor pair changed during reading')
+        _require(before == [_file_metadata(path) for path in present], 'Monitor pair changed during reading',
+                 Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         return tuple(raws.get(path) for path in paths)
 
 
@@ -1707,7 +1717,8 @@ def _published_bytes(path):
             _require(stat.S_ISREG(before[2]), 'Published evidence must be a regular file')
             data = stream.read()
             after = _fingerprint(os.fstat(stream.fileno()))
-        _require(before == after == _file_metadata(path), 'Published evidence changed during reading')
+        _require(before == after == _file_metadata(path), 'Published evidence changed during reading',
+                 Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         captured = _CAPTURE_READS.get()
         if captured is not None:
             captured.remember(path, before, after)
@@ -2475,6 +2486,7 @@ def _owned_accounting(cfg, saved, current, identities, *, pbs_path=None):
     return placement, original
 
 
+@diagnosing(Issue.RESERVATION_UNVERIFIED, Scope.UNKNOWN)
 def read_reservations(cfg, *, states=None):
     """Fail-closed accounting under the caller's machine and study locks.
 
@@ -2484,6 +2496,7 @@ def read_reservations(cfg, *, states=None):
     return _scan_reservations(cfg, states=states)
 
 
+@diagnosing(Issue.RESERVATION_UNVERIFIED, Scope.UNKNOWN)
 def read_pbs_reservations(cfg, *, retirement=None):
     """Include manual studies from other roots, under the caller's machine lock.
 
@@ -2498,12 +2511,13 @@ def read_pbs_reservations(cfg, *, retirement=None):
         from ag import pbs_legacy_index
         root, expected = reads.pbs_origin
         _require(pbs_legacy_index._origin(root) == expected,
-                 'PBS event database changed during account verification')
+                 'PBS event database changed during account verification', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
     if reads.final_retirements is not None:
         try:
-            reads.final_retirements.verify()
+            with diagnosing(Issue.RETIREMENT_RECEIPT_UNVERIFIED, Scope.UNKNOWN):
+                reads.final_retirements.verify()
         except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
-            raise ValueError('Malformed final PBS retirement evidence') from exc
+            raise Issue.RETIREMENT_RECEIPT_UNVERIFIED.mark(ValueError('Malformed final PBS retirement evidence')) from exc
     if reads.cutover is not None:
         reads.cutover.verify()
         reads.cutover.recheck()
@@ -2553,7 +2567,7 @@ def _verify_append(fd, path, before, after):
     """Revalidate every affected pair including the old half of a new completion."""
     from ag.autonomy import _manual_writer_records
     names = _writer_reads.appended(before, after) if path is not None else ()
-    _require(names, 'Manual writer evidence changed before publication')
+    _require(names, 'Manual writer evidence changed before publication', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
     identity = study_identity(path)
     rows = _manual_writer_records(disk.Store(fd), path, identity, allow_stale=True, filenames=names)
     for row in rows.values():
@@ -2561,7 +2575,7 @@ def _verify_append(fd, path, before, after):
         _require(claim.get('action') != 'submit' or claim['attempt_ids'],
                  'Manual submit has no Attempt identities')
     _require(after == _writer_group_stamp(fd) and study_identity(path) == identity,
-             'Manual writer evidence changed while checking the append')
+             'Manual writer evidence changed while checking the append', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
 
 
 def _guard_writer_records(writers, path, identity, remount_eligible):
@@ -2613,7 +2627,8 @@ def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False,
         # caching, while still under the operation or registration lock.
         fd = disk.directory(location)
         try:
-            _require(stamp == _writer_group_stamp(fd), 'Manual writer evidence changed during reading')
+            _require(stamp == _writer_group_stamp(fd), 'Manual writer evidence changed during reading',
+                     Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         finally:
             os.close(fd)
         _writer_reads.remember(key, stamp, rows, previous)
@@ -2623,7 +2638,7 @@ def _manual_writer_rows(writers, location, path, *, binding, allow_stale=False,
             # Validate a possible extension at the final receipt boundary, after
             # all other groups and files can still veto the classification.
             _require(stamp == after or (monitor and _writer_reads.appended(stamp, after)),
-                     'Manual writer evidence changed during reading')
+                     'Manual writer evidence changed during reading', Issue.EVIDENCE_CHANGED_CONCURRENTLY)
         reads.writer_groups[location] = stamp
         if monitor:
             reads.monitor_groups[location] = path
@@ -2751,9 +2766,10 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
     # Discovery and T263 issuance must establish their own original evidence.
     if event_index is None and not isinstance(retirement, pbs_history_review._Preview):
         try:
-            final = pbs_final_retirement.VerifiedGroups(cfg, retirement, diagnostic=diagnostic is not None)
+            with diagnosing(Issue.RETIREMENT_RECEIPT_UNVERIFIED, Scope.UNKNOWN):
+                final = pbs_final_retirement.VerifiedGroups(cfg, retirement, diagnostic=diagnostic is not None)
         except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
-            raise ValueError('Malformed final PBS retirement evidence') from exc
+            raise Issue.RETIREMENT_RECEIPT_UNVERIFIED.mark(ValueError('Malformed final PBS retirement evidence')) from exc
         if final.groups:
             reads.final_retirements = final
             pbs_dirs.final_members = final.members
@@ -2791,7 +2807,7 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
                                  retired_attempts=[j['attempt'] for j in proof['jobs']],
                                  unsubmitted_attempts=proof['prepared'], requires_live_census=True)
                 else:
-                    with disk.manual_writers(key) as writers:
+                    with diagnosing(Issue.MANUAL_WRITER_UNVERIFIED, Scope.UNKNOWN), disk.manual_writers(key) as writers:
                         studies.add(_pbs_manual_study(writers, location, key, pbs_dirs, group,
                                                       diagnostic_only=diagnostic is not None))
     _require(all(Path(proof['study_path']) in studies for proof, _ in closed.values()),
@@ -2873,7 +2889,8 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
             identity = account_identity(entry)  # Local ssh -G only; no connection.
             explicit = cluster_identity(entry)
             _require(identity not in grouped or grouped[identity] == explicit,
-                     'Equivalent accounts use unmerged cluster identities; use one verified SSH identity')
+                     'Equivalent accounts use unmerged cluster identities; use one verified SSH identity',
+                     Issue.ACCOUNT_IDENTITY_UNMERGED)
             grouped[identity] = explicit
             identities[name] = identity
     placements, batch_inputs, warnings = [], {}, []
@@ -2997,7 +3014,7 @@ def _audit_pbs_account(cfg, report, diagnostic):
             unverified.append(placement)
         else:
             mapped.append(placement)
-    configured = [item for item in route._placement_records(cfg, mapped) if item['cluster'] in peers]
+    configured = route.pbs_placements(cfg, mapped, peers)
     fields = ('study_key', 'study_id', 'attempt_id', 'cluster', 'job_id', 'state', 'cores')
     report['local_placements'] = [
         {**{key: item[key] for key in fields}, 'account_binding': binding}

@@ -4,9 +4,10 @@ Persist the reservation before remote writes, so a lost sbatch reply cannot
 make the same credit available for another job. Callers serialize with the
 existing submission lock; reconciliation takes that same lock.
 """
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date
+from enum import Enum, StrEnum
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import BinaryIO
 
 from ag import _autonomy_store as disk, _writer_reads
 from ag.config import cluster_name, scheduler_kind, shared_clusters
-from ag.transport import redact_stderr
+from ag.transport import TransportError, redact_stderr
 
 
 def seconds(value):
@@ -39,6 +40,76 @@ def ledger_path(cfg):
 PENDING_ERROR = ('Pending submission state missing, damaged or inconsistent. Stop submitting; '
                  'inspect pending-*/state.json, claims, bindings and budget ledgers read-only, '
                  'use ag status for UNKNOWN and reconcile with the owner. Do not reset the set.')
+
+
+class Scope(StrEnum):
+    TARGET = 'target_account'
+    PEER = 'shared_peer'
+    OTHER = 'unrelated_site'
+    UNMAPPED = 'unmapped'
+    UNKNOWN = 'unknown'
+
+
+class Issue(Enum):
+    """Closed vocabulary for admission failures. Never serialize exception arguments."""
+    EXTERNAL_ATTRIBUTION_UNVERIFIED = 'pbs_retirement', 'external_attribution_unverified', 'live_census'
+    RETIREMENT_CONFLICT = 'pbs_retirement', 'retirement_conflict', 'live_census'
+    RETIREMENT_RECEIPT_UNVERIFIED = 'pbs_retirement', 'retirement_receipt_unverified', 'retirement_receipt'
+    CENSUS_STALE = 'pbs_retirement', 'census_stale', 'live_census'
+    EVIDENCE_CHANGED_CONCURRENTLY = 'reservation_registry', 'evidence_changed_concurrently', 'read_receipt'
+    RESERVATION_UNVERIFIED = 'reservation_registry', 'reservation_unverified', 'local_reservation'
+    MANUAL_WRITER_UNVERIFIED = 'reservation_registry', 'manual_writer_unverified', 'manual_writer'
+    ACCOUNT_IDENTITY_UNMERGED = 'account_identity', 'account_identity_unmerged', 'account_binding'
+    ACCOUNT_IDENTITY_UNVERIFIED = 'account_identity', 'account_identity_unverified', 'account_binding'
+    SCHEDULER_ACCOUNT_UNVERIFIED = 'scheduler_account', 'scheduler_account_unverified', 'scheduler_inventory'
+    SLURM_DENIED = 'node_targeting', 'node_denied', 'denied_nodes'
+    TARGET_UNVERIFIED = 'node_targeting', 'target_unverified', 'node_inventory'
+    JOB_LIMIT = 'quota', 'quota_exceeded', 'job_limits'
+    QUOTA_EXCEEDED = 'quota', 'quota_exceeded', 'scheduler_inventory'
+    HELD_QUOTA = 'quota', 'quota_exceeded', 'local_reservation'
+    PENDING_CORRUPT = 'pending', 'pending_corrupt', 'pending_state'
+    LEDGER_UNVERIFIED = 'budget', 'ledger_unverified', 'budget_ledger'
+    LOCAL_IO_FAILED = 'local_io', 'local_io_failed', 'local_file'
+
+    def mark(self, error, scope=Scope.UNKNOWN):
+        if not isinstance(error, TransportError) and not isinstance(getattr(error, 'diagnostic', None), Diagnostic):
+            error.diagnostic = Diagnostic(self, scope)
+        return error
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    issue: Issue
+    scope: Scope
+
+    def public(self):
+        if type(self.issue) is not Issue or type(self.scope) is not Scope:
+            return None
+        stage, reason, evidence = self.issue.value
+        return dict(stage=stage, reason=reason, scope=self.scope.value, cluster=None, evidence_kind=evidence)
+
+
+def propagate(error, cause):
+    diagnostic = getattr(cause, 'diagnostic', None)
+    if isinstance(diagnostic, Diagnostic):
+        error.diagnostic = diagnostic
+    return error
+
+
+@contextmanager
+def diagnosing(issue, scope=Scope.TARGET):
+    """Annotate in place to preserve exception types and recovery decisions."""
+    try:
+        yield
+    except TransportError:
+        raise
+    except (ValueError, OSError, KeyError) as exc:
+        (Issue.LOCAL_IO_FAILED if isinstance(exc, OSError) else issue).mark(exc, scope)
+        raise
+
+
+def pending_error(scope=Scope.TARGET):
+    return Issue.PENDING_CORRUPT.mark(ValueError(PENDING_ERROR), scope)
 
 
 def pending_directory(cfg):
@@ -74,6 +145,7 @@ class Pending:
         return True
 
     @classmethod
+    @diagnosing(Issue.PENDING_CORRUPT)
     def open(cls, cfg, *, initialize=None):
         from ag import approval, study
         path = pending_directory(cfg)
@@ -81,7 +153,7 @@ class Pending:
             fd = disk.directory(path)
         except FileNotFoundError:
             if initialize is None:
-                raise ValueError(PENDING_ERROR) from None
+                raise pending_error() from None
             pending = cls(cfg, {}, set(), {})
             pending.extend(initialize)
             # Never publish an empty substitute if the initial audit failed.
@@ -93,8 +165,10 @@ class Pending:
                 os.close(parent)
             pending.save()
             return pending
-        except OSError:
-            raise ValueError(PENDING_ERROR) from None
+        except TransportError:
+            raise
+        except OSError as exc:
+            raise Issue.LOCAL_IO_FAILED.mark(ValueError(PENDING_ERROR), Scope.TARGET) from exc
         try:
             raw = disk.Store(fd).read('state.json')
             value = disk.decode(raw)
@@ -119,8 +193,12 @@ class Pending:
                         or (row['job_id'] is not None and not isinstance(row['job_id'], str))
                         or (row['state'] == 'submitted') != (row['job_id'] is not None)):
                     raise ValueError
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            raise ValueError(PENDING_ERROR) from None
+        except TransportError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+                raise Issue.LOCAL_IO_FAILED.mark(ValueError(PENDING_ERROR), Scope.TARGET) from exc
+            raise pending_error() from exc
         finally:
             os.close(fd)
         if initialize is not None and pending.extend(initialize):
@@ -133,6 +211,7 @@ class Pending:
                     coverage=self.coverage, ledgers=sorted(self.ledgers), attempts=self.rows)
         return dict(data, sha256=approval.digest(data))
 
+    @diagnosing(Issue.PENDING_CORRUPT)
     def save(self):
         fd = disk.directory(pending_directory(self.cfg))
         try:
@@ -142,42 +221,44 @@ class Pending:
 
     def ledger(self, entry):
         name = entry['_cluster']
-        try:
-            return _load(entry, ledger_path(entry))
-        except FileNotFoundError:
-            if name in self.ledgers:
-                raise ValueError(PENDING_ERROR) from None
-            return dict(cluster=name, attempts={})
+        scope = Scope.TARGET if name == self.cfg['_cluster'] else Scope.PEER
+        with diagnosing(Issue.LEDGER_UNVERIFIED, scope):
+            try:
+                return _load(entry, ledger_path(entry))
+            except FileNotFoundError:
+                if name in self.ledgers:
+                    raise ValueError(PENDING_ERROR) from None
+                return dict(cluster=name, attempts={})
 
     @staticmethod
-    def reservation(ledger, m):
+    def reservation(ledger, m, *, scope=Scope.TARGET):
         row = ledger['attempts'].get(m['attempt_id'])
         if (not row or row.get('bundle_sha256') != m['bundle_sha256'] or row['state'] != 'reserved'
                 or row['reserved'] != requested(m) or row['used'] != 0):
-            raise ValueError(PENDING_ERROR)
+            raise Issue.LEDGER_UNVERIFIED.mark(ValueError(PENDING_ERROR), scope)
         return row
 
     def add(self, m, *, job_id=None, state='dispatching'):
         from ag import journal
         aid = m['attempt_id']
         if aid in self.rows:
-            raise ValueError(PENDING_ERROR)
+            raise pending_error()
         self.rows[aid] = dict(cluster=m.get('cluster', 'default'), root=self.root, study_id=m['study_id'],
                               cores=m['cores'], bundle_sha256=m['bundle_sha256'], job_id=job_id,
                               state='submitted' if job_id else state, timestamp=journal.now())
 
-    def check(self, m):
+    def check(self, m, *, scope=Scope.TARGET):
         row = self.rows.get(m['attempt_id'])
         if (row is None or row['root'] != self.root or row['cluster'] != m.get('cluster', 'default')
                 or row['study_id'] != m['study_id']
                 or row['cores'] != m['cores'] or row['bundle_sha256'] != m['bundle_sha256']):
-            raise ValueError(PENDING_ERROR)
+            raise pending_error(scope)
         return row
 
     def remove(self, m, job):
         row = self.check(m)
         if row['job_id'] is not None and row['job_id'] != job:
-            raise ValueError(PENDING_ERROR)
+            raise pending_error()
         del self.rows[m['attempt_id']]
 
 
@@ -425,6 +506,7 @@ def summary(cfg, amount):
     return f'本次最多消耗 {amount / 3600:g} 核时（核数 × walltime；实际以平台计费为准）'
 
 
+@diagnosing(Issue.LEDGER_UNVERIFIED)
 def write(cfg, ledger):
     path = ledger_path(cfg)
     fd, temporary = tempfile.mkstemp(prefix='.budget-', dir=path.parent)
@@ -444,6 +526,7 @@ def write(cfg, ledger):
             os.unlink(temporary)
 
 
+@diagnosing(Issue.LEDGER_UNVERIFIED)
 def reserve(cfg, m, ledger):
     if m['attempt_id'] in ledger['attempts']:
         raise ValueError('Attempt budget reservation already exists; do not resubmit')
@@ -453,6 +536,7 @@ def reserve(cfg, m, ledger):
     write(cfg, ledger)
 
 
+@diagnosing(Issue.LEDGER_UNVERIFIED)
 def _settlement_ledger(cfg, m, job_id, rejected):
     """Check one existing reservation without discovering other submissions."""
     from ag import attempt, study, submission
@@ -496,7 +580,8 @@ def settle(cfg, m, elapsed=None, *, rejected=False, job_id=None, publication=Non
                          used=0 if rejected else m['cores'] * seconds(elapsed),
                          bundle_sha256=m['bundle_sha256'], job_id=job_id)
             if row != final and row['state'] != 'reserved':
-                raise ValueError('Conflicting budget settlement; human reconciliation required')
+                raise Issue.LEDGER_UNVERIFIED.mark(
+                    ValueError('Conflicting budget settlement; human reconciliation required'), Scope.TARGET)
             # Legacy accounts may not have crossed the admission cutover yet.
             pending = Pending.open(cfg) if os.path.lexists(pending_directory(cfg)) else None
             retire = pending is not None and m['attempt_id'] in pending.rows
@@ -518,6 +603,7 @@ def expiry_warning(cfg, today=None):
     return None
 
 
+@diagnosing(Issue.LEDGER_UNVERIFIED)
 def reject(cfg, m, ledger):
     """Caller already holds submission_lock; only certain presubmit failure."""
     row = ledger['attempts'][m['attempt_id']]

@@ -391,7 +391,7 @@ def core_command(args):
         elif command == 'submit':
             result = submit.submit(cfg, args.ids, transport, approval_id=args.approval,
                                    policy_name=args.policy, autonomous=autonomous_args(args),
-                                   wait_reason=getattr(args, 'wait_reason', None))
+                                   wait_reason=getattr(args, 'wait_reason', None), json_output=args.json)
         elif command == 'snapshot':
             with observation_context(args, path, action='observe') as observation:
                 options = {}
@@ -631,7 +631,16 @@ def main(argv=None):
     except (OSError, KeyError) as exc:
         code = 2
         error = exc
-    message = str(error)
+    diagnostic = None
+    if args.command == 'submit':
+        from ag.budget import Diagnostic
+        from ag.submit import failure_message
+        message = failure_message(error)
+        detail = getattr(error, 'diagnostic', None)
+        if type(detail) is Diagnostic:
+            diagnostic = detail.public()
+    else:
+        message = str(error)
     if args.command == 'clusters':
         # This discovery endpoint must not leak paths or config values through
         # exception text, even when loading the configuration itself fails.
@@ -639,6 +648,8 @@ def main(argv=None):
     cancellation = getattr(error, 'cancellation', None)
     if getattr(args, 'json', False):
         result = {'error': message, 'exit_code': code}
+        if diagnostic is not None:
+            result['diagnostic'] = diagnostic
         if cancellation is not None:
             result['cancellation'] = cancellation
         print(json.dumps(result, ensure_ascii=False))
