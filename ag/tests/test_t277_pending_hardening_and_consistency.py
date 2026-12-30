@@ -439,3 +439,146 @@ def test_pending_expansion_is_scoped_to_witness_even_on_failure(cfg, offline, mo
         config.pending_account(selected)
     assert config.ssh_identity(selected) == ('synthetic', 22, 'fixture')
     assert observations == [selected['ssh']['host']] * 2
+
+
+@pytest.mark.parametrize('scheduler', ['pbs', 'slurm'])
+@pytest.mark.parametrize('registered', [True, False])
+def test_history_is_witnessed_by_root_and_entry(multi, tmp_path, scheduler, registered):
+    # Both accounts use "default". Only the first owns that name in the
+    # historical root. The other login also has two independent entries there.
+    other = separate(multi, tmp_path)
+    template = deepcopy(multi['clusters']['default' if scheduler == 'pbs' else 'batch'])
+    template['ssh']['host'] = 'independent'
+    other['clusters'] = {name: deepcopy(template) for name in ('default', 'second', 'third')}
+    history = dict(other, local=multi['local'])
+    expected = {}
+    for name in ('second', 'third'):
+        path, m = prepare(history, tmp_path, name, 'legacy-' + name)
+        claim(path / '.submit-claim')
+        if scheduler == 'slurm':
+            budget.reserve(config.select_cluster(history, name), m, dict(cluster=name, attempts={}))
+        state.write(path, 'submitting')
+        state.write(path, 'unknown')
+        expected[name] = path.name
+    if registered:
+        first, _, _ = dispatch(multi, tmp_path)
+    else:
+        first = config.select_cluster(multi)
+        with submission_lock(first):
+            budget.Pending.open(first, initialize=submit._initialize_pending)
+    original = budget.Pending.inspect(first)
+    root = original.root
+    assert original.coverage == {root: ['default']}
+    assert (root in budget._registered_roots(config.select_cluster(other))) == registered
+    prepare(other, tmp_path, 'default', 'local')
+    selected = config.select_cluster(other, 'second')
+    before = snapshot(tmp_path), snapshot(Path.home())
+    assert submit._pending_usage(selected, [], 'fixture', preview=True) == 16
+    assert (snapshot(tmp_path), snapshot(Path.home())) == before
+    with submission_lock(selected):
+        pending = budget.Pending.open(selected, initialize=submit._initialize_pending)
+        assert pending.coverage == {root: ['second', 'third'], pending.root: ['default', 'second', 'third']}
+        assert {key: row['state'] for key, row in pending.entries.items()} == {
+            budget.pending_key(root, 'water', aid): 'unknown' for aid in expected.values()}
+        if scheduler == 'slurm':
+            assert pending.ledgers == set(expected)
+        # A subsequent extend must neither backfill the foreign default nor
+        # re-import our existing entries. Reverse audit has the same scope.
+        assert not pending.extend(lambda *a, **kw: pytest.fail('Unexpected history rescan'))
+        budget.audit_pending(pending, None, names=config.shared_clusters(selected))
+        other['clusters']['fourth'] = deepcopy(template)
+        expanded = config.select_cluster(other, 'second')
+        updated = budget.Pending.open(expanded, initialize=submit._initialize_pending)
+        assert updated.coverage[root] == ['fourth', 'second', 'third']
+        assert updated.entries == pending.entries
+        assert submit._pending_usage(expanded, [], 'fixture') == 16
+    assert budget.Pending.inspect(first).payload() == original.payload()
+
+
+def test_new_peer_discovers_previously_excluded_root(multi, tmp_path):
+    first, _, _ = dispatch(multi, tmp_path)
+    root = budget.Pending.inspect(first).root
+    other = separate(multi, tmp_path)
+    other['clusters']['default']['ssh']['host'] = 'independent'
+    prepare(other, tmp_path, 'default', 'local')
+    selected = config.select_cluster(other)
+    with submission_lock(selected):
+        pending = budget.Pending.open(selected, initialize=submit._initialize_pending)
+        assert root not in pending.coverage
+    other['clusters']['second'] = deepcopy(other['clusters']['default'])
+    path, m = prepare(dict(other, local=multi['local']), tmp_path, 'second', 'legacy')
+    claim(path / '.submit-claim')
+    state.write(path, 'submitting')
+    state.write(path, 'unknown')
+    selected = config.select_cluster(other)
+    with submission_lock(selected):
+        pending = budget.Pending.open(selected, initialize=submit._initialize_pending)
+        assert pending.coverage[root] == ['second']
+        assert set(pending.entries) == {pending.key(m, root)}
+        assert submit._pending_usage(selected, [], 'fixture') == 8
+
+
+@pytest.mark.parametrize('aborted', [True, False])
+def test_enabled_pbs_audits_autonomous_presubmit_ownership(cfg, prepared, selector, monkeypatch, aborted):
+    from test_autonomy import VERSIONS, spec
+    from test_autonomy_submission import reservation_context, selection_for
+
+    path, _ = prepared
+    selected = config.select_cluster(cfg)
+    with submission_lock(selected):
+        pending = budget.Pending.open(selected, initialize=submit._initialize_pending)
+    assert pending.generation and not pending.entries
+    monkeypatch.setattr(autonomy, 'now', lambda: 1000.0)
+    monkeypatch.setattr(autonomy, 'versions', lambda: deepcopy(VERSIONS))
+    autonomy.initialize(cfg, 'smoke')
+    plan = autonomy.create_plan(cfg, 'smoke', spec())
+    autonomy.confirm(cfg, 'smoke', plan['plan_id'], plan['sha256'], 'Synthetic confirmed plan')
+    begun = autonomy.begin(cfg, 'smoke', plan['plan_id'], 'Synthetic confirmed round')
+    run = autonomy.start(cfg, 'smoke', plan['plan_id'], 'fixture-owner')
+    owner = dict(round_id=begun['state']['current_round'], run_id=run['run_id'])
+    context = reservation_context(cfg, path, selector[0], **owner, plan_sha256=plan['sha256'],
+                                  selection=selection_for(cfg, path, selector[0], **owner))
+    with records.machine_lock(), autonomy.submission_guard(
+            cfg, 'smoke', run['run_id'], run['token'], plan_sha256=plan['sha256']) as guard:
+        saved = records.write_reservation(cfg, path, context, verified_state=guard.snapshot)
+        claim(path / '.submit-claim')
+        approval.archive(path, saved['authorization'], saved['record']['summary'])
+        guard.consume(saved['consume'])
+        if aborted:
+            guard.abort_before_dispatch(path.name, 'Synthetic upload failure')
+    state.write(path, 'submitting')
+    state.write(path, 'failed_presubmit')
+    before = snapshot(path.parent.parent), snapshot(Path.home()), snapshot(Path(cfg['_config_dir']))
+    forbid_writes_and_locks(monkeypatch)
+    for scope in (None, 'default'):
+        report = records.audit_reservations(cfg, pbs_cluster=scope)
+        assert not report['action_permitted']
+        row, = [r for r in report['records'] if r['source'] == 'pending_claim' and r['attempt_id'] == path.name]
+        assert row['classification'] == ('never_dispatched' if aborted else 'refused'), row
+        assert report['ok'] == report['coverage']['complete'] == aborted, report['coverage']
+        if not aborted:
+            assert 'Terminal ownership mismatch' in row['reasons']
+            if scope:
+                assert report['pbs']['local_placements'] is None
+    assert (snapshot(path.parent.parent), snapshot(Path.home()), snapshot(Path(cfg['_config_dir']))) == before
+
+
+def test_prune_keeps_historical_root_when_its_only_owned_entry_drains(multi, tmp_path):
+    prepare(multi, tmp_path, 'default')
+    first = config.select_cluster(multi)
+    with submission_lock(first):
+        root = budget.Pending.open(first, initialize=submit._initialize_pending).root
+    other = separate(multi, tmp_path)
+    other['clusters']['default']['ssh']['host'] = 'independent'
+    other['clusters']['second'] = deepcopy(other['clusters']['default'])
+    prepare(other, tmp_path, 'default')
+    selected = config.select_cluster(other)
+    with submission_lock(selected):
+        assert budget.Pending.open(selected, initialize=submit._initialize_pending).coverage[root] == ['second']
+    budget.prune_pending_entry(selected, 'second')
+    del other['clusters']['second']
+    selected = config.select_cluster(other)
+    with submission_lock(selected):
+        index = budget.Pending.open(selected, initialize=submit._initialize_pending)
+    assert index.coverage[root] == [] and root in index.retired['second']['coverage']
+    assert index.coverage[index.root] == ['default']

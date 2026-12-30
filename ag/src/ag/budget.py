@@ -164,24 +164,47 @@ def _witness(account, group):
 
 
 def _witnessed_roots():
-    # Already attributed roots must not be imported again as legacy evidence
-    # under a different login merely because both entries are named default.
+    # Witness ownership is per entry. A single studies root can also
+    # contain unseen submissions to a different PBS or Slurm login.
     location = Path.home() / '.config/ag/pending-witness'
     try:
         fd = disk.directory(location)
     except FileNotFoundError:
-        return set()
-    roots = set()
+        return {}
+    roots = {}
     try:
         for name in os.listdir(fd):
             if re.fullmatch('[a-f0-9]{64}[.]json', name):
                 value = disk.decode(disk.Store(fd).read(name))
                 configs = _witness(name[:-5], value['group'])
-                for marker in configs.values():
-                    roots.update(marker['coverage'])
+                for folder, marker in configs.items():
+                    for root, entries in marker['coverage'].items():
+                        if not re.fullmatch('[a-f0-9]{64}', root) or not isinstance(entries, list):
+                            raise pending_error()
+                        for entry in entries:
+                            roots[root, cluster_name(entry)] = (folder, marker)
     finally:
         os.close(fd)
     return roots
+
+
+def _witnessed_path(root, folder, marker):
+    """Recover a locator when no persistent writer registered this root."""
+    group = marker['group']
+    if not re.fullmatch('pending-[a-f0-9]{64}', group):
+        raise pending_error()
+    directory = Path(folder) / group
+    raw = _read_optional(directory / 'state.json')
+    if (raw is None or sha256(raw).hexdigest() != marker['state_sha256']
+            or _read_optional(_marker_path(directory)) != disk.encode(marker)):
+        raise pending_error()
+    value = disk.decode(raw)
+    path = value['roots'][root]
+    if (value['schema'] != 'ag-pending/2' or value['account'] != group
+            or value['generation'] != marker['generation'] or value['coverage'] != marker['coverage']
+            or not Path(path).is_absolute() or '..' in Path(path).parts or _root_id(path) != root):
+        raise pending_error()
+    return path
 
 
 def _root_id(root):
@@ -302,10 +325,11 @@ class Pending:
                 or not self.coverage or set(self.roots) != set(self.coverage)
                 or self.entries.keys() & self.echoed.keys()):
             raise pending_error()
+        retired_roots = {root for old in self.retired.values() for root in old['coverage']}
         for root, names in self.coverage.items():
             path = self.roots[root]
-            if (not Path(path).is_absolute() or _root_id(path) != root or not names
-                    or names != sorted(set(names))):
+            if (not Path(path).is_absolute() or _root_id(path) != root
+                    or (not names and root not in retired_roots) or names != sorted(set(names))):
                 raise pending_error()
             os.close(disk.directory(path))
             for name in names:
@@ -410,22 +434,28 @@ class Pending:
         changed = (not self.generation or marker['cap'] != committed_cap(self.cfg)
                    or marker['queue'] != optional_resource_caps(self.cfg).get('max_queued_cores'))
         roots = {self.root: str(Path(self.cfg['local']['studies_root']).absolute()), **self.roots}
-        if not self.coverage:
-            # Legacy roots with no account witness need independent discovery.
-            # Roots already assigned to another config are charged via peers().
+        # Adding a peer can make a previously wholly foreign root relevant.
+        assigned = None
+        if peers.keys() - known:
+            roots.update(_registered_roots(self.cfg))
             assigned = _witnessed_roots()
-            for key, path in _registered_roots(self.cfg).items():
-                if key not in assigned and key not in roots:
-                    if not Path(path).is_dir():
-                        raise pending_error()
-                    roots[key] = path
+            for (root, _), locator in assigned.items():
+                if root not in roots and any((root, name) not in assigned for name in peers):
+                    roots[root] = _witnessed_path(root, *locator)
         for root, path in roots.items():
-            os.close(disk.directory(path))
-            missing = peers.keys() - set(self.coverage.get(root, ()))
+            covered = set(self.coverage.get(root, ()))
+            missing = peers.keys() - covered
+            if root != self.root and missing:
+                if assigned is None:
+                    assigned = _witnessed_roots()
+                missing = {name for name in missing if (root, name) not in assigned}
             if not missing:
                 continue
+            if not Path(path).is_dir():
+                raise pending_error()
+            os.close(disk.directory(path))
             self.roots[root] = path
-            self.coverage[root] = sorted(peers)
+            self.coverage[root] = sorted(covered | missing)
             initialize(self, {name: peers[name] for name in sorted(missing)}, root=root)
             changed = True
         if changed and scheduler_kind(self.cfg) == 'slurm':
@@ -613,6 +643,7 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
     roots = dict(pending.roots)
     if local:
         roots[pending.root] = pending.cfg['local']['studies_root']
+    assigned = None
     for root, location in roots.items():
         with records._reservation_check(diagnostic, 'pending_coverage', coverage=True):
             for path in claim_paths(location, audit=True):
@@ -620,6 +651,14 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                 name = m.get('cluster', 'default')
                 if name not in names:
                     continue
+                # Preserve reverse checks for missing coverage. Only a witness
+                # for this exact pair can exclude another login's history.
+                if (name not in pending.coverage.get(root, ())
+                        and root not in pending.retired.get(name, {}).get('coverage', ())):
+                    if assigned is None:
+                        assigned = _witnessed_roots()
+                    if (root, name) in assigned:
+                        continue
                 key = pending.key(m, root)
                 if slurm and (name, path.name) in claims:
                     raise ValueError('Ambiguous Slurm claim across roots')
@@ -647,8 +686,8 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                             result['classification'] = item['state']
                     elif current['state'] in CLOSED and job:
                         result['classification'] = 'terminal'
-                    elif current['state'] == 'failed_presubmit' and not job:
-                        records.audit(path)
+                    elif current['state'] == 'failed_presubmit' and job is None:
+                        _verify_terminal_owner(pending, path, job)
                         result['classification'] = 'never_dispatched'
                     elif current['state'] == 'interrupted' and records._manual_terminal_accounting(path):
                         result['classification'] = 'legacy_closed'
@@ -696,10 +735,11 @@ def prune_pending_entry(cfg, name):
                 raise pending_error()
             from ag import approval
             historical = _audit_ledger(pending, name) if scheduler_kind(cfg) == 'slurm' else {}
-            pending.retired[name] = dict(coverage=sorted(pending.coverage), ledger=name in pending.ledgers,
+            covered = sorted(root for root, names in pending.coverage.items() if name in names)
+            pending.retired[name] = dict(coverage=covered, ledger=name in pending.ledgers,
                                          ledger_sha256=approval.digest(historical))
-            for names in pending.coverage.values():
-                names.remove(name)
+            for root in covered:
+                pending.coverage[root].remove(name)
             pending.ledgers.discard(name)
             pending.echoed = {key: row for key, row in pending.echoed.items() if row['cluster'] != name}
         pending.save(dispatch=True)
@@ -785,7 +825,13 @@ def verify_terminal(pending, key, path, m, current, bound, final):
     elif (bound is not None or final['job_id'] is not None or final['used']
           or current['state'] != 'failed_presubmit' or os.path.lexists(path / 'submission.json')):
         raise ValueError('Unverified rejection')
-    with records._capture_reads():
+    _verify_terminal_owner(pending, path, bound)
+
+
+def _verify_terminal_owner(pending, path, bound):
+    """Use the existing audit read set, or verify a standalone settlement read."""
+    from ag import autonomy_submission as records
+    with records._capture_reads() if records._CAPTURE_READS.get() is None else nullcontext():
         owner = Path.home() / '.config/ag/autonomy-reservations' / records._filename(path)
         if os.path.lexists(owner):
             record, digest = records._scientific_reservation(path)
@@ -797,8 +843,8 @@ def verify_terminal(pending, key, path, m, current, bound, final):
                     or bound is None and consumed['aborted_before_dispatch'] is None):
                 raise ValueError('Terminal ownership mismatch')
         else:
+            records._remember_absence(owner)
             records.audit(path)
-
 
 
 class ReadConflict(ValueError):
