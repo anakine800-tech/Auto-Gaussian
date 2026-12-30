@@ -20,8 +20,10 @@ from test_t216_reservation_audit import forbid_writes_and_locks, snapshot
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
+    original = config.ssh_identity
     monkeypatch.setattr(config, 'ssh_identity', lambda entry: (entry['ssh']['host'], 22, 'fixture'))
     allow(monkeypatch)
+    return original
 
 
 def dispatch(raw, folder, cluster='default', label='sp', job=None):
@@ -412,3 +414,28 @@ def test_current_snapshot_cannot_repair_lost_marker_or_replaced_state(cfg, tmp_p
         with pytest.raises(ValueError):
             index.save()
         assert (directory / 'state.json').read_bytes() == b'{}'
+
+
+def test_pending_expansion_is_scoped_to_witness_even_on_failure(cfg, offline, monkeypatch):
+    import subprocess
+    selected = config.select_cluster(cfg)
+    monkeypatch.setattr(config, 'ssh_identity', offline)
+    observations = []
+    def expand(argv, **kwargs):
+        assert argv[:3] == ['ssh', '-G', '-F'] and kwargs['timeout'] == 15
+        observations.append(argv[-1])
+        return Result(stdout='hostname synthetic\nport 22\nuser fixture\n')
+
+    def timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+
+    monkeypatch.setattr(subprocess, 'run', timeout)
+    monkeypatch.setattr(config, '_pending_run', expand)
+    assert config.pending_account(selected) == config.expanded_account(selected, ('synthetic', 22, 'fixture'))
+    assert config.ssh_identity(selected) is None
+    monkeypatch.setattr(subprocess, 'run', expand)
+    monkeypatch.setattr(config, '_pending_run', timeout)
+    with pytest.raises(ValueError, match='Cannot verify local'):
+        config.pending_account(selected)
+    assert config.ssh_identity(selected) == ('synthetic', 22, 'fixture')
+    assert observations == [selected['ssh']['host']] * 2

@@ -6,8 +6,8 @@ from pathlib import Path, PurePosixPath
 import re
 import math
 import stat
-from subprocess import run, TimeoutExpired
-from types import SimpleNamespace
+import subprocess
+from contextvars import ContextVar
 from datetime import date, datetime
 import tomllib
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -660,18 +660,28 @@ def register_account(groups, entry, account):
             ConfigError('Equivalent accounts use unmerged cluster identities; use one verified SSH identity'))
 
 
+# A transport may supply its own execution policy (including timeouts).
+# Isolate local witness lookups without changing monitor or audit expansion.
+_pending_run = subprocess.run
+_expansion_runner = ContextVar('ag_expansion_runner', default=None)
+
+
 def pending_account(cfg):
     """Check the expanded login independently of the explicit quota group."""
     from ag import autonomy_submission as records
-    groups = {}
-    account = records.account_identity(cfg)
-    register_account(groups, cfg, account)
-    for name, peer in cfg.get('_cluster_entries', {}).items():
-        if name == cfg['_cluster'] or scheduler_kind(peer) != scheduler_kind(cfg):
-            continue
-        if cluster_identity(peer) != cluster_identity(cfg):
-            register_account(groups, peer, records.account_identity(peer))
-    return account
+    token = _expansion_runner.set(_pending_run)
+    try:
+        groups = {}
+        account = records.account_identity(cfg)
+        register_account(groups, cfg, account)
+        for name, peer in cfg.get('_cluster_entries', {}).items():
+            if name == cfg['_cluster'] or scheduler_kind(peer) != scheduler_kind(cfg):
+                continue
+            if cluster_identity(peer) != cluster_identity(cfg):
+                register_account(groups, peer, records.account_identity(peer))
+        return account
+    finally:
+        _expansion_runner.reset(token)
 
 
 @dataclass(frozen=True)
@@ -750,9 +760,6 @@ def unmerged_clusters(cfg):
     return sorted(name for name, entry in candidates.items() if ssh_identity(entry) == identity)
 
 
-# Local expansion has its own process interface. Transport timeouts and
-# retries apply only to remote operations, never to account discovery.
-subprocess = SimpleNamespace(run=run)
 _SSH_IDENTITIES = {}
 _DYNAMIC_SSH_CONFIG = re.compile(rb'\s*["\']?(?:include|match|canonicaldomains|canonicalize)', re.I)
 _CANONICALIZATION_OFF = re.compile(
@@ -786,7 +793,8 @@ def ssh_identity(cfg):
         config_file = Path(cfg['ssh']['config_file']).expanduser()
         host = cfg['ssh']['host']
         snapshot = _ssh_config_snapshot(config_file)
-        result = subprocess.run(
+        expand = _expansion_runner.get() or subprocess.run
+        result = expand(
             ['ssh', '-G', '-F', str(config_file), host],
             capture_output=True, text=True, timeout=15)
         if result.returncode:
@@ -806,7 +814,7 @@ def ssh_identity(cfg):
         if _ssh_config_snapshot(config_file) != snapshot:
             return None
         return fields['hostname'].lower(), port, fields['user']
-    except (OSError, RuntimeError, TimeoutExpired, UnicodeError, KeyError, TypeError):
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, UnicodeError, KeyError, TypeError):
         return None
 
 
