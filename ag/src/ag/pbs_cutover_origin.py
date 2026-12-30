@@ -88,7 +88,7 @@ class _Use:
         if self.active_since is not None:
             verifier = self.originals.retirement
             _require(verifier.consumed and not verifier.offline and verifier.census_started == self.active_since
-                     and verifier.live.get(self.proposal['anchor']) == self.proposal['anchor_sha256'],
+                     and verifier.matches_origin(self.proposal['anchor'], self.proposal['anchor_sha256']),
                      'PBS original census changed during accounting')
             _fresh(self.active_since)
 
@@ -108,14 +108,18 @@ class _Use:
                  'PBS retirement origin changed during accounting')
 
 
-def activate(cfg, verifier, diagnostic, preview):
+def activate(cfg, verifier, diagnostic, preview, *, target=None):
     """Called only by the PBS reader, before any writer enumeration or cache access."""
     entries = _entries()
+    if entries is not None or preview is not None or target is not None or isinstance(verifier, retire.RoutineVerifier):
+        retire.require_verifier(cfg, verifier, diagnostic, target)
     if entries is None and preview is None:
         return None
-    _require(type(verifier) is retire.Verifier and verifier.cfg == cfg and verifier.offline == diagnostic,
-             'Verified PBS directory origin requires the original census verifier')
-    if not diagnostic:
+    if target is not None:
+        # Scoped reads authenticate directory provenance only. All Attempts still
+        # go through the account scan except the exact T265 member intersection.
+        _fresh(verifier.census_started)
+    elif not diagnostic:
         # T265 and this proof refer to the very same accounting pass. If
         # T265 already consumed this verifier here, do not consume it twice.
         final = records._CAPTURE_READS.get().final_retirements

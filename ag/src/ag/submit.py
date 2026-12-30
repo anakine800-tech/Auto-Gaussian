@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 import tempfile
+import time
 import sys
 from ag import node_targeting, approval, attempt, cards, confirm, journal, parent_chk, remote, state, status, slurm, submission, budget
 from ag.config import (for_manifest, scheduler_kind, shared_clusters, committed_cap, shared_cap_summary,
@@ -819,7 +820,8 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
         held = pending_cores
     elif account is None and not shared_manual and sum(j['job_id'] in ids for j in jobs) == len(ids):
         try:
-            held = node_targeting._unobserved_cores(cfg, active, username, None, [j.get('Job_Name') for j in own])
+            held = node_targeting._unobserved_cores(
+                cfg, active, username, None, [j.get('Job_Name') for j in own], preview=True)
         except TransportError:
             raise
         except (ValueError, OSError):
@@ -843,14 +845,14 @@ def _pbs_confirmation_usage(cfg, jobs, username, running, queued, requested, cap
 
 
 def _fresh_target_check(cfg, manifest, transport, username, *, claimed, queue_handoff=False, manual=False,
-                        sections=None):
+                        sections=None, census_started=None):
     from ag.monitor import MonitorGenerationChanged, check_admission_generations
 
     def check(observation):
         nonlocal username
         with check_admission_generations():
             result = node_targeting.fresh_check(cfg, manifest, transport, username, claimed, manual=manual,
-                                                sections=observation)
+                                                sections=observation, census_started=census_started)
             if result is not None:
                 username = result[0]
             return result
@@ -911,6 +913,12 @@ def preflight(cfg, ids):
     if len({m.get('cluster', 'default') for m in manifests}) != 1:
         raise ValueError('Submit one cluster per confirmed batch')
     cfg = for_manifest(cfg, manifests[0])
+    if scheduler_kind(cfg) == 'pbs' and not node_targeting.account_servers(cfg):
+        # Even a pending-only entry must not bypass a cap via a different SSH alias.
+        from ag.config import cluster_identity, pbs_account_group
+        if any(scheduler_kind(peer) == 'pbs' and cluster_identity(peer) != cluster_identity(cfg)
+               for peer in cfg.get('_cluster_entries', {}).values()):
+            pbs_account_group(cfg, purpose='routine_target')
     if any('node_target' in m for m in manifests) and len(ids) != 1:
         raise ValueError('Submit exactly one targeted Attempt per confirmation')
     for m in manifests:
@@ -1156,8 +1164,13 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
             # A dialog can stay open indefinitely. Recheck before consuming
             # authorization even though we displayed a live pre-dialog sample.
             for _, m, _ in prepared:
-                _fresh_target_check(cfg, m, transport, username, claimed=False, queue_handoff=queue_handoff,
-                                    manual=autonomous_run is None)
+                _, _, checked = _fresh_target_check(cfg, m, transport, username, claimed=False,
+                                                     queue_handoff=queue_handoff, manual=autonomous_run is None)
+                if full_pbs and len(prepared) > 1:
+                    # Reconcile the entire batch including local holds before consuming approval.
+                    proof = checked['occupied_queue_account']
+                    _check_fresh_capacity(proof['committed'], proof['queued'], requested, cap, queue_cap,
+                                          capacity_error)
         # Recheck the entire batch after confirmation and the live probe. A
         # mismatch in any member stops before authorization or remote writes.
         for path, m, files in prepared:
@@ -1256,11 +1269,13 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
                 # Upload can take time: do not admit using the earlier observation.
                 command = (node_targeting.live_probes(cfg, m, uploaded=names) if target_probes
                            else remote.upload_metadata(cfg, m, names))
+                census_started = time.monotonic() if target_probes else None
                 sections = run_probes(transport, command)
                 _verify_uploads(cfg, m, sections)
                 if target_probes:
                     live_user, live_jobs, _ = _fresh_target_check(cfg, m, transport, username, claimed=True,
-                        queue_handoff=queue_handoff, manual=autonomous_run is None, sections=sections)
+                        queue_handoff=queue_handoff, manual=autonomous_run is None, sections=sections,
+                        census_started=census_started)
                 elif compact_pbs:
                     with diagnosing(Issue.SCHEDULER_ACCOUNT_UNVERIFIED):
                         live_user, live_jobs, _ = status.inventory(transport)

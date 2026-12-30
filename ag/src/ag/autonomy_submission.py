@@ -552,11 +552,11 @@ def _entries(cfg):
 
 def account_identity(selected):
     """Hash local SSH expansion, never a remote probe or an alias alone."""
-    from ag.config import ssh_identity, scheduler_kind
+    from ag.config import ssh_identity, expanded_account
     identity = ssh_identity(selected)
     _require(identity is not None, 'Cannot verify local scheduler/account identity',
              Issue.ACCOUNT_IDENTITY_UNVERIFIED)
-    return approval.digest({'scheduler': scheduler_kind(selected), 'ssh': list(identity)})
+    return expanded_account(selected, identity)
 
 
 def _filename(path):
@@ -2497,14 +2497,20 @@ def read_reservations(cfg, *, states=None):
 
 
 @diagnosing(Issue.RESERVATION_UNVERIFIED, Scope.UNKNOWN)
-def read_pbs_reservations(cfg, *, retirement=None):
+def read_pbs_reservations(cfg, *, retirement=None, target=None):
     """Include manual studies from other roots, under the caller's machine lock.
 
     A writer's completion closes the operation. Only the Attempt audit can
     release its cores. An old manual claim may have no action or Attempt list.
     """
+    from ag import pbs_retirement as retire
+    scoped = isinstance(retirement, retire.RoutineVerifier)
+    _require(scoped == (target is not None), 'PBS census scope differs from accounting request',
+             Issue.RETIREMENT_RECEIPT_UNVERIFIED)
     with _capture_reads() as reads:
-        result = _read_pbs_account(cfg, reads, retirement=retirement)
+        if scoped:
+            retirement.consume(cfg, target, reads)
+        result = _read_pbs_account(cfg, reads, retirement=retirement, target=target)
     # A same-study cache hit skips the original event check. Recheck after
     # the reservation scan and the capture's final file verification.
     if reads.pbs_origin is not None:
@@ -2521,6 +2527,8 @@ def read_pbs_reservations(cfg, *, retirement=None):
     if reads.cutover is not None:
         reads.cutover.verify()
         reads.cutover.recheck()
+    if scoped:
+        retirement.verify()
     return result
 
 
@@ -2758,7 +2766,8 @@ def _pbs_manual_study(writers, location, key, pbs_dirs, group, *, diagnostic_onl
     return path
 
 
-def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retirement=None, cutover_preview=None):
+def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retirement=None, cutover_preview=None,
+                      target=None):
     studies = set()
     from ag import pbs_final_retirement, pbs_history_review
     pbs_dirs = _PbsDirectories(retirement)
@@ -2767,7 +2776,8 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
     if event_index is None and not isinstance(retirement, pbs_history_review._Preview):
         try:
             with diagnosing(Issue.RETIREMENT_RECEIPT_UNVERIFIED, Scope.UNKNOWN):
-                final = pbs_final_retirement.VerifiedGroups(cfg, retirement, diagnostic=diagnostic is not None)
+                final = pbs_final_retirement.VerifiedGroups(
+                    cfg, retirement, diagnostic=diagnostic is not None, target=target)
         except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
             raise Issue.RETIREMENT_RECEIPT_UNVERIFIED.mark(ValueError('Malformed final PBS retirement evidence')) from exc
         if final.groups:
@@ -2777,7 +2787,7 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
         from ag import pbs_cutover_origin
         try:
             reads.cutover = pbs_dirs.cutover = pbs_cutover_origin.activate(
-                cfg, retirement, diagnostic is not None, cutover_preview)
+                cfg, retirement, diagnostic is not None, cutover_preview, target=target)
         except (KeyError, TypeError, AttributeError, OverflowError, IndexError) as exc:
             raise ValueError('Malformed PBS directory origin evidence') from exc
     if event_index is not None:
@@ -2883,15 +2893,11 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
     with _reservation_check(diagnostic, 'configuration', coverage=True):
         _require(cfg is not None, 'Local configuration is unavailable')
         entries = _entries(cfg)
-    from ag.config import cluster_identity
+    from ag.config import register_account
     for name, entry in entries.items():
         with _reservation_check(diagnostic, 'account', cluster=name) as row:
             identity = account_identity(entry)  # Local ssh -G only; no connection.
-            explicit = cluster_identity(entry)
-            _require(identity not in grouped or grouped[identity] == explicit,
-                     'Equivalent accounts use unmerged cluster identities; use one verified SSH identity',
-                     Issue.ACCOUNT_IDENTITY_UNMERGED)
-            grouped[identity] = explicit
+            register_account(grouped, entry, identity)
             identities[name] = identity
     placements, batch_inputs, warnings = [], {}, []
     unbound_releases = []

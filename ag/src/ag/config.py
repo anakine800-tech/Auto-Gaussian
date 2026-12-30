@@ -1,4 +1,5 @@
 """Machine-local configuration. Never copy this configuration into a study."""
+from dataclasses import dataclass
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
@@ -642,6 +643,56 @@ def shared_clusters(cfg):
     identity = cluster_identity(cfg)
     return {other: dict(entry, local=cfg['local'], _config_dir=cfg['_config_dir'], _cluster=other)
             for other, entry in sorted(entries.items()) if cluster_identity(entry) == identity}
+
+
+def expanded_account(selected, identity):
+    from ag import approval
+    return approval.digest({'scheduler': scheduler_kind(selected), 'ssh': list(identity)})
+
+
+def register_account(groups, entry, account):
+    """One expanded login must have exactly one explicit quota identity."""
+    from ag.budget import Issue
+    explicit = cluster_identity(entry)
+    if groups.setdefault(account, explicit) != explicit:
+        raise Issue.ACCOUNT_IDENTITY_UNMERGED.mark(
+            ConfigError('Equivalent accounts use unmerged cluster identities; use one verified SSH identity'))
+
+
+@dataclass(frozen=True)
+class PBSAccountGroup:
+    purpose: str
+    target: str
+    peers: frozenset
+    account_sha256: str
+    explicit: tuple
+    servers: frozenset
+    roots: frozenset
+
+
+def pbs_account_group(selected, *, purpose, identity=None):
+    """A server suffix is an endpoint constraint, never a quota or login key."""
+    from ag import autonomy_submission as records
+    from ag.budget import Issue
+    if scheduler_kind(selected) != 'pbs' or purpose not in ('routine_target', 'global_audit', 'publishing'):
+        raise ConfigError('Invalid PBS verification purpose')
+    peers = shared_clusters(selected)
+    name = selected.get('_cluster', 'default')
+    account = records.account_identity(selected) if identity is None else expanded_account(selected, identity)
+    if purpose == 'routine_target':
+        groups = {}
+        register_account(groups, selected, account)
+        for other, entry in selected.get('_cluster_entries', {}).items():
+            if scheduler_kind(entry) != 'pbs' or other == name:
+                continue
+            login = records.account_identity(entry)
+            register_account(groups, entry, login)
+            if (other in peers) != (login == account):
+                raise Issue.ACCOUNT_IDENTITY_UNVERIFIED.mark(ConfigError('Inconsistent PBS login group'))
+    servers = frozenset(policy['server'] for entry in peers.values()
+                        if (policy := entry.get('node_targeting', {}).get('occupied_policy')))
+    return PBSAccountGroup(purpose, name, frozenset(peers), account, cluster_identity(selected), servers,
+                           frozenset(entry['remote']['ag_root'] for entry in peers.values()))
 
 
 def committed_cap(cfg):

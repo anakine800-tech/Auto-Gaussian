@@ -10,6 +10,7 @@ import time
 from ag import _autonomy_store as disk, _pbs_final_evidence as evidence, approval, config
 from ag import autonomy_submission as records, pbs_history_review as history, pbs_retirement as retire
 from ag.pbs_retirement import _require
+from ag.budget import Issue
 
 CLAIMS = 'pbs-final-claims'
 REGISTRY = 'pbs-final-retirements'
@@ -21,7 +22,7 @@ CENSUS_SECONDS = 60
 
 def _fresh(start):
     _require(start is not None and 0 <= time.monotonic() - start <= CENSUS_SECONDS,
-             'Final retirement requires a fresh complete live census')
+             'Final retirement requires a fresh complete live census', Issue.CENSUS_STALE)
 
 
 def _entries(registry):
@@ -121,20 +122,21 @@ def _recheck(cfg, group, raw):
 class VerifiedGroups:
     """One accounting read only. No process cache and no quantities supplied by the proof."""
 
-    def __init__(self, cfg, verifier, *, diagnostic):
+    def __init__(self, cfg, verifier, *, diagnostic, target=None):
         self.cfg = cfg
         self.groups = {}
         self.members = set()
         self.verifier = verifier
         self.active_since = None
         keys = _keys()
+        if keys or target is not None or isinstance(verifier, retire.RoutineVerifier):
+            retire.require_verifier(cfg, verifier, diagnostic, target)
         if not keys:
             return
-        _require(type(verifier) is retire.Verifier and verifier.cfg == cfg and verifier.offline == diagnostic,
-                 'Final retirement requires the original census verifier')
         if not diagnostic:
-            _require(not verifier.consumed, 'Final PBS retirement census was already used')
-            verifier.consumed = True
+            if target is None:
+                _require(not verifier.consumed, 'Final PBS retirement census was already used')
+                verifier.consumed = True
             self.active_since = verifier.census_started
             _fresh(self.active_since)
         minimum = set()
@@ -146,7 +148,8 @@ class VerifiedGroups:
                      'Final retirement evidence changed')
             minimum.update(proposal['inventory'])
             self.groups[key] = group, raw
-            attempts = [job['attempt'] for job in group['jobs']] + group['prepared']
+            attempts = (verifier.exclusions(group) if target is not None else
+                        [job['attempt'] for job in group['jobs']] + group['prepared'])
             self.members.update(path / 'attempts' / aid for aid in attempts)
         observed = evidence.inventory(cfg, {key: group for key, (group, _) in self.groups.items()})
         _require(minimum <= set(observed), 'Original PBS location or registry entry disappeared or changed')
@@ -159,7 +162,7 @@ class VerifiedGroups:
             if self.active_since is not None:
                 _require(self.verifier.consumed and not self.verifier.offline
                          and self.verifier.census_started == self.active_since
-                         and all(self.verifier.live.get(key) == group['retirement_sha256']
+                         and all(self.verifier.matches_origin(key, group['retirement_sha256'])
                                  for key, (group, _) in self.groups.items()),
                          'Final retirement census changed during accounting')
                 _fresh(self.active_since)
