@@ -5,7 +5,7 @@ make the same credit available for another job. Callers serialize with the
 existing submission lock; reconciliation takes that same lock.
 """
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum, StrEnum
 import json
@@ -119,105 +119,353 @@ def pending_directory(cfg):
     return Path(cfg['_config_dir']) / ('pending-' + account)
 
 
+def pending_account(cfg):
+    """Check the expanded login independently of the explicit quota group."""
+    from ag import autonomy_submission as records, config
+    groups = {}
+    account = records.account_identity(cfg)
+    config.register_account(groups, cfg, account)
+    for name, peer in cfg.get('_cluster_entries', {}).items():
+        if name == cfg['_cluster'] or scheduler_kind(peer) != scheduler_kind(cfg):
+            continue
+        if config.cluster_identity(peer) != config.cluster_identity(cfg):
+            config.register_account(groups, peer, records.account_identity(peer))
+    return account
+
+
+def _publish(store, name, value):
+    from uuid import uuid4
+    temporary = '.pending-' + uuid4().hex
+    store.exclusive(temporary, disk.encode(value))
+    os.replace(temporary, name, src_dir_fd=store.fd, dst_dir_fd=store.fd)
+    os.fsync(store.fd)
+
+
+def _read_optional(path):
+    from ag import autonomy_submission as records
+    try:
+        return records._read_file(path)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise pending_error() from None
+        records._remember_absence(path)
+        return None
+
+
+def _sealed(data):
+    from ag import approval
+    return dict(data, sha256=approval.digest(data))
+
+
+def _witness(account, group):
+    path = Path.home() / '.config/ag/pending-witness' / (account + '.json')
+    raw = _read_optional(path)
+    if raw is None:
+        return {}
+    value = disk.decode(raw)
+    configs = value['configs']
+    if (not isinstance(configs, dict) or not configs or raw != disk.encode(_sealed(dict(
+            schema='ag-pending-witness/1', account=account, group=value['group'], configs=configs)))):
+        raise pending_error()
+    if value['group'] != group:
+        raise Issue.ACCOUNT_IDENTITY_UNMERGED.mark(ValueError('Equivalent accounts use unmerged cluster identities'))
+    for location, marker in configs.items():
+        if (not Path(location).is_absolute() or '..' in Path(location).parts
+                or not isinstance(marker, dict) or marker['account'] != account or marker['group'] != group):
+            raise pending_error()
+    return configs
+
+
+def _witnessed_roots():
+    # Already attributed roots must not be imported again as legacy evidence
+    # under a different login merely because both entries are named default.
+    location = Path.home() / '.config/ag/pending-witness'
+    try:
+        fd = disk.directory(location)
+    except FileNotFoundError:
+        return set()
+    roots = set()
+    try:
+        for name in os.listdir(fd):
+            if re.fullmatch('[a-f0-9]{64}[.]json', name):
+                value = disk.decode(disk.Store(fd).read(name))
+                configs = _witness(name[:-5], value['group'])
+                for marker in configs.values():
+                    roots.update(marker['coverage'])
+    finally:
+        os.close(fd)
+    return roots
+
+
+def _root_id(root):
+    from ag import approval
+    return approval.digest(str(Path(root).absolute()))
+
+
+def _registered_roots(cfg):
+    """Cutover locators only. A registration is never proof of absence."""
+    from ag import autonomy_submission as records
+    roots = {Path(cfg['local']['studies_root']).absolute()}
+    for name, field in (('manual-writers', 'study_path'), ('autonomy-studies', 'study_path'),
+                        ('autonomy-reservations', 'studies_root')):
+        base = Path.home() / '.config/ag' / name
+        try:
+            fd = disk.directory(base)
+        except FileNotFoundError:
+            continue
+        try:
+            for filename in os.listdir(fd):
+                source = base / filename
+                if name == 'manual-writers':
+                    with disk.manual_writers(filename) as writers:
+                        seeds = sorted(s for s in os.listdir(writers.fd) if s.endswith('.claim.json'))
+                        if not seeds:
+                            raise pending_error()
+                        source /= seeds[0]
+                value = disk.decode(records._read_file(source))
+                path = Path(value[field])
+                if not path.is_absolute() or '..' in path.parts:
+                    raise pending_error()
+                roots.add(path.parent if field == 'study_path' else path)
+        finally:
+            os.close(fd)
+    return {_root_id(root): str(root) for root in roots}
+
+
+def pending_key(root, study_id, attempt_id):
+    from ag import study
+    return '/'.join((root, study.identifier(study_id), study.identifier(attempt_id)))
+
+
+def _marker_path(directory):
+    return directory.with_name(directory.name + '.enabled.json')
+
+
 @dataclass
 class Pending:
-    """One account under submit.lock. The directory marks completed or interrupted initialization."""
+    """Mutable only under submit.lock. Peers are optimistic read-only snapshots."""
     cfg: dict
-    rows: dict
-    ledgers: set
-    coverage: dict
+    account: str
+    configs: dict
+    entries: dict = field(default_factory=dict)
+    ledgers: set = field(default_factory=set)
+    coverage: dict = field(default_factory=dict)
+    roots: dict = field(default_factory=dict)
+    echoed: dict = field(default_factory=dict)
+    retired: dict = field(default_factory=dict)
+    generation: int = 0
 
     @property
     def root(self):
-        from ag import approval
-        return approval.digest(str(Path(self.cfg['local']['studies_root']).absolute()))
+        return _root_id(self.cfg['local']['studies_root'])
 
-    def extend(self, initialize):
-        # Adding a peer or using another studies root must neither forget
-        # existing holds nor give the new scope an implicit empty inventory.
-        peers = shared_clusters(self.cfg)
-        known = self.coverage.get(self.root, [])
-        missing = peers.keys() - set(known)
-        if not missing:
-            return False
-        initialize(self, {name: peers[name] for name in sorted(missing)})
-        self.coverage[self.root] = sorted(peers)
-        return True
+    @property
+    def location(self):
+        return str(Path(self.cfg['_config_dir']).absolute())
+
+    @property
+    def rows(self):
+        """Compatibility lookup for unambiguous v1 readers only."""
+        by_id = {key.split('/')[-1]: row for key, row in self.entries.items()}
+        return by_id if len(by_id) == len(self.entries) else self.entries
+
+    def key(self, m, root=None):
+        return pending_key(root or self.root, m['study_id'], m['attempt_id'])
+
+    def payload(self):
+        return _sealed(dict(schema='ag-pending/2', account=pending_directory(self.cfg).name,
+                            generation=self.generation, roots=self.roots, coverage=self.coverage,
+                            ledgers=sorted(self.ledgers), attempts=self.entries, echoed=self.echoed,
+                            retired=self.retired))
+
+    def marker(self, value, cap, queue):
+        return dict(schema='ag-pending-enabled/1', account=self.account, group=value['account'],
+                    generation=self.generation, state_sha256=value['sha256'], coverage=self.coverage,
+                    cap=cap, queue=queue)
+
+    def _decode(self, directory, raw, marker):
+        from ag import approval
+        value = disk.decode(raw)
+        self.ledgers = set(value['ledgers'])
+        self.coverage = value['coverage']
+        if value['schema'] == 'ag-pending/1':
+            legacy = dict(schema='ag-pending/1', account=directory.name, coverage=self.coverage,
+                          ledgers=sorted(self.ledgers), attempts=value['attempts'])
+            if marker is not None or raw != disk.encode(_sealed(legacy)):
+                raise pending_error()
+            roots = _registered_roots(self.cfg)
+            self.roots = {key: roots[key] for key in self.coverage}
+            for aid, row in value['attempts'].items():
+                self.entries[pending_key(row['root'], row['study_id'], aid)] = row
+        else:
+            self.entries, self.roots = value['attempts'], value['roots']
+            self.generation, self.echoed, self.retired = value['generation'], value['echoed'], value['retired']
+            if (type(self.generation) is not int or self.generation < 1 or not marker
+                    or raw != disk.encode(self.payload())
+                    or marker != self.marker(value, marker['cap'], marker['queue'])
+                    or any(type(n) is not int or n < 1 for n in (marker['cap'],)
+                           + (() if marker['queue'] is None else (marker['queue'],)))):
+                raise pending_error()
+        if (not isinstance(self.roots, dict) or not isinstance(self.retired, dict)
+                or not self.coverage or set(self.roots) != set(self.coverage)
+                or self.entries.keys() & self.echoed.keys()):
+            raise pending_error()
+        for root, names in self.coverage.items():
+            path = self.roots[root]
+            if (not Path(path).is_absolute() or _root_id(path) != root or not names
+                    or names != sorted(set(names))):
+                raise pending_error()
+            os.close(disk.directory(path))
+            for name in names:
+                cluster_name(name)
+        for name, retired in self.retired.items():
+            cluster_name(name)
+            if (not retired['coverage'] or not set(retired['coverage']) <= self.roots.keys()
+                    or not re.fullmatch('[a-f0-9]{64}', retired['ledger_sha256'])
+                    or type(retired['ledger']) is not bool or name in self.ledgers):
+                raise pending_error()
+        if not self.ledgers <= set().union(*self.coverage.values()):
+            raise pending_error()
+        for key, row in (self.entries | self.echoed).items():
+            root, study_id, aid = key.split('/')
+            approval.timestamp(row['timestamp'])
+            if (key != pending_key(row['root'], row['study_id'], aid)
+                    or set(row) != {'cluster', 'root', 'study_id', 'cores', 'bundle_sha256', 'job_id', 'state', 'timestamp'}
+                    or row['cluster'] not in self.coverage[root]
+                    or type(row['cores']) is not int or row['cores'] < 1
+                    or not re.fullmatch('[0-9a-f]{64}', row['bundle_sha256'])
+                    or row['state'] not in ('dispatching', 'unknown', 'submitted')
+                    or (row['job_id'] is not None and not isinstance(row['job_id'], str))
+                    or (row['state'] == 'submitted') != (row['job_id'] is not None)
+                    or key in self.echoed and not row['job_id']):
+                raise pending_error()
 
     @classmethod
-    @diagnosing(Issue.PENDING_CORRUPT)
-    def open(cls, cfg, *, initialize=None):
-        from ag import approval, study
-        path = pending_directory(cfg)
+    def inspect(cls, cfg, *, account=None, configs=None):
+        """Decode only. Never create a directory, register, lock, settle or repair."""
         try:
-            fd = disk.directory(path)
-        except FileNotFoundError:
-            if initialize is None:
-                raise pending_error() from None
-            pending = cls(cfg, {}, set(), {})
-            pending.extend(initialize)
-            # Never publish an empty substitute if the initial audit failed.
-            parent = disk.directory(path.parent)
-            try:
-                os.mkdir(path.name, 0o700, dir_fd=parent)
-                os.fsync(parent)
-            finally:
-                os.close(parent)
-            pending.save()
+            directory = pending_directory(cfg)
+            account = account or pending_account(cfg)
+            configs = _witness(account, directory.name) if configs is None else configs
+            pending = cls(cfg, account, configs)
+            marker = configs.get(pending.location)
+            raw_marker = _read_optional(_marker_path(directory))
+            if raw_marker != (disk.encode(marker) if marker is not None else None):
+                raise pending_error()
+            raw = _read_optional(directory / 'state.json')
+            if raw is None:
+                if marker is not None or os.path.lexists(directory):
+                    raise pending_error()
+                return pending
+            pending._decode(directory, raw, marker)
             return pending
         except TransportError:
             raise
-        except OSError as exc:
-            raise Issue.LOCAL_IO_FAILED.mark(ValueError(PENDING_ERROR), Scope.TARGET) from exc
-        try:
-            raw = disk.Store(fd).read('state.json')
-            value = disk.decode(raw)
-            pending = cls(cfg, value['attempts'], set(value['ledgers']), value['coverage'])
-            if raw != disk.encode(pending.payload()) or not isinstance(pending.rows, dict):
-                raise ValueError
-            peers = shared_clusters(cfg)
-            if (not pending.ledgers <= peers.keys() or not isinstance(pending.coverage, dict)
-                    or not pending.coverage or any(not re.fullmatch('[0-9a-f]{64}', root)
-                    or not names or names != sorted(set(names)) or not set(names) <= peers.keys()
-                    for root, names in pending.coverage.items())):
-                raise ValueError
-            for aid, row in pending.rows.items():
-                study.identifier(aid)
-                study.identifier(row['study_id'])
-                approval.timestamp(row['timestamp'])
-                if (set(row) != {'cluster', 'root', 'study_id', 'cores', 'bundle_sha256', 'job_id', 'state', 'timestamp'}
-                        or row['cluster'] not in pending.coverage[row['root']]
-                        or type(row['cores']) is not int or row['cores'] < 1
-                        or not re.fullmatch('[0-9a-f]{64}', row['bundle_sha256'])
-                        or row['state'] not in ('dispatching', 'unknown', 'submitted')
-                        or (row['job_id'] is not None and not isinstance(row['job_id'], str))
-                        or (row['state'] == 'submitted') != (row['job_id'] is not None)):
-                    raise ValueError
-        except TransportError:
-            raise
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            if getattr(exc, 'diagnostic', None):
+                raise
             if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
                 raise Issue.LOCAL_IO_FAILED.mark(ValueError(PENDING_ERROR), Scope.TARGET) from exc
             raise pending_error() from exc
-        finally:
-            os.close(fd)
-        if initialize is not None and pending.extend(initialize):
+
+    def peers(self):
+        for location in self.configs:
+            if location != self.location:
+                yield Pending.inspect(dict(self.cfg, _config_dir=location),
+                                      account=self.account, configs=self.configs)
+
+    def limits(self):
+        from ag.config import committed_cap, optional_resource_caps
+        caps = [committed_cap(self.cfg)]
+        queues = [optional_resource_caps(self.cfg).get('max_queued_cores')]
+        for location, marker in self.configs.items():
+            if location != self.location:
+                caps.append(marker['cap'])
+                queues.append(marker['queue'])
+        return min(caps), min((q for q in queues if q is not None), default=None)
+
+    def extend(self, initialize):
+        peers = shared_clusters(self.cfg)
+        known = set().union(*self.coverage.values())
+        if known - peers.keys() or self.retired.keys() & peers.keys():
+            raise pending_error()
+        from ag.config import committed_cap, optional_resource_caps
+        marker = self.configs.get(self.location)
+        changed = (not self.generation or marker['cap'] != committed_cap(self.cfg)
+                   or marker['queue'] != optional_resource_caps(self.cfg).get('max_queued_cores'))
+        roots = {self.root: str(Path(self.cfg['local']['studies_root']).absolute()), **self.roots}
+        if not self.coverage:
+            # Legacy roots with no account witness need independent discovery.
+            # Roots already assigned to another config are charged via peers().
+            assigned = _witnessed_roots()
+            for key, path in _registered_roots(self.cfg).items():
+                if key not in assigned and key not in roots:
+                    if not Path(path).is_dir():
+                        raise pending_error()
+                    roots[key] = path
+        for root, path in roots.items():
+            os.close(disk.directory(path))
+            missing = peers.keys() - set(self.coverage.get(root, ()))
+            if not missing:
+                continue
+            self.roots[root] = path
+            self.coverage[root] = sorted(peers)
+            initialize(self, {name: peers[name] for name in sorted(missing)}, root=root)
+            changed = True
+        if changed and scheduler_kind(self.cfg) == 'slurm':
+            represented = set()
+            for key, row in (self.entries | self.echoed).items():
+                identity = row['cluster'], key.split('/')[-1]
+                if identity in represented:
+                    raise Issue.LEDGER_UNVERIFIED.mark(ValueError('Ambiguous Slurm ledger Attempt across roots'))
+                represented.add(identity)
+            for name in self.ledgers:
+                for aid, row in self.ledger(peers[name])['attempts'].items():
+                    if row['state'] == 'reserved' and (name, aid) not in represented:
+                        raise Issue.LEDGER_UNVERIFIED.mark(ValueError('Uncovered Slurm reservation'))
+        return changed
+
+    @classmethod
+    @diagnosing(Issue.PENDING_CORRUPT)
+    def open(cls, cfg, *, initialize=None, preview=False):
+        pending = cls.inspect(cfg)
+        if initialize is None:
+            if (not pending.coverage or set().union(*pending.coverage.values()) - shared_clusters(cfg).keys()
+                    or pending.retired.keys() & shared_clusters(cfg).keys()):
+                raise pending_error()
+        elif pending.extend(initialize) and not preview:
             pending.save()
         return pending
 
-    def payload(self):
-        from ag import approval
-        data = dict(schema='ag-pending/1', account=pending_directory(self.cfg).name,
-                    coverage=self.coverage, ledgers=sorted(self.ledgers), attempts=self.rows)
-        return dict(data, sha256=approval.digest(data))
-
     @diagnosing(Issue.PENDING_CORRUPT)
-    def save(self):
-        fd = disk.directory(pending_directory(self.cfg))
-        try:
-            disk.Store(fd).publish(self.payload())
-        finally:
-            os.close(fd)
+    def save(self, *, dispatch=False):
+        from ag.config import committed_cap, optional_resource_caps
+        from ag.locks import pending_witness_lock
+        directory = pending_directory(self.cfg)
+        with pending_witness_lock(self.account) as store:
+            configs = _witness(self.account, directory.name)
+            # A peer raced the final admission snapshot. Refuse before dispatch.
+            if (configs.get(self.location) != self.configs.get(self.location)
+                    or dispatch and configs != self.configs):
+                raise pending_error()
+            with ExitStack() as stack:
+                parent = disk.directory(directory.parent)
+                stack.callback(os.close, parent)
+                if not self.generation and not os.path.lexists(directory):
+                    os.mkdir(directory.name, 0o700, dir_fd=parent)
+                    os.fsync(parent)
+                fd = disk.directory(directory)
+                stack.callback(os.close, fd)
+                self.generation += 1
+                value = self.payload()
+                marker = self.marker(value, committed_cap(self.cfg),
+                                     optional_resource_caps(self.cfg).get('max_queued_cores'))
+                disk.Store(fd).publish(value)
+                _publish(disk.Store(parent), _marker_path(directory).name, marker)
+                configs[self.location] = marker
+                _publish(store, self.account + '.json', _sealed(dict(schema='ag-pending-witness/1',
+                         account=self.account, group=directory.name, configs=configs)))
+                self.configs = configs
 
     def ledger(self, entry):
         name = entry['_cluster']
@@ -235,31 +483,290 @@ class Pending:
         row = ledger['attempts'].get(m['attempt_id'])
         if (not row or row.get('bundle_sha256') != m['bundle_sha256'] or row['state'] != 'reserved'
                 or row['reserved'] != requested(m) or row['used'] != 0):
-            raise Issue.LEDGER_UNVERIFIED.mark(ValueError(PENDING_ERROR), scope)
+            raise Issue.LEDGER_UNVERIFIED.mark(ValueError('Pending and core ledger identity differ'), scope)
         return row
 
-    def add(self, m, *, job_id=None, state='dispatching'):
+    def add(self, m, *, job_id=None, state='dispatching', root=None):
         from ag import journal
-        aid = m['attempt_id']
-        if aid in self.rows:
+        key = self.key(m, root)
+        if key in self.entries or key in self.echoed:
             raise pending_error()
-        self.rows[aid] = dict(cluster=m.get('cluster', 'default'), root=self.root, study_id=m['study_id'],
-                              cores=m['cores'], bundle_sha256=m['bundle_sha256'], job_id=job_id,
-                              state='submitted' if job_id else state, timestamp=journal.now())
+        self.entries[key] = dict(cluster=m.get('cluster', 'default'), root=root or self.root,
+                                 study_id=m['study_id'], cores=m['cores'], bundle_sha256=m['bundle_sha256'],
+                                 job_id=job_id, state='submitted' if job_id else state, timestamp=journal.now())
 
-    def check(self, m, *, scope=Scope.TARGET):
-        row = self.rows.get(m['attempt_id'])
-        if (row is None or row['root'] != self.root or row['cluster'] != m.get('cluster', 'default')
-                or row['study_id'] != m['study_id']
+    def check(self, m, *, scope=Scope.TARGET, root=None):
+        row = self.entries.get(self.key(m, root))
+        if (row is None or row['cluster'] != m.get('cluster', 'default')
                 or row['cores'] != m['cores'] or row['bundle_sha256'] != m['bundle_sha256']):
             raise pending_error(scope)
         return row
 
-    def remove(self, m, job):
-        row = self.check(m)
+    def remove(self, m, job, *, root=None, echo=False):
+        row = self.check(m, root=root)
         if row['job_id'] is not None and row['job_id'] != job:
             raise pending_error()
-        del self.rows[m['attempt_id']]
+        key = self.key(m, root)
+        if echo:
+            self.echoed[key] = dict(row, state='submitted', job_id=job)
+        del self.entries[key]
+
+
+def claim_paths(root):
+    """No glob error suppression: an unreadable directory is not empty."""
+    from ag import autonomy_submission as records, study
+    found = set()
+    for parent in records._study_paths(root):
+        attempts = parent / 'attempts'
+        fd = disk.directory(attempts)
+        try:
+            if reads := records._CAPTURE_READS.get():
+                reads.directory(attempts, fd)
+            names = os.listdir(fd)
+        finally:
+            os.close(fd)
+        for aid in names:
+            if aid.startswith('.'):
+                continue
+            path = study.local_path(root, attempts / aid)
+            fd = disk.directory(path)
+            try:
+                if reads:
+                    reads.directory(path, fd)
+                if {'.submit-claim', 'submission-summary.json', 'submission.json'} & set(os.listdir(fd)):
+                    found.add(path)
+            finally:
+                os.close(fd)
+    return sorted(found)
+
+
+def _audit_ledger(pending, name):
+    entry = dict(pending.cfg, _cluster=name)
+    raw = _read_optional(ledger_path(entry))
+    if raw is None:
+        if name in pending.ledgers:
+            raise ValueError('Missing covered Slurm ledger')
+        return {}
+    return _decode_ledger(entry, raw.decode('utf-8'))['attempts']
+
+
+def audit_pending(pending, diagnostic, *, names=None, draining=None):
+    """Audit both directions. No admission helpers or ledger mutations."""
+    from ag import attempt, autonomy_submission as records
+    slurm = scheduler_kind(pending.cfg) == 'slurm'
+    names = set().union(*pending.coverage.values()) if names is None else set(names)
+    names.update(pending.retired)
+    ledgers, covered, claims = {}, set(), {}
+    for name in sorted(names if slurm else ()):
+        with records._reservation_check(diagnostic, 'pending_ledger', coverage=True, cluster=name):
+            ledgers[name] = _audit_ledger(pending, name)
+            if name in pending.retired:
+                from ag import approval
+                old = pending.retired[name]
+                if (old['ledger_sha256'] != approval.digest(ledgers[name])
+                        or old['ledger'] and not ledger_path(dict(pending.cfg, _cluster=name)).exists()):
+                    raise ValueError('Retired Slurm ledger changed')
+            if draining == name and any(row['state'] == 'reserved' for row in ledgers[name].values()):
+                raise ValueError('Retiring entry still has core-hour reservations')
+    for key, row in (pending.entries | pending.echoed).items():
+        name = row['cluster']
+        with records._reservation_check(diagnostic, 'pending_binding', coverage=True, cluster=name,
+                attempt_id=key.split('/')[-1], study_id=row['study_id']) as result:
+            path, m, current, job = pending_record(pending, key, row, strict=True)
+            result['classification'] = 'echoed' if key in pending.echoed else 'pending'
+            if slurm:
+                ledger = ledgers[name]
+                item = ledger[m['attempt_id']]
+                if item['state'] == 'reserved':
+                    pending.reservation(dict(attempts=ledger), m)
+                elif key in pending.entries:
+                    verify_terminal(pending, key, path, m, current, job, item)
+                    result['classification'] = 'terminal_recoverable'
+                else:
+                    verify_closed(m, current, job, item)
+                if (name, path.name) in covered:
+                    raise ValueError('Ambiguous Slurm ledger Attempt across roots')
+                covered.add((name, path.name))
+            if draining == name and (key in pending.entries or current['state'] not in CLOSED):
+                raise ValueError('Entry still has active or reversible submissions')
+    roots = pending.roots or {pending.root: pending.cfg['local']['studies_root']}
+    for root, location in roots.items():
+        with records._reservation_check(diagnostic, 'pending_coverage', coverage=True):
+            for path in claim_paths(location):
+                m = attempt.read_manifest(path)
+                name = m.get('cluster', 'default')
+                if name not in names:
+                    continue
+                key = pending.key(m, root)
+                if slurm and (name, path.name) in claims:
+                    raise ValueError('Ambiguous Slurm claim across roots')
+                claims[name, path.name] = key
+                if key in pending.entries or key in pending.echoed:
+                    continue
+                with records._reservation_check(diagnostic, 'pending_claim', path, coverage=True,
+                        cluster=name, study_id=m['study_id'], attempt_id=path.name) as result:
+                    _, current, job = attempt.local_record(path, name, scheduler_kind(pending.cfg))
+                    if (records._read_file(path / '.submit-claim') != records._CLAIM
+                            or records._manifest_bytes(path)[1] != m):
+                        raise ValueError('Invalid permanent claim')
+                    if slurm:
+                        item = ledgers[name].get(path.name)
+                        if item is None:
+                            raise ValueError('Claim missing from Slurm ledger')
+                        verify_closed(m, current, job, item)
+                        result['classification'] = item['state']
+                    elif current['state'] in CLOSED and job:
+                        result['classification'] = 'terminal'
+                    elif current['state'] == 'failed_presubmit' and not job:
+                        records.audit(path)
+                        result['classification'] = 'never_dispatched'
+                    elif current['state'] == 'interrupted' and records._manual_terminal_accounting(path):
+                        result['classification'] = 'legacy_closed'
+                    else:
+                        raise ValueError('Unverified dispatch claim missing from pending')
+    for name, ledger in ledgers.items():
+        for aid, item in ledger.items():
+            if item['state'] == 'reserved' and (name, aid) not in covered:
+                with records._reservation_check(diagnostic, 'pending_reserved_missing', coverage=True,
+                                                cluster=name, attempt_id=aid):
+                    raise ValueError('Reserved Slurm entry missing from pending or verified echo')
+            if draining == name and (name, aid) not in claims:
+                raise ValueError('Retiring ledger has no matching claim')
+
+
+CLOSED = ('finished', 'fetched', 'cancelled')
+
+
+def verify_closed(m, current, job, item):
+    if (item['bundle_sha256'] != m['bundle_sha256'] or item.get('cluster', m['cluster']) != m['cluster']
+            or item['state'] == 'reserved'):
+        raise ValueError('Unverified Slurm ledger binding')
+    if item['state'] == 'settled':
+        if job is None or job != _raw_slurm(m, item['job_id']):
+            raise ValueError('Settled Slurm job mismatch')
+    elif (job is not None or item['job_id'] is not None or item['used']
+          or current['state'] != 'failed_presubmit'):
+        raise ValueError('Unverified presubmit rejection')
+
+
+def prune_pending_entry(cfg, name):
+    """Explicit cutover before removing/renaming a drained peer. No ledger rewrite."""
+    from ag import autonomy_submission as records, submit
+    from ag.locks import submission_lock
+    if name == cfg['_cluster'] or name not in shared_clusters(cfg):
+        raise ValueError('Select a surviving peer and the old configured entry')
+    with submission_lock(cfg), records.machine_lock():
+        pending = Pending.open(cfg, initialize=submit._initialize_pending)
+        with records._capture_reads():
+            audit_pending(pending, None, draining=name)
+            usage = records._scan_reservations(cfg, readonly=True)
+            if any(item['cluster'] == name and item['state'] != 'finished' for item in usage['placements']):
+                raise pending_error()
+            if any(item['cluster'] == name for peer in pending.peers() for item in peer.entries.values()):
+                raise pending_error()
+            from ag import approval
+            historical = _audit_ledger(pending, name) if scheduler_kind(cfg) == 'slurm' else {}
+            pending.retired[name] = dict(coverage=sorted(pending.coverage), ledger=name in pending.ledgers,
+                                         ledger_sha256=approval.digest(historical))
+            for names in pending.coverage.values():
+                names.remove(name)
+            pending.ledgers.discard(name)
+            pending.echoed = {key: row for key, row in pending.echoed.items() if row['cluster'] != name}
+        pending.save(dispatch=True)
+
+
+def _raw_slurm(m, job_id):
+    from ag import submission
+    if job_id is None:
+        return None
+    if not isinstance(job_id, str):
+        raise ValueError('Invalid Slurm job identity')
+    qualified = job_id if ':' in job_id else submission.qualified(m, job_id)
+    return submission.raw_job(m, qualified)
+
+
+def _terminal_receipt(pending, key, m, final):
+    from ag import approval
+    path = pending_directory(pending.cfg) / ('terminal-' + approval.digest(key) + '.json')
+    data = _sealed(dict(schema='ag-pending-terminal/1', account=pending.account, key=key,
+                        manifest=approval.digest(m), reservation=pending.entries[key], terminal=final))
+    return path, data
+
+
+def _stage_terminal(pending, m, final):
+    # status publishes its terminal status *after* settle. Persist the authorized
+    # intent under the caller's publication guard. It grants no release by itself.
+    path, data = _terminal_receipt(pending, pending.key(m), m, final)
+    fd = disk.directory(path.parent)
+    try:
+        store = disk.Store(fd)
+        try:
+            store.exclusive(path.name, disk.encode(data))
+        except FileExistsError:
+            if store.read(path.name) != disk.encode(data):
+                raise pending_error() from None
+    finally:
+        os.close(fd)
+
+
+def pending_record(pending, key, row, *, strict=False):
+    """Resolve an exact composite key, never search by bare Attempt ID."""
+    from ag import attempt, autonomy_submission as records, study
+    root, study_id, aid = key.split('/')
+    base = Path(pending.roots[root])
+    path = study.local_path(base, base / study_id / 'attempts' / aid)
+    record = attempt.local_record(path, row['cluster'], scheduler_kind(pending.cfg))
+    if record is None:
+        raise pending_error()
+    m, current, job = record
+    if (pending.key(m, root) != key or type(m['cores']) is not int or row['cores'] != m['cores']
+            or row['bundle_sha256'] != m['bundle_sha256']
+            or row['job_id'] is not None and row['job_id'] != job):
+        raise pending_error()
+    claim = records._read_file(path / '.submit-claim')
+    if strict:
+        if (claim != records._CLAIM or records._manifest_bytes(path)[1] != m
+                or disk.decode(records._read_file(path / 'status.json')) != current):
+            raise pending_error()
+        if job is not None:
+            raw = _read_optional(path / 'submission.json')
+            if raw is not None:
+                disk.decode(raw)
+    return path, m, current, job
+
+
+@diagnosing(Issue.LEDGER_UNVERIFIED)
+def verify_terminal(pending, key, path, m, current, bound, final):
+    """Ledger first, index second. Never infer rejection from two absent IDs."""
+    from ag import autonomy_submission as records
+    receipt, expected = _terminal_receipt(pending, key, m, final)
+    if (final['state'] not in ('settled', 'rejected') or final['reserved']
+            or final['bundle_sha256'] != m['bundle_sha256']
+            or final.get('cluster', m['cluster']) != m['cluster']
+            or _read_optional(receipt) != disk.encode(expected)
+            or records._read_file(path / '.submit-claim') != records._CLAIM):
+        raise ValueError('Unverified terminal ledger publication')
+    if final['state'] == 'settled':
+        if (bound is None or _raw_slurm(m, final['job_id']) != bound
+                or current['state'] in ('prepared', 'failed_presubmit')):
+            raise ValueError('Unverified terminal job binding')
+    elif (bound is not None or final['job_id'] is not None or final['used']
+          or current['state'] != 'failed_presubmit' or os.path.lexists(path / 'submission.json')):
+        raise ValueError('Unverified rejection')
+    with records._capture_reads():
+        owner = Path.home() / '.config/ag/autonomy-reservations' / records._filename(path)
+        if os.path.lexists(owner):
+            record, digest = records._scientific_reservation(path)
+            state = records._load_state(path.parent.parent, {}, readonly=True)
+            consumed = records._check_consumption(record, digest, state)
+            records._owned_audit(path, record, digest)
+            if (record['account_sha256'] != pending.account
+                    or (consumed['dispatch_started'] is not None) != (bound is not None)
+                    or bound is None and consumed['aborted_before_dispatch'] is None):
+                raise ValueError('Terminal ownership mismatch')
+        else:
+            records.audit(path)
+
 
 
 class ReadConflict(ValueError):
@@ -560,11 +1067,11 @@ def _settlement_ledger(cfg, m, job_id, rejected):
         raise ValueError('Budget reservation differs from the frozen manifest')
     bound = record[2]
     if rejected:
-        if bound is not None or job_id is not None:
-            raise ValueError('Cannot reject a bound budget reservation')
+        if bound is not None or job_id is not None or record[1]['state'] != 'failed_presubmit':
+            raise ValueError('Cannot reject without positive presubmit failure evidence')
     elif bound is None or job_id not in (bound, submission.qualified(m, bound)):
         raise ValueError('Budget settlement job binding mismatch')
-    if row.get('job_id') is not None and row['job_id'] != job_id:
+    if row.get('job_id') is not None and _raw_slurm(m, row['job_id']) != _raw_slurm(m, job_id):
         raise ValueError('Conflicting budget settlement job')
     return ledger, row
 
@@ -579,14 +1086,27 @@ def settle(cfg, m, elapsed=None, *, rejected=False, job_id=None, publication=Non
             final = dict(state='rejected' if rejected else 'settled', reserved=0,
                          used=0 if rejected else m['cores'] * seconds(elapsed),
                          bundle_sha256=m['bundle_sha256'], job_id=job_id)
+            if row['state'] == 'settled' and not rejected and row.get('job_id') is not None:
+                final['job_id'] = row['job_id']  # Same verified raw or qualified ID.
             if row != final and row['state'] != 'reserved':
                 raise Issue.LEDGER_UNVERIFIED.mark(
                     ValueError('Conflicting budget settlement; human reconciliation required'), Scope.TARGET)
             # Legacy accounts may not have crossed the admission cutover yet.
-            pending = Pending.open(cfg) if os.path.lexists(pending_directory(cfg)) else None
-            retire = pending is not None and m['attempt_id'] in pending.rows
+            pending = Pending.inspect(cfg)
+            key = pending.key(m)
+            retire = key in pending.entries
             if retire:
-                pending.remove(m, job_id.split(':')[-1] if job_id else None)
+                pending.check(m)
+                job = _raw_slurm(m, job_id)
+                if pending.entries[key]['job_id'] not in (None, job):
+                    raise pending_error()
+                if row != final:
+                    _stage_terminal(pending, m, final)
+                    if rejected:
+                        verify_terminal(pending, key, *pending_record(pending, key, pending.entries[key]), final)
+                else:
+                    verify_terminal(pending, key, *pending_record(pending, key, pending.entries[key]), final)
+                pending.remove(m, job)
             if row != final:
                 ledger['attempts'][m['attempt_id']] = final
                 write(cfg, ledger)
@@ -611,6 +1131,10 @@ def reject(cfg, m, ledger):
         raise ValueError('Cannot release an unreserved Attempt')
     ledger['attempts'][m['attempt_id']] = dict(state='rejected', reserved=0, used=0,
                                              bundle_sha256=m['bundle_sha256'], job_id=None)
+    pending = Pending.inspect(cfg)
+    if pending.key(m) in pending.entries:
+        pending.check(m)
+        _stage_terminal(pending, m, ledger['attempts'][m['attempt_id']])
     write(cfg, ledger)
 
 

@@ -1420,6 +1420,19 @@ def _manual_terminal_accounting(path):
     _require(isinstance(current, dict), 'Invalid manual status record')
     if current.get('state') not in ('finished', 'fetched', 'cancelled', 'interrupted', 'failed_presubmit'):
         return None
+    if current['state'] == 'interrupted':
+        manifest = _json(_read_file(path / 'manifest.json'))
+        if manifest.get('scheduler', 'pbs') == 'pbs':
+            # Pre-summary manual bindings remain compatible. A missing or
+            # damaged modern summary cannot turn a reversible status into exit.
+            if os.path.lexists(path / 'submission-summary.json') or not current.get('job_id'):
+                return None
+            job = submission.verified_job(path, manifest, current)
+            if not job or _read_file(path / '.submit-claim') != _CLAIM:
+                return None
+            binding = path / 'submission.json'
+            if os.path.lexists(binding) and 'authorization' in _json(_read_file(binding)):
+                return None
     for name in ('submission-summary.json', 'submission.json'):
         target = path / name
         if not os.path.lexists(target):
@@ -2355,7 +2368,7 @@ def _manual_accounting(cfg, target, entries, *, pbs_account=False):
     except ValueError:
         current = _json(_read_file(target / 'status.json'))
         _require(current.get('state') in ('submitted', 'running', 'stalled',
-                 'awaiting_second_observation', 'unknown'),
+                 'awaiting_second_observation', 'unknown', 'interrupted'),
                  'Unverified manual reservation has no nonterminal status')
         # Missing historical authorization must retain usage, but
         # an autonomous origin must never become a manual fallback.
@@ -2840,7 +2853,7 @@ def _read_pbs_account(cfg, reads, *, event_index=None, diagnostic=None, retireme
 
 
 def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None, pbs_dirs=None,
-                       include_accounts=False):
+                       include_accounts=False, readonly=False):
     records = _read_global_records(diagnostic, pbs_dirs=pbs_dirs)
     registered = _registered_studies(diagnostic, pbs_dirs=pbs_dirs)
     supplied = {str(Path(key).absolute()): value for key, value in (states or {}).items()}
@@ -2863,7 +2876,7 @@ def _scan_reservations(cfg, *, states=None, diagnostic=None, manual_studies=None
         invalid_studies.add(path)
         with _reservation_check(diagnostic, 'study_state', path, coverage=True) as row:
             current_states[str(path)] = (_load_state(path, supplied, readonly=True)
-                                        if diagnostic is not None or pbs_dirs is not None else _load_state(path, supplied))
+                                        if readonly or diagnostic is not None or pbs_dirs is not None else _load_state(path, supplied))
             row['study_id'] = path.name
         if row.get('classification') != 'refused':
             invalid_studies.remove(path)
@@ -3029,6 +3042,37 @@ def _audit_pbs_account(cfg, report, diagnostic):
     ]
 
 
+def pending_projection(cfg):
+    # A caller may already own machine and study locks. Optimistic readback
+    # uses the same ownership/consumption and monitor proofs without reentry.
+    with _capture_reads():
+        return _scan_reservations(cfg, readonly=True)
+
+
+def _audit_pending(cfg, diagnostic, cluster, accounts):
+    from ag import budget, config
+    entries = _entries(cfg)
+    groups = set()
+    for name in ([cluster] if cluster is not None else entries):
+        with diagnostic.check('pending_state', coverage=True, cluster=name) as row:
+            selected = entries[name]
+            group = config.cluster_identity(selected)
+            if group in groups:
+                continue
+            groups.add(group)
+            pending = budget.Pending.inspect(selected, account=accounts.get(name))
+            peers = config.shared_clusters(selected)
+            if not set().union(*pending.coverage.values()) <= peers.keys():
+                raise ValueError('Unverified pending entry removal')
+            row['generation'] = pending.generation
+            if not pending.coverage:
+                row['classification'] = 'not_enabled'
+            if pending.coverage or config.scheduler_kind(selected) == 'slurm':
+                budget.audit_pending(pending, diagnostic, names=peers)
+            for foreign in pending.peers():
+                budget.audit_pending(foreign, diagnostic)
+
+
 def audit_reservations(cfg, *, configuration_error=None, pbs_cluster=None):
     """Read-only whole-machine report; never a reservation or submission permit.
 
@@ -3039,13 +3083,20 @@ def audit_reservations(cfg, *, configuration_error=None, pbs_cluster=None):
     if configuration_error:
         with diagnostic.check('configuration_input', coverage=True):
             raise ValueError(configuration_error)
+    from ag import config
     pbs_report = None
+    accounts = {}
     with diagnostic.check('scan', coverage=True):
         if pbs_cluster is None:
-            _scan_reservations(cfg, diagnostic=diagnostic)
-        else:
+            result = _scan_reservations(cfg, diagnostic=diagnostic, include_accounts=True)
+            accounts = result['verified_accounts']
+        elif config.scheduler_kind(config.select_cluster(cfg, pbs_cluster)) == 'pbs':
             pbs_report = dict(cluster=pbs_cluster, scheduler_queried=False, local_placements=None)
             _audit_pbs_account(cfg, pbs_report, diagnostic)
+            accounts[pbs_cluster] = pbs_report.get('account_sha256')
+    if cfg is not None:
+        with diagnostic.check('pending', coverage=True):
+            _audit_pending(cfg, diagnostic, pbs_cluster, accounts)
     # Keep every earlier row, but reject an observation changed later in the
     # scan. This is optimistic verification, not a lock or action guarantee.
     for source, location, reads in list(diagnostic.reads):

@@ -150,3 +150,21 @@ def claim(path):
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
+
+@contextmanager
+def pending_witness_lock(account):
+    """Leaf lock. Never call into study/config locks or transport while held."""
+    from ag.autonomy_submission import _registry
+    with _registry('pending-witness', create=True) as store:
+        name = account + '.lock'
+        fd = store.open(name, os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with _registry('pending-witness') as current:
+                held = os.fstat(fd)
+                named = os.stat(name, dir_fd=current.fd, follow_symlinks=False)
+                if held.st_nlink != 1 or not os.path.samestat(held, named):
+                    raise ValueError('Pending witness lock replaced')
+                yield store
+        finally:
+            os.close(fd)
