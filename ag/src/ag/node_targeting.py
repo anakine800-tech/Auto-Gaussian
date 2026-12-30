@@ -7,6 +7,7 @@ from pathlib import Path
 import math
 import re
 import sys
+import time
 from string import Template
 
 from ag import capacity, pbs, remote
@@ -244,7 +245,8 @@ def _reservation_diagnostic(cfg, error):
 
 
 @diagnosing(Issue.RESERVATION_UNVERIFIED, Scope.UNKNOWN)
-def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account_server=None):
+def _unobserved_cores(cfg, own, username, claimed, live_names, *, census_started=None, transport=None,
+                      shared_account=False, preview=False, usage_only=False):
     from ag import autonomy_submission as records, config, pbs_retirement, route, status
     identity = config.cached_ssh_identity(cfg)
     if identity is None or identity[2] != username:
@@ -255,14 +257,23 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
     source = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
               if '_cluster_entries' in cfg else cfg)
     peers = shared_clusters(cfg)
-    options = {}
-    if '_cluster_entries' in cfg:
-        options['scopes'] = {name: Scope.TARGET if name == cfg['_cluster'] else
-                             Scope.PEER if name in peers else Scope.OTHER for name in cfg['_cluster_entries']}
-    if shared_account_server is not None:
-        options['observed_account'] = (records.account_identity(cfg), shared_account_server, own)
+    if not peers:
+        raise Issue.ACCOUNT_IDENTITY_UNVERIFIED.mark(ValueError('Empty PBS account target'))
     try:
-        retirement = pbs_retirement.live_verifier(source, **options)
+        if preview:
+            # A dialog has only qstat, no reconciled selector. Never request a
+            # live retirement exemption or query a historical site for display.
+            retirement = None
+        else:
+            group = config.pbs_account_group(cfg, purpose='routine_target', identity=identity)
+            sample = pbs_retirement.RoutineCensus(source, group, own, census_started, transport, usage_only)
+            observed = (group.account_sha256, *group.servers, own) if shared_account else None
+            retirement = pbs_retirement.live_verifier(sample, observed_account=observed)
+            if retirement is not None and (not isinstance(retirement, pbs_retirement.RoutineVerifier)
+                                           or retirement.usage_only != usage_only or retirement.group != group):
+                from ag.pbs_final_retirement import _fresh
+                _fresh(retirement.census_started)
+                raise ValueError('Expected a routine PBS account census')
     except TransportError:
         raise
     except (ValueError, OSError) as exc:
@@ -271,6 +282,8 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
         raise fallback.mark(propagate(error, exc)) from exc
     with records.machine_lock(create=False):
         options = {'retirement': retirement} if retirement is not None else {}
+        if isinstance(retirement, pbs_retirement.RoutineVerifier):
+            options['target'] = frozenset(peers)
         try:
             local = records.read_pbs_reservations(source, **options)['placements']
         except TransportError:
@@ -315,6 +328,9 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
                         raise ValueError('Current PBS reservation differs from the confirmed Attempt')
                     continue  # The caller adds its own already-claimed request once.
             held += item['cores']
+        if isinstance(retirement, pbs_retirement.RoutineVerifier):
+            from ag.pbs_final_retirement import _fresh
+            _fresh(retirement.census_started)
     return held
 
 
@@ -340,7 +356,7 @@ class _LiveAdmission:
 
 
 def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None, *, shared_account=False,
-                             response=None, source=None, live=None):
+                             response=None, source=None, live=None, census_started=None):
     """Monitor uses only its probe batch. Live and legacy callers also verify local holds."""
     if source not in (None, 'scheduler', 'full'):
         raise ValueError('Unknown PBS account source')
@@ -356,6 +372,12 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
                 live.account_error = Issue.SCHEDULER_ACCOUNT_UNVERIFIED.mark(exc, Scope.TARGET)
             return _account_result(rows, dict(occupied_queue_error=str(exc)), source)
     if source != 'scheduler':
+        # Only the full source can reach fresh_check. A legacy usage estimate
+        # has no upstream sampling time and cannot authorize an action.
+        if census_started is None:
+            if source == 'full':
+                raise Issue.CENSUS_STALE.mark(ValueError('Missing original PBS sample time'))
+            census_started = time.monotonic()
         if response is None:
             response = transport.run(remote.pbs_own_jobs())
         if response.returncode == 255:
@@ -375,7 +397,8 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
         if source != 'scheduler':
             try:
                 held = _unobserved_cores(cfg, own, username, claimed, live_names,
-                                         shared_account_server=server if shared_account else None)
+                                         census_started=census_started, transport=transport,
+                                         shared_account=shared_account, usage_only=source is None)
             except TransportError:
                 raise
             except (ValueError, OSError) as exc:
@@ -758,10 +781,12 @@ def live_probes(cfg, manifest=None, *, uploaded=()):
 
 
 @diagnosing(Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
-def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False, sections=None, live=None):
+def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False, sections=None, live=None,
+                       census_started=None):
     from ag.status import pbs_inventory
     servers = account_servers(cfg)
     if sections is None:
+        census_started = time.monotonic()
         sections = run_probes(transport, live_probes(cfg))
     observed_user, jobs, _ = pbs_inventory(sections, jobs_operation='target qstat')
     if username is not None and observed_user != username:
@@ -774,7 +799,8 @@ def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account
     with diagnosing(Issue.TARGET_UNVERIFIED):
         rows = strict_nodes(text, jobs, next(iter(servers), None), username)
     account = observe_occupied_account(cfg, rows, jobs, username, transport, claimed,
-                                       shared_account=shared_account, source='full', response=sections.get('own_jobs'), live=live)
+                                       shared_account=shared_account, source='full', response=sections.get('own_jobs'),
+                                       live=live, census_started=census_started)
     proof = account.get('occupied_queue_account')
     if proof is not None and proof.get('source') != 'full':
         raise ValueError('PBS live check requires verified local reservations')
@@ -784,16 +810,23 @@ def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account
 
 
 @diagnosing(Issue.TARGET_UNVERIFIED)
-def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False, sections=None):
+def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False, sections=None,
+                census_started=None):
     validate_binding(cfg, m)
     if 'node_target' not in m and not account_servers(cfg):
         return
     if sections is None:
+        census_started = time.monotonic()
         sections = run_probes(transport, live_probes(cfg, m))
+    elif census_started is None and account_servers(cfg):
+        if 'queues' in sections and not pbs.query_stderr_ok(sections['queues']):
+            raise ValueError(_EMPTY_QUEUE_UNKNOWN)
+        raise Issue.CENSUS_STALE.mark(ValueError('Missing original PBS sample time'))
     shared_account = manual and m.get('node_target', {}).get('name') in manual_account_nodes(cfg)
     live = _LiveAdmission()
     rows, account, jobs, username = _live_account_rows(cfg, transport, username, claimed=m if claimed else None,
-                                                      shared_account=shared_account, sections=sections, live=live)
+                                                      shared_account=shared_account, sections=sections, live=live,
+                                                      census_started=census_started)
     if 'node_target' not in m:
         if account_refusal(cfg, account, m['cores'], live=live):
             raise live.refusal

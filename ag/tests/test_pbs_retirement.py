@@ -3,6 +3,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -220,6 +221,14 @@ def test_seal_fails_closed_after_changes(cfg, historical, damage):
         accounting.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg))
 
 
+def routine(cfg, own):
+    from test_node_targeting import policy, queue_site
+    cfg['node_targeting'] = policy()
+    queue_site(cfg)
+    group = config.pbs_account_group(cfg, purpose='routine_target')
+    return retire.RoutineCensus(cfg, group, own, time.monotonic(), None)
+
+
 def test_shared_account_uses_current_inventory_without_full_attribution(cfg, historical):
     root, key, _, account, seal = historical
     digest = retire.review(cfg, key, EMPTY)['proposal_sha256']
@@ -227,13 +236,19 @@ def test_shared_account_uses_current_inventory_without_full_attribution(cfg, his
     before = seal.read_bytes()
     account.active[0]['init_work_dir'] = '/fixture/unbound'
     active = {row['job_id']: row for row in account.active}
-    for identity in [None, ('0' * 64, 'fixture', active), (accounting.account_identity(cfg), 'other', active)]:
-        with pytest.raises(ValueError, match='no verified attribution'):
-            retire.live_verifier(cfg, observed_account=identity)
+    with pytest.raises(ValueError, match='no verified attribution'):
+        retire.live_verifier(cfg)
+    sample = routine(cfg, active)
+    for identity in [('0' * 64, 'fixture', active), (accounting.account_identity(cfg), 'other', active)]:
+        with pytest.raises(ValueError, match='differs from routine target'):
+            retire.live_verifier(sample, observed_account=identity)
     observed = (accounting.account_identity(cfg), 'fixture', active)
-    verifier = retire.live_verifier(cfg, observed_account=observed)
-    assert accounting.read_pbs_reservations(cfg, retirement=verifier)['placements'] == []
-    assert verifier.checked == {root.name} and seal.read_bytes() == before
+    with pytest.raises(ValueError, match='Global verification'):
+        retire.live_verifier(cfg, observed_account=observed)
+    verifier = retire.live_verifier(sample, observed_account=observed)
+    assert accounting.read_pbs_reservations(cfg, retirement=verifier, target={'default'})['placements'] == []
+    assert not verifier.live and not verifier.checked and verifier.covered[key].sites == {'default'}
+    assert seal.read_bytes() == before
 
 
 @pytest.mark.parametrize('conflict', ['old-id', 'old-name', 'old-directory', 'departed', 'new-attempt', 'seal'])
@@ -257,11 +272,12 @@ def test_shared_account_still_verifies_retirement(cfg, historical, conflict):
         seal.write_bytes(seal.read_bytes() + b'\n')
     observed = (accounting.account_identity(cfg), 'fixture', {job['job_id']: job})
     with pytest.raises(ValueError, match='Historical study|changed|binding'):
-        accounting.read_pbs_reservations(cfg, retirement=retire.live_verifier(cfg, observed_account=observed))
+        proof = retire.live_verifier(routine(cfg, observed[2]), observed_account=observed)
+        accounting.read_pbs_reservations(cfg, retirement=proof, target={'default'})
 
 
 @pytest.mark.parametrize('problem', ['none', 'shared-retired', 'peer-departed', 'peer-incomplete'])
-def test_mixed_retirement_uses_shared_inventory_only_for_matching_login(cfg, monkeypatch, problem):
+def test_global_mixed_retirement_verifies_every_login(cfg, monkeypatch, problem):
     # Distinct PBS logins with an identical server suffix occur in one receipt.
     entry = {key: value for key, value in cfg.items() if key not in ('local', '_config_dir')}
     peer = deepcopy(entry)
@@ -288,6 +304,9 @@ def test_mixed_retirement_uses_shared_inventory_only_for_matching_login(cfg, mon
 
     def observe(cfg, name, site, transport):
         checked_sites.append(name)
+        if name == 'default':
+            job = foreign_job(entry, job='123.fixture' if problem == 'shared-retired' else '777.fixture')
+            return {job['job_id']: job}
         assert name == 'peer'
         if problem == 'peer-incomplete':
             raise ValueError('Incomplete peer PBS account evidence')
@@ -295,16 +314,13 @@ def test_mixed_retirement_uses_shared_inventory_only_for_matching_login(cfg, mon
         return {row['job_id']: row}
 
     monkeypatch.setattr(retire, '_observe', observe)
-    shared_job = foreign_job(entry, job='123.fixture' if problem == 'shared-retired' else '777.fixture',
-                             Job_Name='external', init_work_dir='/fixture/external')
-    observation = (sites['default']['account_sha256'], 'fixture', {shared_job['job_id']: shared_job})
     if problem == 'none':
-        verifier = retire.live_verifier(configured, observed_account=observation)
+        verifier = retire.live_verifier(configured)
         assert verifier.live == {key: sha256(raw).hexdigest()}
     else:
         with pytest.raises(ValueError, match='Historical study|A departed job|Incomplete peer'):
-            retire.live_verifier(configured, observed_account=observation)
-    assert checked_sites == ([] if problem == 'shared-retired' else ['peer'])
+            retire.live_verifier(configured)
+    assert checked_sites == (['default'] if problem == 'shared-retired' else ['default', 'peer'])
 
 
 def test_two_sites_deduplicate_nothing_and_require_exact_external_binding(cfg, monkeypatch):
