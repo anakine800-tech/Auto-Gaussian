@@ -9,6 +9,7 @@ import time
 
 from ag import _autonomy_store as disk, approval, attempt, config
 from ag import autonomy_submission as records, node_targeting, pbs, remote, status, study
+from ag.budget import Diagnostic, Issue, Scope, diagnosing
 from ag.transport import SSHTransport, require_ok
 
 
@@ -16,9 +17,9 @@ REGISTRY = 'pbs-retirements'
 SCHEMA = 'ag-pbs-live-census-retirement/1'
 
 
-def _require(condition, message):
+def _require(condition, message, issue=Issue.RETIREMENT_RECEIPT_UNVERIFIED):
     if not condition:
-        raise ValueError(message)
+        raise issue.mark(ValueError(message))
 
 
 def _hex(value):
@@ -126,17 +127,20 @@ def _sites(cfg, scope):
 
 
 def _path(raw):
-    _require(isinstance(raw, str) and raw, 'PBS path attribution is missing')
+    _require(isinstance(raw, str) and raw, 'PBS path attribution is missing',
+             Issue.EXTERNAL_ATTRIBUTION_UNVERIFIED)
     path = raw if raw.startswith('/') else raw.partition(':')[2]
     parsed = PurePosixPath(path)
-    _require(parsed.is_absolute() and '..' not in parsed.parts, 'Ambiguous PBS path attribution')
+    _require(parsed.is_absolute() and '..' not in parsed.parts, 'Ambiguous PBS path attribution',
+             Issue.EXTERNAL_ATTRIBUTION_UNVERIFIED)
     return str(parsed)
 
 
 def _projection(row):
     variables = re.findall(r'(?:^|,)PBS_O_WORKDIR=([^,]+)', row.get('Variable_List', ''))
     paths = {_path(raw) for raw in [*variables, row.get('init_work_dir')] if raw}
-    _require(len(paths) == 1, 'PBS working-directory attribution is missing or conflicting')
+    _require(len(paths) == 1, 'PBS working-directory attribution is missing or conflicting',
+             Issue.EXTERNAL_ATTRIBUTION_UNVERIFIED)
     return dict(job_id=row['job_id'], job_name=row.get('Job_Name'), workdir=paths.pop(),
                 output=_path(row.get('Output_Path')), queued_at=row.get('qtime'))
 
@@ -151,21 +155,23 @@ def _classify(own, site, scope, cluster, manual):
         work, output = PurePosixPath(job['workdir']), PurePosixPath(job['output'])
         _require(not any(job['job_id'] == item['job_id'] or job['job_name'] == item['job_name'] for item in old)
                  and not any(ancestor.name in path.parts for path in (work, output)),
-                 'Historical study still has a live PBS job or conflicting attribution')
+                 'Historical study still has a live PBS job or conflicting attribution', Issue.RETIREMENT_CONFLICT)
         binding = (cluster, job['job_id'])
         external = manual.get(binding)
         if external is not None:
-            _require(job == external['job'], 'Live PBS job conflicts with signed external attribution')
+            _require(job == external['job'], 'Live PBS job conflicts with signed external attribution',
+                     Issue.RETIREMENT_CONFLICT)
             used.add(binding)
             active.append(dict(job, attribution='reviewed-external', source=external['source']))
             continue
         root = PurePosixPath(site['ag_root'])
-        _require(work.is_relative_to(root), 'Live PBS job has no verified attribution')
+        _require(work.is_relative_to(root), 'Live PBS job has no verified attribution',
+                 Issue.EXTERNAL_ATTRIBUTION_UNVERIFIED)
         parts = work.relative_to(root).parts
         _require(len(parts) == 2 and output == work / 'job.pbs.out'
                  and parts[1].startswith(parts[0] + '-')
                  and job['job_name'] == 'ag' + sha256(parts[1].encode()).hexdigest()[:12],
-                 'Live PBS job has missing or conflicting ag attribution')
+                 'Live PBS job has missing or conflicting ag attribution', Issue.EXTERNAL_ATTRIBUTION_UNVERIFIED)
         study.identifier(parts[0])
         study.identifier(parts[1])
         active.append(dict(job, attribution='ag', study=parts[0], attempt=parts[1]))
@@ -197,45 +203,57 @@ def _observe(cfg, name, site, transport):
     selected = config.select_cluster(cfg, name)
     ssh = config.ssh_identity(selected)
     _require(ssh is not None and records.account_identity(selected) == site['account_sha256'],
-             'Retirement PBS login-account identity changed')
+             'Retirement PBS login-account identity changed', Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
     response = transport.run(remote.pbs_evidence_server())
     if response.returncode == 255:
         require_ok(response, 'PBS server identity')
-    _require(pbs.query_stderr_ok(response), 'PBS server identity is unavailable')
+    _require(pbs.query_stderr_ok(response), 'PBS server identity is unavailable',
+             Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
     server = pbs.parse_evidence_server(response.stdout)
-    _require(server['server'] == site['server'], 'Live PBS server differs from the historical job binding')
+    _require(server['server'] == site['server'], 'Live PBS server differs from the historical job binding',
+             Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
     username, rows, _ = status.inventory(transport)
-    _require(username == ssh[2], 'Retirement PBS login does not match the configured account')
+    _require(username == ssh[2], 'Retirement PBS login does not match the configured account',
+             Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
     response = transport.run(remote.pbs_own_jobs())
     if response.returncode == 255:
         require_ok(response, 'PBS login-account query')
-    _require(pbs.query_stderr_ok(response), 'Full login-account PBS query failed')
+    _require(pbs.query_stderr_ok(response), 'Full login-account PBS query failed',
+             Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
     own, _, _, _ = node_targeting._own_cores(response.stdout, rows, username, site['server'])
     return own
 
 
 def _census(cfg, scope, sites, assertions, transports, *, publishing, observed_account=None,
-            check_resources=False):
+            check_resources=False, scopes=None):
     manual, departed = _assertions(assertions, sites)
     first, second, matched = {}, {}, set()
     for pool in (first, second) if publishing else (first,):
         for name, site in sorted(sites.items()):
-            if (not publishing and observed_account is not None
-                    and (site['account_sha256'], site['server']) == observed_account[:2]):
-                _check_shared_account_absence(scope, name, departed, observed_account[2])
-                pool[name] = []
-                continue
-            own = _observe(cfg, name, site, transports[name])
-            pool[name], used = _classify(own, site, scope, name, manual)
-            if check_resources:
-                for job in pool[name]:
-                    row = own[job['job_id']]
-                    job['allocation'] = {key: value for key, value in row.items()
-                                         if key in ('job_state', 'Job_Owner', 'exec_host', 'queue')
-                                         or key.startswith('Resource_List.')}
-            _require(not any(cluster == name and job in own for cluster, job in departed),
-                     'A departed job is present in the current account census')
-            matched.update(used)
+            try:
+                if (not publishing and observed_account is not None
+                        and (site['account_sha256'], site['server']) == observed_account[:2]):
+                    _check_shared_account_absence(scope, name, departed, observed_account[2])
+                    pool[name] = []
+                    continue
+                with diagnosing(Issue.SCHEDULER_ACCOUNT_UNVERIFIED, Scope.UNKNOWN):
+                    own = _observe(cfg, name, site, transports[name])
+                with diagnosing(Issue.EXTERNAL_ATTRIBUTION_UNVERIFIED, Scope.UNKNOWN):
+                    pool[name], used = _classify(own, site, scope, name, manual)
+                if check_resources:
+                    for job in pool[name]:
+                        row = own[job['job_id']]
+                        job['allocation'] = {key: value for key, value in row.items()
+                                             if key in ('job_state', 'Job_Owner', 'exec_host', 'queue')
+                                             or key.startswith('Resource_List.')}
+                _require(not any(cluster == name and job in own for cluster, job in departed),
+                         'A departed job is present in the current account census', Issue.RETIREMENT_CONFLICT)
+                matched.update(used)
+            except (ValueError, OSError) as exc:
+                diagnostic = getattr(exc, 'diagnostic', None)
+                if isinstance(diagnostic, Diagnostic) and scopes is not None:
+                    exc.diagnostic = Diagnostic(diagnostic.issue, scopes.get(name, Scope.UNMAPPED))
+                raise
     if publishing:
         _require(first == second, 'Two full PBS account censuses disagree')
         _require(matched == set(manual), 'Reviewed external attribution has no exact live job')
@@ -325,6 +343,19 @@ class Verifier:
         self.census_started = None
         self.consumed = False
 
+    def annotate_failure(self, error):
+        # Final and cutover readers share the same single-use verifier and age
+        # check. Only refine an existing refusal, never authorize or retry it.
+        from ag.pbs_final_retirement import _fresh
+        diagnostic = getattr(error, 'diagnostic', None)
+        if (self.consumed and not self.offline and isinstance(diagnostic, Diagnostic)
+                and diagnostic.issue == Issue.RETIREMENT_RECEIPT_UNVERIFIED):
+            try:
+                _fresh(self.census_started)
+            except ValueError:
+                error.diagnostic = Diagnostic(Issue.CENSUS_STALE, diagnostic.scope)
+
+    @diagnosing(Issue.RETIREMENT_RECEIPT_UNVERIFIED, Scope.UNKNOWN)
     def __call__(self, path, identity, originals, submitted):
         key = identity['study_key']
         try:
@@ -332,7 +363,7 @@ class Verifier:
         except FileNotFoundError as exc:
             raise ValueError('Historical PBS directory lacks a sealed retirement') from exc
         _require(self.offline or self.live.get(key) == sha256(raw).hexdigest(),
-                 'Historical PBS retirement requires a fresh complete live census')
+                 'Historical PBS retirement requires a fresh complete live census', Issue.CENSUS_STALE)
         saved = record['proposal']['scope']
         _require(Path(saved['study_path']) == path and records.study_identity(path, apfs=True) == identity,
                  'Retirement study directory identity changed')
@@ -358,17 +389,20 @@ def _check_shared_account_absence(scope, cluster, departed, own):
         paths = [*workdirs, row.get('init_work_dir', ''), row.get('Output_Path', '')]
         _require(job_id not in excluded_ids and row.get('Job_Name') not in excluded_names
                  and all(retired_study not in PurePosixPath(path).parts for path in paths),
-                 'Historical study or a departed job is present in the shared PBS account')
+                 'Historical study or a departed job is present in the shared PBS account', Issue.RETIREMENT_CONFLICT)
 
 
-def live_verifier(cfg, *, observed_account=None):
+@diagnosing(Issue.RETIREMENT_RECEIPT_UNVERIFIED, Scope.UNKNOWN)
+def live_verifier(cfg, *, observed_account=None, scopes=None):
+    if scopes is None and 'clusters' not in cfg:
+        scopes = {cfg.get('_cluster', 'default'): Scope.TARGET}
     try:
-        return _live_verifier(cfg, observed_account=observed_account)
+        return _live_verifier(cfg, observed_account=observed_account, scopes=scopes)
     except (KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError('Malformed PBS retirement evidence') from exc
 
 
-def _live_verifier(cfg, *, observed_account):
+def _live_verifier(cfg, *, observed_account, scopes):
     # Gather remote data before the caller acquires the machine mutex.
     started = time.monotonic()
     try:
@@ -385,7 +419,7 @@ def _live_verifier(cfg, *, observed_account):
         sites = _sites(cfg, scope)
         _require(sites == record['proposal']['sites'], 'Retirement PBS site bindings changed')
         _census(cfg, scope, sites, record['proposal']['assertions'], _transports(cfg, sites), publishing=False,
-                observed_account=observed_account)
+                observed_account=observed_account, scopes=scopes)
         verified[key] = sha256(raw).hexdigest()
     if verified:
         verifier = Verifier(cfg, live=verified)

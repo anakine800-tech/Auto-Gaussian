@@ -437,8 +437,8 @@ def _placement_records(cfg, placements):
             raise ValueError('Round placement requires a wakeup identity')
         if item.get('target_node') is not None:
             from ag.node_targeting import node_name
-            if scheduler_kind(entry) != 'pbs':
-                raise ValueError('Only PBS reservations can have a named target')
+            if scheduler_kind(entry) not in ('pbs', 'slurm'):
+                raise ValueError('Unsupported scheduler for a named reservation')
             # An existing reservation retains its target when admission policy changes.
             node_name(item['target_node'])
         if (item['state'] not in ('reserved', 'unknown', 'queued', 'running', 'finished')
@@ -478,6 +478,11 @@ def _placement_records(cfg, placements):
         attempts[attempt_key] = key
     return sorted(records.values(), key=lambda p: (p['cluster'], p['study_key'],
                                                   attempt_order(p['study_id'], p['attempt_id'])))
+
+
+def pbs_placements(cfg, mapped, peers):
+    """Validate the complete mapped inventory before projecting one PBS account."""
+    return [item for item in _placement_records(cfg, mapped) if item['cluster'] in peers]
 
 
 def _observed_jobs(cfg, name, data):

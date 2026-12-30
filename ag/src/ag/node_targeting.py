@@ -1,4 +1,5 @@
 """Exact node binding, local candidates and live admission for named PBS jobs."""
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
@@ -9,6 +10,7 @@ import sys
 from string import Template
 
 from ag import capacity, pbs, remote
+from ag.budget import Issue, Scope, diagnosing, propagate
 from ag.config import (RESOURCE_TIERS, committed_cap, optional_resource_caps, scheduler_kind,
                        select_cluster, shared_clusters)
 from ag.transport import SSHTransport, TransportError, redact_stderr, require_ok, run_probes
@@ -241,17 +243,22 @@ def _reservation_diagnostic(cfg, error):
             for key, value in dict(stage=stage, reason=reason).items()}
 
 
+@diagnosing(Issue.RESERVATION_UNVERIFIED, Scope.UNKNOWN)
 def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account_server=None):
     from ag import autonomy_submission as records, config, pbs_retirement, route, status
     identity = config.cached_ssh_identity(cfg)
     if identity is None or identity[2] != username:
-        raise ValueError('Local and PBS login-account identities differ')
+        raise Issue.ACCOUNT_IDENTITY_UNVERIFIED.mark(
+            ValueError('Local and PBS login-account identities differ'), Scope.TARGET)
     # The normal submission writer already has its configuration lock.
     # This short local scan must never hold the machine mutex across PBS I/O.
     source = (dict(clusters=cfg['_cluster_entries'], local=cfg['local'], _config_dir=cfg['_config_dir'])
               if '_cluster_entries' in cfg else cfg)
     peers = shared_clusters(cfg)
     options = {}
+    if '_cluster_entries' in cfg:
+        options['scopes'] = {name: Scope.TARGET if name == cfg['_cluster'] else
+                             Scope.PEER if name in peers else Scope.OTHER for name in cfg['_cluster_entries']}
     if shared_account_server is not None:
         options['observed_account'] = (records.account_identity(cfg), shared_account_server, own)
     try:
@@ -259,7 +266,9 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
     except TransportError:
         raise
     except (ValueError, OSError) as exc:
-        raise _RetirementEvidenceError('PBS retirement evidence could not be verified') from exc
+        error = _RetirementEvidenceError('PBS retirement evidence could not be verified')
+        fallback = Issue.LOCAL_IO_FAILED if isinstance(exc, OSError) else Issue.RETIREMENT_RECEIPT_UNVERIFIED
+        raise fallback.mark(propagate(error, exc)) from exc
     with records.machine_lock(create=False):
         options = {'retirement': retirement} if retirement is not None else {}
         try:
@@ -267,7 +276,11 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
         except TransportError:
             raise
         except (ValueError, OSError) as exc:
-            raise _ReservationEvidenceError(str(exc)) from exc
+            fallback = Issue.LOCAL_IO_FAILED if isinstance(exc, OSError) else Issue.RESERVATION_UNVERIFIED
+            if isinstance(retirement, pbs_retirement.Verifier):
+                retirement.annotate_failure(exc)
+            error = _ReservationEvidenceError('Local reservation evidence could not be verified')
+            raise fallback.mark(propagate(error, exc)) from exc
         held = 0
         mapped = []
         for item in local:
@@ -277,12 +290,11 @@ def _unobserved_cores(cfg, own, username, claimed, live_names, *, shared_account
                 # Historical manual manifests bind an entry label, not its SSH
                 # account. Never release a hold on a same-number/name guess.
                 if item['job_id'] is not None and item['job_id'] in own:
-                    raise ValueError('Foreign manual reservation has an ambiguous PBS account binding')
+                    raise Issue.ACCOUNT_IDENTITY_UNVERIFIED.mark(
+                        ValueError('Foreign manual reservation has an ambiguous PBS account binding'), Scope.UNMAPPED)
                 held += item['cores']
-        placements = route._placement_records(source, mapped)
+        placements = route.pbs_placements(source, mapped, peers)
         for item in route.retain_live_unknowns(placements, peers, live_names):
-            if item['cluster'] not in peers:
-                continue
             job = own.get(item['job_id'])
             if job is not None:
                 if (job.get('Job_Name') != item['scheduler_job_name']
@@ -317,8 +329,16 @@ def _account_result(rows, result, source):
     return result
 
 
+@dataclass
+class _LiveAdmission:
+    # Keep the cause and local contribution out of monitor rows and cached JSON.
+    account_error: ValueError | None = None
+    refusal: ValueError | None = None
+    held: int = 0
+
+
 def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None, *, shared_account=False,
-                             response=None, source=None):
+                             response=None, source=None, live=None):
     """Monitor uses only its probe batch. Live and legacy callers also verify local holds."""
     if source not in (None, 'scheduler', 'full'):
         raise ValueError('Unknown PBS account source')
@@ -330,6 +350,8 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
             _check_own_allocations(jobs, username, rows)
             return {}
         except ValueError as exc:
+            if live is not None:
+                live.account_error = Issue.SCHEDULER_ACCOUNT_UNVERIFIED.mark(exc, Scope.TARGET)
             return _account_result(rows, dict(occupied_queue_error=str(exc)), source)
     if source != 'scheduler':
         if response is None:
@@ -356,13 +378,19 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
                 raise
             except (ValueError, OSError) as exc:
                 diagnostic = _reservation_diagnostic(cfg, exc)
-                raise ValueError('Shared-account local reservations could not be verified') from exc
+                error = ValueError('Shared-account local reservations could not be verified')
+                fallback = Issue.LOCAL_IO_FAILED if isinstance(exc, OSError) else Issue.RESERVATION_UNVERIFIED
+                raise fallback.mark(propagate(error, exc)) from exc
+            if live is not None:
+                live.held = held
             proof['committed'] += held
             proof['queued'] += held
         if source is not None:
             proof['source'] = source
         result = dict(occupied_queue_account=proof)
     except ValueError as exc:
+        if live is not None:
+            live.account_error = Issue.SCHEDULER_ACCOUNT_UNVERIFIED.mark(exc, Scope.TARGET)
         result = dict(occupied_queue_error=str(exc))
         if diagnostic is not None:
             result['occupied_queue_diagnostic'] = diagnostic
@@ -371,9 +399,14 @@ def observe_occupied_account(cfg, rows, jobs, username, transport, claimed=None,
     return _account_result(rows, result, source)
 
 
-def account_refusal(cfg, row, cores):
+def account_refusal(cfg, row, cores, *, live=None):
+    def refuse(message, issue=Issue.SCHEDULER_ACCOUNT_UNVERIFIED):
+        if live is not None:
+            live.refusal = live.account_error or issue.mark(ValueError(message), Scope.TARGET)
+        return message
+
     if row.get('occupied_queue_error'):
-        return row['occupied_queue_error']
+        return refuse(row['occupied_queue_error'])
     servers = account_servers(cfg)
     if not servers:
         return None
@@ -382,12 +415,18 @@ def account_refusal(cfg, row, cores):
             or servers != {proof.get('server')}
             or any(type(proof.get(k)) is not int or proof[k] < 0 for k in ('committed', 'queued'))
             or proof['queued'] > proof['committed']):
-        return 'Complete PBS login-account usage is unverified'
-    if cores > cfg['resources']['max_cores'] or proof['committed'] + cores > committed_cap(cfg):
-        return 'PBS shared-account core limit exceeded'
+        return refuse('Complete PBS login-account usage is unverified')
+    held = live.held if live is not None else 0
+    if cores > cfg['resources']['max_cores']:
+        return refuse('PBS shared-account core limit exceeded', Issue.JOB_LIMIT)
+    limit = committed_cap(cfg)
+    if proof['committed'] + cores > limit:
+        issue = Issue.HELD_QUOTA if proof['committed'] - held + cores <= limit else Issue.QUOTA_EXCEEDED
+        return refuse('PBS shared-account core limit exceeded', issue)
     cap = optional_resource_caps(cfg).get('max_queued_cores')
     if cap is not None and proof['queued'] + cores > cap:
-        return 'PBS shared-account queued core limit exceeded'
+        issue = Issue.HELD_QUOTA if proof['queued'] - held + cores <= cap else Issue.QUOTA_EXCEEDED
+        return refuse('PBS shared-account queued core limit exceeded', issue)
     return None
 
 
@@ -420,7 +459,7 @@ def idle(row):
     return 'available', 'Snapshot candidate only; explicit choice and fresh admission required'
 
 
-def admission(row, cores, mem_gb, cfg=None, *, allow_queue=False, manual_node=False):
+def admission(row, cores, mem_gb, cfg=None, *, allow_queue=False, manual_node=False, live=None):
     """Apply the configured named-node rule using the original request size."""
     reason = None
     site = cfg.get('node_targeting', {}).get('occupied_policy', {}) if cfg else {}
@@ -449,7 +488,7 @@ def admission(row, cores, mem_gb, cfg=None, *, allow_queue=False, manual_node=Fa
     if not reason and unseen and not site_remaining and row.get('name') not in site.get('queue_nodes', []):
         reason = _evidence_reason(row) + '; site permission to queue on this occupied node is unverified'
     if not reason:
-        reason = account_refusal(cfg, row, cores)
+        reason = account_refusal(cfg, row, cores, live=live)
     if (not reason and row.get('name') in site.get('empty_only', [])
             and row.get('empty_only_waiters_checked') != site['queue']):
         reason = _EMPTY_QUEUE_UNKNOWN
@@ -694,7 +733,7 @@ def validate_binding(cfg, m):
         if set(binding) != {'name'}:
             raise ValueError('Invalid immutable Slurm node binding')
         if node_name(binding['name']) in slurm_denied_nodes(cfg):
-            raise ValueError('Target node is not allowed by Slurm denied_nodes')
+            raise Issue.SLURM_DENIED.mark(ValueError('Target node is not allowed by Slurm denied_nodes'), Scope.TARGET)
         return
     if (set(binding) - {'allow_queue', 'manual_node'} != {'name', 'fraction', 'slots', 'queue'}
             or any(binding[key] is not True for key in ('allow_queue', 'manual_node') if key in binding)):
@@ -716,7 +755,8 @@ def live_probes(cfg, manifest=None, *, uploaded=()):
                                     queue=target in site.get('empty_only', []), uploaded=uploaded)
 
 
-def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False, sections=None):
+@diagnosing(Issue.SCHEDULER_ACCOUNT_UNVERIFIED)
+def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account=False, sections=None, live=None):
     from ag.status import pbs_inventory
     servers = account_servers(cfg)
     if sections is None:
@@ -729,9 +769,10 @@ def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account
     text = require_ok(nodes_result, 'target pbsnodes')
     if not servers and 'queues' not in sections and not pbs.query_stderr_ok(nodes_result):
         raise ValueError('Unexpected diagnostics from PBS target query')
-    rows = strict_nodes(text, jobs, next(iter(servers), None), username)
+    with diagnosing(Issue.TARGET_UNVERIFIED):
+        rows = strict_nodes(text, jobs, next(iter(servers), None), username)
     account = observe_occupied_account(cfg, rows, jobs, username, transport, claimed,
-                                       shared_account=shared_account, source='full', response=sections.get('own_jobs'))
+                                       shared_account=shared_account, source='full', response=sections.get('own_jobs'), live=live)
     proof = account.get('occupied_queue_account')
     if proof is not None and proof.get('source') != 'full':
         raise ValueError('PBS live check requires verified local reservations')
@@ -740,6 +781,7 @@ def _live_account_rows(cfg, transport, username, *, claimed=None, shared_account
     return rows, account, jobs, username
 
 
+@diagnosing(Issue.TARGET_UNVERIFIED)
 def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False, sections=None):
     validate_binding(cfg, m)
     if 'node_target' not in m and not account_servers(cfg):
@@ -747,12 +789,12 @@ def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False
     if sections is None:
         sections = run_probes(transport, live_probes(cfg, m))
     shared_account = manual and m.get('node_target', {}).get('name') in manual_account_nodes(cfg)
+    live = _LiveAdmission()
     rows, account, jobs, username = _live_account_rows(cfg, transport, username, claimed=m if claimed else None,
-                                                      shared_account=shared_account, sections=sections)
+                                                      shared_account=shared_account, sections=sections, live=live)
     if 'node_target' not in m:
-        refusal = account_refusal(cfg, account, m['cores'])
-        if refusal:
-            raise ValueError(refusal)
+        if account_refusal(cfg, account, m['cores'], live=live):
+            raise live.refusal
         return username, jobs, account
     matches = [r for r in rows if r['name'] == m['node_target']['name']]
     if len(matches) != 1:
@@ -773,9 +815,10 @@ def fresh_check(cfg, m, transport, username=None, claimed=False, *, manual=False
     target = m['node_target']
     manual_node = target.get('manual_node') or target['fraction'] is None
     decision = admission(row, m['cores'], m['mem_gb'], cfg, allow_queue=target.get('allow_queue', False),
-                         manual_node=manual_node and row['name'] not in site.get('queue_nodes', []))
+                         manual_node=manual_node and row['name'] not in site.get('queue_nodes', []), live=live)
     if not decision['selectable']:
-        raise ValueError('Target node unavailable: ' + decision['selectable_reason'] + '; stop')
+        error = ValueError('Target node unavailable: ' + decision['selectable_reason'] + '; stop')
+        raise propagate(error, live.refusal) from live.refusal
     return username, jobs, account
 
 
