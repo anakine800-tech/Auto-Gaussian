@@ -378,3 +378,37 @@ def test_interrupted_bound_legacy_vs_dispatching(cfg, tmp_path, legacy):
     for read in (records.read_pbs_reservations, records.read_reservations):
         assert len(read(cfg)['placements']) == (0 if legacy else 1)
     assert records.audit_reservations(cfg)['ok']
+
+
+def test_legacy_reserved_is_reported_without_enabling_or_freeing(multi, tmp_path, monkeypatch):
+    path, m = prepare(multi, tmp_path)
+    entry = config.select_cluster(multi, 'batch')
+    claim(path / '.submit-claim')
+    budget.reserve(entry, m, dict(cluster='batch', attempts={}))
+    state.write(path, 'submitting')
+    state.write(path, 'unknown')
+    before = snapshot(tmp_path), snapshot(Path.home())
+    forbid_writes_and_locks(monkeypatch)
+    report = records.audit_reservations(multi, pbs_cluster='batch')
+    assert report['ok'] and not report['action_permitted']
+    assert any(row['classification'] == 'legacy_reserved' for row in report['records'])
+    assert submit._pending_usage(entry, [], 'fixture', preview=True) == 8
+    assert (snapshot(tmp_path), snapshot(Path.home())) == before
+
+
+def test_current_snapshot_cannot_repair_lost_marker_or_replaced_state(cfg, tmp_path):
+    entry, _, _ = dispatch(cfg, tmp_path)
+    with submission_lock(entry):
+        index = budget.Pending.open(entry)
+        directory = budget.pending_directory(entry)
+        marker = budget._marker_path(directory)
+        raw = marker.read_bytes()
+        marker.unlink()
+        with pytest.raises(ValueError):
+            index.save()
+        assert not marker.exists()
+        marker.write_bytes(raw)
+        (directory / 'state.json').write_bytes(b'{}')
+        with pytest.raises(ValueError):
+            index.save()
+        assert (directory / 'state.json').read_bytes() == b'{}'

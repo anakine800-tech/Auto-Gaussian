@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum, StrEnum
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import tempfile
 from typing import BinaryIO
 
 from ag import _autonomy_store as disk, _writer_reads
-from ag.config import cluster_name, scheduler_kind, shared_clusters
+from ag.config import cluster_name, pending_account, scheduler_kind, shared_clusters
 from ag.transport import TransportError, redact_stderr
 
 
@@ -119,20 +120,6 @@ def pending_directory(cfg):
     return Path(cfg['_config_dir']) / ('pending-' + account)
 
 
-def pending_account(cfg):
-    """Check the expanded login independently of the explicit quota group."""
-    from ag import autonomy_submission as records, config
-    groups = {}
-    account = records.account_identity(cfg)
-    config.register_account(groups, cfg, account)
-    for name, peer in cfg.get('_cluster_entries', {}).items():
-        if name == cfg['_cluster'] or scheduler_kind(peer) != scheduler_kind(cfg):
-            continue
-        if config.cluster_identity(peer) != config.cluster_identity(cfg):
-            config.register_account(groups, peer, records.account_identity(peer))
-    return account
-
-
 def _publish(store, name, value):
     from uuid import uuid4
     temporary = '.pending-' + uuid4().hex
@@ -202,12 +189,16 @@ def _root_id(root):
     return approval.digest(str(Path(root).absolute()))
 
 
-def _registered_roots(cfg):
+def _registered_roots(cfg, *, locate=False):
     """Cutover locators only. A registration is never proof of absence."""
     from ag import autonomy_submission as records
     roots = {Path(cfg['local']['studies_root']).absolute()}
     for name, field in (('manual-writers', 'study_path'), ('autonomy-studies', 'study_path'),
                         ('autonomy-reservations', 'studies_root')):
+        # A study location can resolve a known v1 root digest, but by itself
+        # does not assign a copied foreign study to this config's ledger.
+        if name == 'autonomy-studies' and not locate:
+            continue
         base = Path.home() / '.config/ag' / name
         try:
             fd = disk.directory(base)
@@ -280,7 +271,8 @@ class Pending:
 
     def marker(self, value, cap, queue):
         return dict(schema='ag-pending-enabled/1', account=self.account, group=value['account'],
-                    generation=self.generation, state_sha256=value['sha256'], coverage=self.coverage,
+                    state_sha256=sha256(disk.encode(value)).hexdigest(), generation=self.generation,
+                    coverage={root: list(names) for root, names in self.coverage.items()},
                     cap=cap, queue=queue)
 
     def _decode(self, directory, raw, marker):
@@ -293,7 +285,7 @@ class Pending:
                           ledgers=sorted(self.ledgers), attempts=value['attempts'])
             if marker is not None or raw != disk.encode(_sealed(legacy)):
                 raise pending_error()
-            roots = _registered_roots(self.cfg)
+            roots = _registered_roots(self.cfg, locate=True)
             self.roots = {key: roots[key] for key in self.coverage}
             for aid, row in value['attempts'].items():
                 self.entries[pending_key(row['root'], row['study_id'], aid)] = row
@@ -327,7 +319,7 @@ class Pending:
         if not self.ledgers <= set().union(*self.coverage.values()):
             raise pending_error()
         for key, row in (self.entries | self.echoed).items():
-            root, study_id, aid = key.split('/')
+            root, _, aid = key.split('/')
             approval.timestamp(row['timestamp'])
             if (key != pending_key(row['root'], row['study_id'], aid)
                     or set(row) != {'cluster', 'root', 'study_id', 'cores', 'bundle_sha256', 'job_id', 'state', 'timestamp'}
@@ -339,6 +331,19 @@ class Pending:
                     or (row['state'] == 'submitted') != (row['job_id'] is not None)
                     or key in self.echoed and not row['job_id']):
                 raise pending_error()
+
+        if scheduler_kind(self.cfg) == 'slurm':
+            self.ledger_keys()
+
+    @diagnosing(Issue.LEDGER_UNVERIFIED)
+    def ledger_keys(self):
+        represented = set()
+        for key, row in (self.entries | self.echoed).items():
+            identity = row['cluster'], key.split('/')[-1]
+            if identity in represented:
+                raise ValueError('Ambiguous Slurm ledger Attempt across roots')
+            represented.add(identity)
+        return represented
 
     @classmethod
     def inspect(cls, cfg, *, account=None, configs=None):
@@ -373,6 +378,17 @@ class Pending:
             if location != self.location:
                 yield Pending.inspect(dict(self.cfg, _config_dir=location),
                                       account=self.account, configs=self.configs)
+
+    def foreign_bindings(self):
+        # Shared PBS roots can be registered under multiple config directories.
+        # Only one index owns the hold, every consumer verifies it via peers().
+        result = {}
+        for peer in self.peers():
+            for key, row in (peer.entries | peer.echoed).items():
+                if key in result:
+                    raise pending_error()
+                result[key] = row
+        return result
 
     def limits(self):
         from ag.config import committed_cap, optional_resource_caps
@@ -413,12 +429,7 @@ class Pending:
             initialize(self, {name: peers[name] for name in sorted(missing)}, root=root)
             changed = True
         if changed and scheduler_kind(self.cfg) == 'slurm':
-            represented = set()
-            for key, row in (self.entries | self.echoed).items():
-                identity = row['cluster'], key.split('/')[-1]
-                if identity in represented:
-                    raise Issue.LEDGER_UNVERIFIED.mark(ValueError('Ambiguous Slurm ledger Attempt across roots'))
-                represented.add(identity)
+            represented = self.ledger_keys()
             for name in self.ledgers:
                 for aid, row in self.ledger(peers[name])['attempts'].items():
                     if row['state'] == 'reserved' and (name, aid) not in represented:
@@ -445,9 +456,14 @@ class Pending:
         with pending_witness_lock(self.account) as store:
             configs = _witness(self.account, directory.name)
             # A peer raced the final admission snapshot. Refuse before dispatch.
-            if (configs.get(self.location) != self.configs.get(self.location)
-                    or dispatch and configs != self.configs):
+            previous = configs.get(self.location)
+            if (previous != self.configs.get(self.location) or dispatch and configs != self.configs
+                    or _read_optional(_marker_path(directory)) != (disk.encode(previous) if previous else None)):
                 raise pending_error()
+            if previous:
+                raw = _read_optional(directory / 'state.json')
+                if raw is None or sha256(raw).hexdigest() != previous['state_sha256']:
+                    raise pending_error()
             with ExitStack() as stack:
                 parent = disk.directory(directory.parent)
                 stack.callback(os.close, parent)
@@ -512,10 +528,13 @@ class Pending:
         del self.entries[key]
 
 
-def claim_paths(root):
+def claim_paths(root, *, audit=False):
     """No glob error suppression: an unreadable directory is not empty."""
     from ag import autonomy_submission as records, study
     found = set()
+    evidence = {'.submit-claim', 'submission-summary.json'}
+    if audit:
+        evidence.add('submission.json')
     for parent in records._study_paths(root):
         attempts = parent / 'attempts'
         fd = disk.directory(attempts)
@@ -533,7 +552,7 @@ def claim_paths(root):
             try:
                 if reads:
                     reads.directory(path, fd)
-                if {'.submit-claim', 'submission-summary.json', 'submission.json'} & set(os.listdir(fd)):
+                if evidence.intersection(os.listdir(fd)):
                     found.add(path)
             finally:
                 os.close(fd)
@@ -554,9 +573,11 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
     """Audit both directions. No admission helpers or ledger mutations."""
     from ag import attempt, autonomy_submission as records
     slurm = scheduler_kind(pending.cfg) == 'slurm'
+    local = names is not None
     names = set().union(*pending.coverage.values()) if names is None else set(names)
     names.update(pending.retired)
     ledgers, covered, claims = {}, set(), {}
+    elsewhere = {} if slurm else pending.foreign_bindings()
     for name in sorted(names if slurm else ()):
         with records._reservation_check(diagnostic, 'pending_ledger', coverage=True, cluster=name):
             ledgers[name] = _audit_ledger(pending, name)
@@ -589,10 +610,12 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                 covered.add((name, path.name))
             if draining == name and (key in pending.entries or current['state'] not in CLOSED):
                 raise ValueError('Entry still has active or reversible submissions')
-    roots = pending.roots or {pending.root: pending.cfg['local']['studies_root']}
+    roots = dict(pending.roots)
+    if local:
+        roots[pending.root] = pending.cfg['local']['studies_root']
     for root, location in roots.items():
         with records._reservation_check(diagnostic, 'pending_coverage', coverage=True):
-            for path in claim_paths(location):
+            for path in claim_paths(location, audit=True):
                 m = attempt.read_manifest(path)
                 name = m.get('cluster', 'default')
                 if name not in names:
@@ -601,7 +624,7 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                 if slurm and (name, path.name) in claims:
                     raise ValueError('Ambiguous Slurm claim across roots')
                 claims[name, path.name] = key
-                if key in pending.entries or key in pending.echoed:
+                if key in pending.entries or key in pending.echoed or key in elsewhere:
                     continue
                 with records._reservation_check(diagnostic, 'pending_claim', path, coverage=True,
                         cluster=name, study_id=m['study_id'], attempt_id=path.name) as result:
@@ -613,8 +636,15 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                         item = ledgers[name].get(path.name)
                         if item is None:
                             raise ValueError('Claim missing from Slurm ledger')
-                        verify_closed(m, current, job, item)
-                        result['classification'] = item['state']
+                        if not pending.coverage and item['state'] == 'reserved':
+                            # No enablement in any layer. Report the verified
+                            # pre-cutover debt explicitly, never as free cores.
+                            pending.reservation(dict(attempts=ledgers[name]), m)
+                            covered.add((name, path.name))
+                            result['classification'] = 'legacy_reserved'
+                        else:
+                            verify_closed(m, current, job, item)
+                            result['classification'] = item['state']
                     elif current['state'] in CLOSED and job:
                         result['classification'] = 'terminal'
                     elif current['state'] == 'failed_presubmit' and not job:
@@ -723,7 +753,9 @@ def pending_record(pending, key, row, *, strict=False):
             or row['bundle_sha256'] != m['bundle_sha256']
             or row['job_id'] is not None and row['job_id'] != job):
         raise pending_error()
-    claim = records._read_file(path / '.submit-claim')
+    claim = _read_optional(path / '.submit-claim')
+    if claim is None:
+        raise pending_error()
     if strict:
         if (claim != records._CLAIM or records._manifest_bytes(path)[1] != m
                 or disk.decode(records._read_file(path / 'status.json')) != current):
@@ -1094,6 +1126,9 @@ def settle(cfg, m, elapsed=None, *, rejected=False, job_id=None, publication=Non
             # Legacy accounts may not have crossed the admission cutover yet.
             pending = Pending.inspect(cfg)
             key = pending.key(m)
+            if any(other != key and other.split('/')[-1] == m['attempt_id'] and item['cluster'] == m['cluster']
+                   for other, item in (pending.entries | pending.echoed).items()):
+                raise Issue.LEDGER_UNVERIFIED.mark(ValueError('Ambiguous Slurm settlement across roots'))
             retire = key in pending.entries
             if retire:
                 pending.check(m)

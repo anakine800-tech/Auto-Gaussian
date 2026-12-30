@@ -3067,6 +3067,12 @@ def _audit_pending(cfg, diagnostic, cluster, accounts):
             row['generation'] = pending.generation
             if not pending.coverage:
                 row['classification'] = 'not_enabled'
+                # Before cutover PBS already has full historical accounting.
+                # Annotate those exact records without reclassifying retired groups.
+                for item in diagnostic.records:
+                    if (item['source'] == 'attempt' and item['cluster'] in peers
+                            and os.path.lexists(Path(item['location']) / '.submit-claim')):
+                        item['pending_coverage'] = 'legacy_unindexed'
             if pending.coverage or config.scheduler_kind(selected) == 'slurm':
                 budget.audit_pending(pending, diagnostic, names=peers)
             for foreign in pending.peers():
@@ -3090,10 +3096,19 @@ def audit_reservations(cfg, *, configuration_error=None, pbs_cluster=None):
         if pbs_cluster is None:
             result = _scan_reservations(cfg, diagnostic=diagnostic, include_accounts=True)
             accounts = result['verified_accounts']
-        elif config.scheduler_kind(config.select_cluster(cfg, pbs_cluster)) == 'pbs':
+        else:
+            # Preserve the existing failure envelope for a missing entry or
+            # studies root. Only a verified local Slurm scope switches reports.
             pbs_report = dict(cluster=pbs_cluster, scheduler_queried=False, local_placements=None)
-            _audit_pbs_account(cfg, pbs_report, diagnostic)
-            accounts[pbs_cluster] = pbs_report.get('account_sha256')
+            _require(cfg is not None, 'Configured entry is unavailable')
+            selected = config.select_cluster(cfg, pbs_cluster)
+            if config.scheduler_kind(selected) == 'pbs':
+                _audit_pbs_account(cfg, pbs_report, diagnostic)
+            else:
+                _CAPTURE_READS.get().directory(Path(cfg['local']['studies_root']))
+                pbs_report = None
+    if pbs_report is not None:
+        accounts[pbs_cluster] = pbs_report.get('account_sha256')
     if cfg is not None:
         with diagnostic.check('pending', coverage=True):
             _audit_pending(cfg, diagnostic, pbs_cluster, accounts)

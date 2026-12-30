@@ -8,7 +8,7 @@ import time
 import sys
 from ag import node_targeting, approval, attempt, cards, confirm, journal, parent_chk, remote, state, status, slurm, submission, budget
 from ag.config import (for_manifest, scheduler_kind, shared_clusters, committed_cap, shared_cap_summary,
-                       optional_resource_caps, validate_job_resources, validate_walltime)
+                       optional_resource_caps, pending_account, validate_job_resources, validate_walltime)
 from ag.budget import Diagnostic, Issue, Scope, diagnosing, propagate
 from ag.transport import bound_transport
 from ag.locks import claim, submission_lock
@@ -76,6 +76,7 @@ def _initialize_pending(pending, peers, *, root=None):
     root_id = root or pending.root
     root = Path(pending.roots[root_id])
     claims = budget.claim_paths(root)
+    elsewhere = pending.foreign_bindings() if scheduler_kind(cfg) == 'pbs' else {}
     for name, peer in peers.items():
         peer = dict(peer, local=dict(cfg['local'], studies_root=str(root)))
         if scheduler_kind(peer) == 'slurm':
@@ -110,6 +111,8 @@ def _initialize_pending(pending, peers, *, root=None):
                 if record is None:
                     continue
                 m, current, job = record
+                if pending.key(m, root_id) in elsewhere:
+                    continue
                 if current['state'] in ('finished', 'fetched', 'cancelled', 'failed_presubmit'):
                     continue
                 if current['state'] == 'interrupted':
@@ -161,6 +164,15 @@ def _projected_release(usage, pending, path, m, visible, *, autonomous):
                for item in placements)
 
 
+def _unique_pending_name(sources, target, manifest):
+    field = 'attempt_id' if manifest.get('scheduler') == 'slurm' else 'pbs_job_name'
+    for source in sources:
+        for key, row in source.entries.items():
+            if key != target and budget.pending_record(source, key, row)[1][field] == manifest[field]:
+                return False
+    return True
+
+
 @diagnosing(Issue.PENDING_CORRUPT)
 def _pending_usage(cfg, jobs, username, *, preview=False, batch=(), pending=None, usage=None, exclude=None):
     """Project all registered configs, updating only the locked local account."""
@@ -178,7 +190,7 @@ def _pending_usage(cfg, jobs, username, *, preview=False, batch=(), pending=None
     autonomous = usage is not None
     held = 0
     changed = False
-    seen = set()
+    seen, matched = set(), set()
     sources = [pending, *pending.peers()]
     for source in sources:
         ledgers = {}
@@ -207,6 +219,10 @@ def _pending_usage(cfg, jobs, username, *, preview=False, batch=(), pending=None
             observed = visible.get(bound)
             interrupted = not is_slurm and current['state'] == 'interrupted'
             if observed is not None:
+                if bound in matched:
+                    raise Issue.RESERVATION_UNVERIFIED.mark(
+                        ValueError('Multiple pending records bind the same scheduler job'), scope)
+                matched.add(bound)
                 if is_slurm:
                     matches = observed['name'] == aid and observed['cores'] == m['cores']
                 else:
@@ -249,7 +265,10 @@ def _pending_usage(cfg, jobs, username, *, preview=False, batch=(), pending=None
                 if usage is None and os.path.lexists(owner):
                     usage = records.pending_projection(cfg)
                 if _projected_release(usage, source, path, m, visible, autonomous=autonomous):
-                    continue  # Never delete a reversible release.
+                    # A foreign manual root may be covered only by the witness.
+                    # Its same-name job invalidates an unbound absence as well.
+                    if bound is not None or _unique_pending_name(sources, key, m):
+                        continue  # Never delete a reversible release.
             held += row['cores']
     if changed and not preview:
         pending.save()
@@ -933,7 +952,7 @@ def preflight(cfg, ids):
     if len({m.get('cluster', 'default') for m in manifests}) != 1:
         raise ValueError('Submit one cluster per confirmed batch')
     cfg = for_manifest(cfg, manifests[0])
-    budget.pending_account(cfg)
+    pending_account(cfg)
     if any('node_target' in m for m in manifests) and len(ids) != 1:
         raise ValueError('Submit exactly one targeted Attempt per confirmation')
     for m in manifests:
@@ -1087,6 +1106,10 @@ def _submit(cfg, ids, transport, *, approval_id=None, policy_name=None, autonomo
         full_pbs = not is_slurm and bool(node_targeting.account_servers(cfg))
         if autonomous_run is not None and is_slurm:
             held = _autonomous_unobserved_cores(root_cfg, cfg, jobs)
+        elif dialog and full_pbs:
+            # Advisory display only. Full account verification after the
+            # click owns the cross-root refusal and its phase diagnostic.
+            held = 0
         else:
             with submission_lock(cfg) if autonomous_run else nullcontext():
                 held = _pending_usage(cfg, jobs, username, preview=dialog, pending=pending if dialog else None)
