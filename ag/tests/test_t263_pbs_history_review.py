@@ -17,7 +17,10 @@ from test_pbs_retirement import EMPTY, historical  # noqa: F401
 from test_slurm import multi  # noqa: F401
 
 
-pytestmark = pytest.mark.usefixtures('separate_synthetic_writes')
+@pytest.fixture(autouse=True)
+def separate_synthetic_writes(separate_synthetic_writes):
+    """Keep autouse for this module and its importers, using the parent conftest fixture."""
+    return separate_synthetic_writes
 
 
 def _finish(folder, job, variant='ok'):
