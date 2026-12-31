@@ -268,6 +268,8 @@ class Pending:
     echoed: dict = field(default_factory=dict)
     retired: dict = field(default_factory=dict)
     generation: int = 0
+    legacy_v1: bool = field(default=False, init=False)
+    _v1_backfilled: bool = field(default=False, init=False, repr=False)
 
     @property
     def root(self):
@@ -358,6 +360,7 @@ class Pending:
 
         if scheduler_kind(self.cfg) == 'slurm':
             self.ledger_keys()
+        self.legacy_v1 = value['schema'] == 'ag-pending/1'
 
     @diagnosing(Issue.LEDGER_UNVERIFIED)
     def ledger_keys(self):
@@ -424,6 +427,19 @@ class Pending:
                 queues.append(marker['queue'])
         return min(caps), min((q for q in queues if q is not None), default=None)
 
+    def _backfill_v1(self):
+        """Apply only a complete, verified reverse scan, including already covered roots."""
+        if not self.legacy_v1 or self._v1_backfilled:
+            return
+        from ag import autonomy_submission as records
+        with records._capture_reads() if records._CAPTURE_READS.get() is None else nullcontext():
+            bindings = audit_pending(self, None)
+        for root, manifest, job, interrupted in bindings:
+            self.add(manifest, root=root, job_id=job)
+            if not interrupted:
+                self.remove(manifest, job, root=root, echo=True)
+        self._v1_backfilled = True
+
     def extend(self, initialize):
         peers = shared_clusters(self.cfg)
         known = set().union(*self.coverage.values())
@@ -458,6 +474,7 @@ class Pending:
             self.coverage[root] = sorted(covered | missing)
             initialize(self, {name: peers[name] for name in sorted(missing)}, root=root)
             changed = True
+        self._backfill_v1()
         if changed and scheduler_kind(self.cfg) == 'slurm':
             represented = self.ledger_keys()
             for name in self.ledgers:
@@ -474,6 +491,7 @@ class Pending:
             if (not pending.coverage or set().union(*pending.coverage.values()) - shared_clusters(cfg).keys()
                     or pending.retired.keys() & shared_clusters(cfg).keys()):
                 raise pending_error()
+            pending._backfill_v1()
         elif pending.extend(initialize) and not preview:
             pending.save()
         return pending
@@ -482,6 +500,8 @@ class Pending:
     def save(self, *, dispatch=False):
         from ag.config import committed_cap, optional_resource_caps
         from ag.locks import pending_witness_lock
+        # Settlement can save an inspected index without going through extend().
+        self._backfill_v1()
         directory = pending_directory(self.cfg)
         with pending_witness_lock(self.account) as store:
             configs = _witness(self.account, directory.name)
@@ -512,6 +532,7 @@ class Pending:
                 _publish(store, self.account + '.json', _sealed(dict(schema='ag-pending-witness/1',
                          account=self.account, group=directory.name, configs=configs)))
                 self.configs = configs
+                self.legacy_v1 = False
 
     def ledger(self, entry):
         name = entry['_cluster']
@@ -599,14 +620,46 @@ def _audit_ledger(pending, name):
     return _decode_ledger(entry, raw.decode('utf-8'))['attempts']
 
 
+def _v1_binding(path, m, current, job, ledger):
+    """v1 dropped exact echoes. Never infer one from a claim or a reservation alone."""
+    from ag import autonomy_submission as records, submission
+    if not job or not current.get('job_id'):
+        return None
+    state = current['state']
+    if ledger is not None:
+        item = ledger.get(path.name)
+        if not item or item['state'] != 'reserved' or state in ('prepared', 'failed_presubmit', 'unknown'):
+            return None
+        Pending.reservation(dict(attempts=ledger), m)
+        if (item.get('cluster', m['cluster']) != m['cluster']
+                or item.get('job_id') is not None and _raw_slurm(m, item['job_id']) != job):
+            raise ValueError('Unverified Slurm ledger binding')
+    elif state == 'interrupted':
+        if records._manual_terminal_accounting(path):
+            return None
+    elif state not in ('submitted', 'running', 'stalled', 'awaiting_second_observation'):
+        return None
+    # Recheck the binding against the files tracked by this read receipt.
+    if (type(m['cores']) is not int or m['cores'] < 1
+            or records._json(records._read_file(path / 'status.json')) != current):
+        raise pending_error()
+    binding = _read_optional(path / 'submission.json')
+    if binding is not None:
+        records._json(binding)
+    if submission.verified_job(path, m, current) != job:
+        raise pending_error()
+    return 'legacy_v1_interrupted' if ledger is None and state == 'interrupted' else 'legacy_v1_echoed'
+
+
 def audit_pending(pending, diagnostic, *, names=None, draining=None):
-    """Audit both directions. No admission helpers or ledger mutations."""
+    """Audit both directions without mutation. Return verified v1 bindings for upgrade."""
     from ag import attempt, autonomy_submission as records
     slurm = scheduler_kind(pending.cfg) == 'slurm'
     local = names is not None
     names = set().union(*pending.coverage.values()) if names is None else set(names)
     names.update(pending.retired)
     ledgers, covered, claims = {}, set(), {}
+    bindings = []
     elsewhere = {} if slurm else pending.foreign_bindings()
     for name in sorted(names if slurm else ()):
         with records._reservation_check(diagnostic, 'pending_ledger', coverage=True, cluster=name):
@@ -667,10 +720,18 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                     continue
                 with records._reservation_check(diagnostic, 'pending_claim', path, coverage=True,
                         cluster=name, study_id=m['study_id'], attempt_id=path.name) as result:
-                    _, current, job = attempt.local_record(path, name, scheduler_kind(pending.cfg))
-                    if (records._read_file(path / '.submit-claim') != records._CLAIM
+                    manifest, current, job = attempt.local_record(path, name, scheduler_kind(pending.cfg))
+                    if (manifest != m or records._read_file(path / '.submit-claim') != records._CLAIM
                             or records._manifest_bytes(path)[1] != m):
                         raise ValueError('Invalid permanent claim')
+                    if pending.legacy_v1 and name in pending.coverage.get(root, ()):
+                        kind = _v1_binding(path, m, current, job, ledgers[name] if slurm else None)
+                        if kind:
+                            if slurm:
+                                covered.add((name, path.name))
+                            result['classification'] = kind
+                            bindings.append((root, m, job, kind == 'legacy_v1_interrupted'))
+                            continue
                     if slurm:
                         item = ledgers[name].get(path.name)
                         if item is None:
@@ -687,7 +748,7 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                     elif current['state'] in CLOSED and job:
                         result['classification'] = 'terminal'
                     elif current['state'] == 'failed_presubmit' and job is None:
-                        _verify_terminal_owner(pending, path, job)
+                        _verify_terminal_owner(pending, path, job, legacy_manual_pbs=True)
                         result['classification'] = 'never_dispatched'
                     elif current['state'] == 'interrupted' and records._manual_terminal_accounting(path):
                         result['classification'] = 'legacy_closed'
@@ -701,6 +762,7 @@ def audit_pending(pending, diagnostic, *, names=None, draining=None):
                     raise ValueError('Reserved Slurm entry missing from pending or verified echo')
             if draining == name and (name, aid) not in claims:
                 raise ValueError('Retiring ledger has no matching claim')
+    return bindings
 
 
 CLOSED = ('finished', 'fetched', 'cancelled')
@@ -828,7 +890,7 @@ def verify_terminal(pending, key, path, m, current, bound, final):
     _verify_terminal_owner(pending, path, bound)
 
 
-def _verify_terminal_owner(pending, path, bound):
+def _verify_terminal_owner(pending, path, bound, *, legacy_manual_pbs=False):
     """Use the existing audit read set, or verify a standalone settlement read."""
     from ag import autonomy_submission as records
     with records._capture_reads() if records._CAPTURE_READS.get() is None else nullcontext():
@@ -844,7 +906,15 @@ def _verify_terminal_owner(pending, path, bound):
                 raise ValueError('Terminal ownership mismatch')
         else:
             records._remember_absence(owner)
-            records.audit(path)
+            if legacy_manual_pbs and not os.path.lexists(path / 'submission-summary.json'):
+                records._remember_absence(path / 'submission-summary.json')
+                current = records._json(records._read_file(path / 'status.json'))
+                if (current['state'] != 'failed_presubmit' or current.get('job_id') is not None
+                        or os.path.lexists(path / 'submission.json') or not records._manual_terminal_accounting(path)):
+                    raise ValueError('Unverified historical PBS presubmit failure')
+                records._remember_absence(path / 'submission.json')
+            else:
+                records.audit(path)
 
 
 class ReadConflict(ValueError):

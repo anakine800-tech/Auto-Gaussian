@@ -18,19 +18,9 @@ from test_slurm import multi  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
-def separate_synthetic_writes(monkeypatch):
-    # Some Linux CI filesystems advance ctime in ticks. Separate the fake
-    # writer boundaries from disk publication rather than relaxing a check.
-    if sys.platform == 'darwin':
-        return
-    original = disk.Store.exclusive
-
-    def publish(self, name, data, **kw):
-        if name.endswith(('.claim.json', '.complete.json')) or retire._hex(name.removesuffix('.json')):
-            time.sleep(0.025)
-        return original(self, name, data, **kw)
-
-    monkeypatch.setattr(disk.Store, 'exclusive', publish)
+def separate_synthetic_writes(separate_synthetic_writes):
+    """Keep autouse for this module and its importers, using the parent conftest fixture."""
+    return separate_synthetic_writes
 
 
 def _finish(folder, job, variant='ok'):
