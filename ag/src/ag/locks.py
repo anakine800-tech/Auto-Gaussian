@@ -150,3 +150,33 @@ def claim(path):
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
+
+@contextmanager
+def pending_witness_lock(account):
+    """Leaf lock. Never call into study/config locks or transport while held."""
+    from ag import _autonomy_store as disk
+    from ag.autonomy_submission import _machine_directory
+    # Open only this fixed mutex and the account file. In particular,
+    # settlement must not enumerate any submission or ownership registries.
+    with _machine_directory(create=True) as parent, ExitStack() as stack:
+        try:
+            os.mkdir('pending-witness', 0o700, dir_fd=parent.fd)
+            os.fsync(parent.fd)
+        except FileExistsError:
+            pass
+        location = Path.home() / '.config/ag/pending-witness'
+        directory = disk.directory(location)
+        stack.callback(os.close, directory)
+        store = disk.Store(directory)
+        name = account + '.lock'
+        fd = store.open(name, os.O_RDWR | os.O_CREAT)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = disk.directory(location)
+        stack.callback(os.close, current)
+        held = os.fstat(fd)
+        named = os.stat(name, dir_fd=current, follow_symlinks=False)
+        if (held.st_nlink != 1 or not os.path.samestat(held, named)
+                or not os.path.samestat(os.fstat(current), os.fstat(directory))):
+            raise ValueError('Pending witness lock replaced')
+        yield store
