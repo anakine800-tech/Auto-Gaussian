@@ -22,3 +22,21 @@ def butane_xyz(tmp_path_factory):
     path = tmp_path_factory.mktemp('butane-input') / 'butane.xyz'
     path.write_bytes((_repo / 'ag/tests/data/butane.xyz').read_bytes())
     return path
+
+
+@pytest.fixture
+def separate_synthetic_writes(monkeypatch):
+    # Some Linux CI filesystems advance ctime in ticks. Separate the fake
+    # writer boundaries from disk publication rather than relaxing a check.
+    if sys.platform == 'darwin':
+        return
+    import time
+    from ag import _autonomy_store as disk, pbs_retirement as retire
+    original = disk.Store.exclusive
+
+    def publish(self, name, data, **kw):
+        if name.endswith(('.claim.json', '.complete.json')) or retire._hex(name.removesuffix('.json')):
+            time.sleep(0.025)
+        return original(self, name, data, **kw)
+
+    monkeypatch.setattr(disk.Store, 'exclusive', publish)

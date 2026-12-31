@@ -61,7 +61,7 @@ class Account(Fake):
 
 
 @pytest.fixture
-def historical(cfg, monkeypatch, tmp_path):
+def historical(cfg, monkeypatch, tmp_path, separate_synthetic_writes):
     from ag import _study_directory
     root = Path(cfg['local']['studies_root']) / 'old-water'
     source = tmp_path / 'water.gjf'
